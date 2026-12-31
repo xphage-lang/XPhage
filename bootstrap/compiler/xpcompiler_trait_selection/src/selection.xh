@@ -1,0 +1,327 @@
+// xpcompiler_trait_selection -- nexus obligation solving and
+// method selection (rustc_trait_selection analogue). An
+// obligation `T: Nexus` is resolved by selection: a bound on
+// a type parameter in the environment satisfies it, or an
+// impl whose header unifies with the type does -- nested
+// bounds on the impl's own generics become nested
+// obligations. With an unbound variable, or a nexus declared
+// in a ~link-ed module whose impls are not loaded, the
+// answer is "deferred", never a guessed error.
+//
+// The same registry validates impls against their nexus
+// (XP2015 missing method, XP2016 unknown nexus, XP2017
+// signature mismatch, XP2018 extra method), coherence
+// (XP2022: one impl per nexus/type pair, generic impls
+// overlap concrete ones) and the orphan rule (XP2023: an
+// impl lives where the nexus or the type is defined), and
+// selects the method a receiver call resolves to: inherent
+// impl first, then nexus impls (including default methods),
+// then a bound on a type parameter.
+
+atom OBLIGATION_OK: int = 0
+atom OBLIGATION_FAIL: int = 1
+atom OBLIGATION_DEFERRED: int = 2
+
+forge MethodHit {
+    found: bool = false
+    deferred: bool = false
+    method_node: int = -1
+    impl_idx: int = -1
+    nexus_name: str = ""
+    names: Vec<str> = spawn Vec<str> {}
+    vars: Vec<int> = spawn Vec<int> {}
+}
+
+pulse trait_in_names(names: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse trait_bound_list(bounds: str, out: mut_ref Vec<str>) -> int {
+    if bounds == "" { return 0 }
+    shadow start: int = 0
+    shadow i: int = 0
+    while i <= bounds.len() {
+        if i == bounds.len() || bounds.byte_at(i) == 43u8 {
+            if i > start { out.push(bounds.slice(start, i)) }
+            start = i + 1
+        }
+        i += 1
+    }
+    return out.len()
+}
+
+// Is this nexus known to exist at all -- declared here, in a
+// ~link-ed module, or the builtin Numeric bound?
+pulse trait_nexus_known(db: ref DeclDb, lib_names: ref Vec<str>, nexus_name: str) -> bool {
+    if nexus_name == "Numeric" { return true }
+    if defs_nexus(db, nexus_name) >= 0 { return true }
+    return trait_in_names(lib_names, nexus_name)
+}
+
+// Validate the bounds written on one declaration's generics:
+// an unknown nexus in a bound is XP2016, once, at the
+// declaration -- not again at every call site.
+pulse trait_validate_bounds(generics_text: str, db: ref DeclDb, lib_names: ref Vec<str>, node: ref Node, diags: mut_ref Vec<Diag>) -> int {
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    generics_parse(generics_text, names, bounds)
+    shadow errors: int = 0
+    shadow i: int = 0
+    while i < names.len() {
+        shadow list: Vec<str> = spawn Vec<str> {}
+        trait_bound_list(bounds.get(i), list)
+        shadow j: int = 0
+        while j < list.len() {
+            atom nexus_name: str = defs_type_head(list.get(j))
+            if !trait_nexus_known(db, lib_names, nexus_name) {
+                diag_emit(diags, "XP2016", f"unknown nexus `{nexus_name}` in the bound of type parameter `{names.get(i)}`", node.lo, node.hi)
+                errors += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return errors
+}
+
+// Try one impl as the candidate for an obligation: unify
+// its target pattern with the type, then discharge the
+// bounds on its generics as nested obligations. A failed
+// candidate rolls every binding back.
+pulse trait_try_impl(ctx: mut_ref InferCtx, db: ref DeclDb, nodes: ref Vec<Node>, impl_idx: int, ty: int, env_names: ref Vec<str>, env_bounds: ref Vec<str>, lib_names: ref Vec<str>, depth: int) -> int {
+    atom impl_node: int = db.impl_nodes.get(impl_idx)
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    shadow vars: Vec<int> = spawn Vec<int> {}
+    atom snap: Vec<int> = infer_snapshot(ctx)
+    generics_instantiate(ctx, nodes.get(impl_node).generics, "", env_names, names, bounds, vars)
+    atom target: int = infer_type_text(ctx, db.impl_target.get(impl_idx), names, names, vars)
+    if !infer_unify(ctx, target, ty) {
+        infer_rollback(ctx, snap)
+        return OBLIGATION_FAIL
+    }
+    shadow i: int = 0
+    while i < names.len() {
+        shadow list: Vec<str> = spawn Vec<str> {}
+        trait_bound_list(bounds.get(i), list)
+        shadow j: int = 0
+        while j < list.len() {
+            atom nested: int = trait_obligation(ctx, db, nodes, vars.get(i), defs_type_head(list.get(j)), env_names, env_bounds, lib_names, depth + 1)
+            if nested == OBLIGATION_FAIL {
+                infer_rollback(ctx, snap)
+                return OBLIGATION_FAIL
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return OBLIGATION_OK
+}
+
+pulse trait_obligation(ctx: mut_ref InferCtx, db: ref DeclDb, nodes: ref Vec<Node>, ty: int, nexus_name: str, env_names: ref Vec<str>, env_bounds: ref Vec<str>, lib_names: ref Vec<str>, depth: int) -> int {
+    if depth > 16 { return OBLIGATION_DEFERRED }
+    if infer_is_unknown(ctx, ty) { return OBLIGATION_OK }
+    atom resolved: int = infer_resolve(ctx, ty)
+    atom node = ctx.tys.get(resolved)
+    if node.kind == TY_VAR {
+        atom head: str = infer_head(ctx, resolved)
+        if head == "" { return OBLIGATION_DEFERRED }
+        // A literal variable defaults; check the default type.
+        atom concrete: int = infer_con(ctx, head)
+        return trait_obligation(ctx, db, nodes, concrete, nexus_name, env_names, env_bounds, lib_names, depth + 1)
+    }
+    if node.kind == TY_PARAM {
+        shadow i: int = 0
+        while i < env_names.len() {
+            if env_names.get(i) == node.name {
+                if generics_bound_has(env_bounds.get(i), nexus_name) { return OBLIGATION_OK }
+                return OBLIGATION_FAIL
+            }
+            i += 1
+        }
+        if node.name == "Self" {
+            // Inside a nexus default method, Self carries the
+            // nexus itself as a bound (recorded in the env by
+            // type checking); reaching here means it does not.
+            return OBLIGATION_FAIL
+        }
+        return OBLIGATION_DEFERRED
+    }
+    if nexus_name == "Numeric" {
+        if ty_is_numeric_name(infer_head(ctx, resolved)) { return OBLIGATION_OK }
+        return OBLIGATION_FAIL
+    }
+    shadow i: int = 0
+    while i < db.impl_nexus.len() {
+        if db.impl_nexus.get(i) == nexus_name {
+            atom result: int = trait_try_impl(ctx, db, nodes, i, resolved, env_names, env_bounds, lib_names, depth)
+            if result == OBLIGATION_OK { return OBLIGATION_OK }
+        }
+        i += 1
+    }
+    if defs_nexus(db, nexus_name) >= 0 { return OBLIGATION_FAIL }
+    // The nexus lives in a linked module: its impls are not
+    // loaded, so absence here proves nothing.
+    return OBLIGATION_DEFERRED
+}
+
+// Check every bound of an instantiated generic signature;
+// XP2012 names the failing bound, as stage 0 does.
+pulse trait_check_bounds(ctx: mut_ref InferCtx, db: ref DeclDb, nodes: ref Vec<Node>, names: ref Vec<str>, vars: ref Vec<int>, bounds: ref Vec<str>, env_names: ref Vec<str>, env_bounds: ref Vec<str>, lib_names: ref Vec<str>, node: ref Node, diags: mut_ref Vec<Diag>) -> int {
+    shadow errors: int = 0
+    shadow i: int = 0
+    while i < names.len() && i < vars.len() {
+        shadow list: Vec<str> = spawn Vec<str> {}
+        trait_bound_list(bounds.get(i), list)
+        shadow j: int = 0
+        while j < list.len() {
+            atom nexus_name: str = defs_type_head(list.get(j))
+            atom result: int = trait_obligation(ctx, db, nodes, vars.get(i), nexus_name, env_names, env_bounds, lib_names, 0)
+            if result == OBLIGATION_FAIL {
+                diag_emit(diags, "XP2012", f"type `{infer_render(ctx, vars.get(i))}` does not satisfy bound `{nexus_name}` required by type parameter `{names.get(i)}`", node.lo, node.hi)
+                errors += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return errors
+}
+
+// A method node is associated (receiver-less) when it was
+// written with `pulse` inside a nexus/impl; an explicit
+// self parameter makes it an instance method either way.
+pulse trait_method_is_assoc(nodes: ref Vec<Node>, method_node: int) -> bool {
+    if method_node < 0 { return false }
+    atom method = nodes.get(method_node)
+    shadow param: int = method.a
+    while param >= 0 {
+        if nodes.get(param).text == "self" { return false }
+        param = nodes.get(param).c
+    }
+    return method.assoc == 1
+}
+
+// Match one impl against a receiver type and, when it
+// provides the method (directly or as a nexus default),
+// fill the hit with the substitution to apply. Failed
+// matches roll back.
+pulse trait_try_method_impl(ctx: mut_ref InferCtx, db: ref DeclDb, nodes: ref Vec<Node>, impl_idx: int, recv: int, method: str, assoc_wanted: bool, env_names: ref Vec<str>, hit: mut_ref MethodHit) -> bool {
+    atom impl_node: int = db.impl_nodes.get(impl_idx)
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    shadow vars: Vec<int> = spawn Vec<int> {}
+    atom snap: Vec<int> = infer_snapshot(ctx)
+    generics_instantiate(ctx, nodes.get(impl_node).generics, "", env_names, names, bounds, vars)
+    atom target: int = infer_type_text(ctx, db.impl_target.get(impl_idx), names, names, vars)
+    if !infer_unify(ctx, target, recv) {
+        infer_rollback(ctx, snap)
+        return false
+    }
+    shadow method_node: int = defs_child(nodes, impl_node, method)
+    if method_node >= 0 && trait_method_is_assoc(nodes, method_node) != assoc_wanted {
+        method_node = -1
+    }
+    if method_node < 0 && db.impl_nexus.get(impl_idx) != "" {
+        // A nexus default method the impl does not override.
+        atom nexus_node: int = defs_nexus(db, db.impl_nexus.get(impl_idx))
+        if nexus_node >= 0 {
+            atom candidate: int = defs_child(nodes, nexus_node, method)
+            if candidate >= 0 && nodes.get(candidate).b >= 0 {
+                if trait_method_is_assoc(nodes, candidate) == assoc_wanted {
+                    method_node = candidate
+                }
+            }
+        }
+    }
+    if method_node < 0 {
+        infer_rollback(ctx, snap)
+        return false
+    }
+    hit.found = true
+    hit.method_node = method_node
+    hit.impl_idx = impl_idx
+    hit.nexus_name = db.impl_nexus.get(impl_idx)
+    shadow i: int = 0
+    while i < names.len() {
+        hit.names.push(names.get(i))
+        hit.vars.push(vars.get(i))
+        i += 1
+    }
+    hit.names.push("Self")
+    hit.vars.push(recv)
+    return true
+}
+
+// Select the method for a receiver: inherent impl, then
+// nexus impls, then a bound on a type parameter. When the
+// receiver is a parameter whose bound nexus is declared in
+// a linked module, the hit is deferred (the method may
+// exist there; its signature is not loaded).
+pulse trait_select_method(ctx: mut_ref InferCtx, db: ref DeclDb, nodes: ref Vec<Node>, recv: int, method: str, assoc_wanted: bool, env_names: ref Vec<str>, env_bounds: ref Vec<str>, lib_names: ref Vec<str>, hit: mut_ref MethodHit) -> bool {
+    atom resolved: int = infer_resolve(ctx, recv)
+    if resolved < 0 || resolved >= ctx.tys.len() { return false }
+    atom recv_node = ctx.tys.get(resolved)
+    if recv_node.kind == TY_PARAM {
+        shadow i: int = 0
+        while i < env_names.len() {
+            if env_names.get(i) == recv_node.name {
+                shadow list: Vec<str> = spawn Vec<str> {}
+                trait_bound_list(env_bounds.get(i), list)
+                shadow j: int = 0
+                while j < list.len() {
+                    atom nexus_name: str = defs_type_head(list.get(j))
+                    atom nexus_node: int = defs_nexus(db, nexus_name)
+                    if nexus_node >= 0 {
+                        atom candidate: int = defs_child(nodes, nexus_node, method)
+                        if candidate >= 0 && trait_method_is_assoc(nodes, candidate) == assoc_wanted {
+                            hit.found = true
+                            hit.method_node = candidate
+                            hit.nexus_name = nexus_name
+                            hit.names.push("Self")
+                            hit.vars.push(resolved)
+                            return true
+                        }
+                    } else {
+                        if trait_in_names(lib_names, nexus_name) {
+                            hit.found = true
+                            hit.deferred = true
+                            hit.nexus_name = nexus_name
+                            return true
+                        }
+                    }
+                    j += 1
+                }
+                return false
+            }
+            i += 1
+        }
+        return false
+    }
+    if recv_node.kind == TY_VAR || recv_node.kind == TY_UNKNOWN {
+        hit.found = true
+        hit.deferred = true
+        return true
+    }
+    // Inherent impls first, then nexus impls.
+    shadow pass: int = 0
+    while pass < 2 {
+        shadow i: int = 0
+        while i < db.impl_nexus.len() {
+            atom inherent: bool = db.impl_nexus.get(i) == ""
+            if (pass == 0 && inherent) || (pass == 1 && !inherent) {
+                if trait_try_method_impl(ctx, db, nodes, i, resolved, method, assoc_wanted, env_names, hit) {
+                    return true
+                }
+            }
+            i += 1
+        }
+        pass += 1
+    }
+    return false
+}

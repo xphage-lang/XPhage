@@ -1,0 +1,185 @@
+// xpcompiler_middle/defs -- the declaration registry of one
+// module (the TyCtxt definition tables of rustc_middle, at
+// xpcompiler's current scale). Type checking and nexus
+// selection ask this registry what a name declares instead of
+// re-walking the module for every call site: pulses with
+// their signatures, forges with fields, enums with variants,
+// nexuses with methods, and impls (inherent and nexus) with
+// their target type text. Node indices point into the AST
+// arena; the registry copies no declaration bodies.
+//
+// Known limit, shared with borrowck: declarations come from
+// the module being checked. A ~link-ed stdlib module exports
+// names to the driver, not signatures, so a linked pulse or
+// nexus is known to exist but its shape is not in here.
+
+forge DeclDb {
+    pulse_names: Vec<str> = spawn Vec<str> {}
+    pulse_nodes: Vec<int> = spawn Vec<int> {}
+    forge_names: Vec<str> = spawn Vec<str> {}
+    forge_nodes: Vec<int> = spawn Vec<int> {}
+    enum_names: Vec<str> = spawn Vec<str> {}
+    enum_nodes: Vec<int> = spawn Vec<int> {}
+    nexus_names: Vec<str> = spawn Vec<str> {}
+    nexus_nodes: Vec<int> = spawn Vec<int> {}
+    impl_nexus: Vec<str> = spawn Vec<str> {}
+    impl_target: Vec<str> = spawn Vec<str> {}
+    impl_nodes: Vec<int> = spawn Vec<int> {}
+}
+
+pulse defs_collect(nodes: ref Vec<Node>, module: int, db: mut_ref DeclDb) -> int {
+    if module < 0 { return 0 }
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE {
+            db.pulse_names.push(node.text)
+            db.pulse_nodes.push(item)
+        }
+        if node.kind == ND_FORGE {
+            db.forge_names.push(node.text)
+            db.forge_nodes.push(item)
+        }
+        if node.kind == ND_ENUM {
+            db.enum_names.push(node.text)
+            db.enum_nodes.push(item)
+        }
+        if node.kind == ND_NEXUS {
+            db.nexus_names.push(node.text)
+            db.nexus_nodes.push(item)
+        }
+        if node.kind == ND_IMPL {
+            db.impl_nexus.push(node.text)
+            db.impl_target.push(node.aux)
+            db.impl_nodes.push(item)
+        }
+        item = node.c
+    }
+    return db.pulse_names.len()
+}
+
+pulse defs_lookup(names: ref Vec<str>, node_ids: ref Vec<int>, name: str) -> int {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return node_ids.get(i) }
+        i += 1
+    }
+    return -1
+}
+
+pulse defs_pulse(db: ref DeclDb, name: str) -> int {
+    return defs_lookup(db.pulse_names, db.pulse_nodes, name)
+}
+
+pulse defs_forge(db: ref DeclDb, name: str) -> int {
+    return defs_lookup(db.forge_names, db.forge_nodes, name)
+}
+
+pulse defs_enum(db: ref DeclDb, name: str) -> int {
+    return defs_lookup(db.enum_names, db.enum_nodes, name)
+}
+
+pulse defs_nexus(db: ref DeclDb, name: str) -> int {
+    return defs_lookup(db.nexus_names, db.nexus_nodes, name)
+}
+
+pulse defs_is_local_type(db: ref DeclDb, name: str) -> bool {
+    return defs_forge(db, name) >= 0 || defs_enum(db, name) >= 0
+}
+
+// A child declaration (field, variant, method) by name under
+// a forge/enum/nexus/impl node; -1 when absent.
+pulse defs_child(nodes: ref Vec<Node>, parent: int, name: str) -> int {
+    if parent < 0 { return -1 }
+    shadow child: int = nodes.get(parent).a
+    while child >= 0 {
+        atom node = nodes.get(child)
+        if node.text == name { return child }
+        child = node.c
+    }
+    return -1
+}
+
+pulse defs_child_count(nodes: ref Vec<Node>, parent: int) -> int {
+    if parent < 0 { return 0 }
+    shadow count: int = 0
+    shadow child: int = nodes.get(parent).a
+    while child >= 0 {
+        count += 1
+        child = nodes.get(child).c
+    }
+    return count
+}
+
+// Signature parameters of a pulse/method node, in order. An
+// explicit `self` parameter is the receiver, not an argument,
+// so callers that count arguments skip it with
+// defs_sig_param; body checking binds it separately.
+pulse defs_param_count(nodes: ref Vec<Node>, pulse_node: int) -> int {
+    if pulse_node < 0 { return 0 }
+    shadow count: int = 0
+    shadow param: int = nodes.get(pulse_node).a
+    while param >= 0 {
+        count += 1
+        param = nodes.get(param).c
+    }
+    return count
+}
+
+pulse defs_param_at(nodes: ref Vec<Node>, pulse_node: int, index: int) -> int {
+    if pulse_node < 0 { return -1 }
+    shadow param: int = nodes.get(pulse_node).a
+    shadow i: int = 0
+    while param >= 0 {
+        if i == index { return param }
+        i += 1
+        param = nodes.get(param).c
+    }
+    return -1
+}
+
+// Argument parameters only (explicit self excluded).
+pulse defs_sig_param_count(nodes: ref Vec<Node>, pulse_node: int) -> int {
+    shadow count: int = 0
+    shadow param: int = -1
+    if pulse_node >= 0 { param = nodes.get(pulse_node).a }
+    while param >= 0 {
+        if nodes.get(param).text != "self" { count += 1 }
+        param = nodes.get(param).c
+    }
+    return count
+}
+
+pulse defs_sig_param_at(nodes: ref Vec<Node>, pulse_node: int, index: int) -> int {
+    shadow param: int = -1
+    if pulse_node >= 0 { param = nodes.get(pulse_node).a }
+    shadow i: int = 0
+    while param >= 0 {
+        if nodes.get(param).text != "self" {
+            if i == index { return param }
+            i += 1
+        }
+        param = nodes.get(param).c
+    }
+    return -1
+}
+
+// Head name of a type text: "Vec<int>" -> "Vec",
+// "ref Box<T>" -> "Box", "int" -> "int".
+pulse defs_type_head(text: str) -> str {
+    shadow i: int = 0
+    while i < text.len() && text.byte_at(i) == 32u8 { i += 1 }
+    shadow word: str = ""
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        atom is_alpha: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        atom is_digit: bool = b >= 48 && b <= 57
+        if !is_alpha && !is_digit { break }
+        word = f"{word}{text.slice(i, i + 1)}"
+        i += 1
+    }
+    if word == "ref" || word == "mut_ref" || word == "own" {
+        return defs_type_head(text.slice(i, text.len()))
+    }
+    return word
+}

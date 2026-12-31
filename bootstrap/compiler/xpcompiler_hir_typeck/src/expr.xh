@@ -1,0 +1,622 @@
+// xpcompiler_hir_typeck/expr -- expression inference. Every
+// expression returns the type inference assigns it; an
+// expected type flows in where context knows one (a declared
+// binding, a return, an argument, a spawn field), which is
+// what pins Option.None, a generic call's return-only
+// parameter and an unannotated closure parameter.
+
+pulse tc_literal_suffix(text: str) -> str {
+    shadow i: int = text.len()
+    while i > 0 {
+        atom b: int = cast(text.byte_at(i - 1), int)
+        atom is_alpha: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !is_alpha { break }
+        i -= 1
+    }
+    // A suffix may carry digits: 0u8, 1.5f32.
+    if i > 0 && i < text.len() {
+        shadow j: int = i
+        while j > 0 {
+            atom b: int = cast(text.byte_at(j - 1), int)
+            if b < 48 || b > 57 { break }
+            j -= 1
+        }
+        if j < i { i = j }
+    }
+    if i == 0 { return "" }
+    return text.slice(i, text.len())
+}
+
+pulse tc_int_literal(ctx: mut_ref TypeCtx, text: str) -> int {
+    atom suffix: str = tc_literal_suffix(text)
+    if ty_is_int_family(suffix) { return infer_con(ctx.infer, suffix) }
+    return infer_new_var(ctx.infer, VAR_INT_LIT)
+}
+
+pulse tc_float_literal(ctx: mut_ref TypeCtx, text: str) -> int {
+    atom suffix: str = tc_literal_suffix(text)
+    if ty_is_float_family(suffix) { return infer_con(ctx.infer, suffix) }
+    return infer_new_var(ctx.infer, VAR_FLOAT_LIT)
+}
+
+// Binary operator result, emitting the mismatch when the
+// operands cannot combine. Comparisons and logic yield
+// bool; arithmetic yields the operand type; a string plus
+// is concatenation; shifts yield the left type.
+pulse tc_binary_result(ctx: mut_ref TypeCtx, op: str, left: int, right: int, node: ref Node, diags: mut_ref Vec<Diag>) -> int {
+    if op == "&&" || op == "||" {
+        atom bool_ty: int = infer_con(ctx.infer, "bool")
+        tc_expect(ctx, bool_ty, left, node, "operand", false, diags)
+        atom bool_ty2: int = infer_con(ctx.infer, "bool")
+        tc_expect(ctx, bool_ty2, right, node, "operand", false, diags)
+        return infer_con(ctx.infer, "bool")
+    }
+    if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+        tc_expect(ctx, left, right, node, "comparison", false, diags)
+        return infer_con(ctx.infer, "bool")
+    }
+    if op == ".." || op == "..=" {
+        atom int_ty: int = infer_con(ctx.infer, "int")
+        tc_expect(ctx, int_ty, left, node, "range bound", false, diags)
+        atom int_ty2: int = infer_con(ctx.infer, "int")
+        tc_expect(ctx, int_ty2, right, node, "range bound", false, diags)
+        return ty_con1(ctx.infer.tys, "Range", infer_con(ctx.infer, "int"))
+    }
+    atom left_head: str = infer_head(ctx.infer, left)
+    atom right_head: str = infer_head(ctx.infer, right)
+    if op == "+" && (left_head == "str" || right_head == "str") {
+        atom str_ty: int = infer_con(ctx.infer, "str")
+        tc_expect(ctx, str_ty, left, node, "operand", false, diags)
+        atom str_ty2: int = infer_con(ctx.infer, "str")
+        tc_expect(ctx, str_ty2, right, node, "operand", false, diags)
+        return infer_con(ctx.infer, "str")
+    }
+    if op == "<<" || op == ">>" {
+        // The shift amount may be any integer-family type.
+        atom right_head: str = infer_head(ctx.infer, right)
+        if right_head != "" && !ty_is_int_family(right_head) {
+            diag_emit(diags, "XP2065", f"mismatched types in shift amount: expected an integer type, found `{infer_render(ctx.infer, right)}`", node.lo, node.hi)
+        }
+        if infer_is_var(ctx.infer, right) {
+            atom int_ty: int = infer_con(ctx.infer, "int")
+            infer_unify(ctx.infer, int_ty, right)
+        }
+        return left
+    }
+    // Arithmetic and bitwise: operands must agree. A type
+    // parameter operand defers to monomorphisation, as in
+    // stage 0 generic bodies.
+    atom left_resolved: int = infer_resolve(ctx.infer, left)
+    atom right_resolved: int = infer_resolve(ctx.infer, right)
+    atom left_kind: int = ctx.infer.tys.get(left_resolved).kind
+    atom right_kind: int = ctx.infer.tys.get(right_resolved).kind
+    if left_kind == TY_PARAM || right_kind == TY_PARAM {
+        if left_kind == TY_PARAM { return left }
+        return right
+    }
+    if left_head == "char" || right_head == "char" {
+        diag_emit(diags, "XP2055", "operator not defined for `char`: convert with cast(c, int) for arithmetic on the codepoint", node.lo, node.hi)
+        return infer_unknown(ctx.infer)
+    }
+    if !tc_expect(ctx, left, right, node, "operand", false, diags) {
+        return infer_unknown(ctx.infer)
+    }
+    atom head: str = infer_head(ctx.infer, left)
+    if head != "" && !ty_is_numeric_name(head) && !infer_is_unknown(ctx.infer, left) {
+        diag_emit(diags, "XP2065", f"arithmetic needs a numeric type, found `{infer_render(ctx.infer, left)}`", node.lo, node.hi)
+        return infer_unknown(ctx.infer)
+    }
+    return left
+}
+
+// Payload types of an enum variant pattern or constructor,
+// instantiated with the enum type's arguments. Option and
+// Result shapes are known even when core is only ~link-ed:
+// they are defined by shape in the language.
+pulse tc_variant_payload(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, enum_ty: int, pattern: str, out: mut_ref Vec<int>) -> int {
+    shadow enum_name: str = ""
+    shadow variant_name: str = pattern
+    shadow i: int = 0
+    while i < pattern.len() {
+        if pattern.byte_at(i) == 46u8 {
+            enum_name = pattern.slice(0, i)
+            variant_name = pattern.slice(i + 1, pattern.len())
+        }
+        i += 1
+    }
+    // A probe pattern carries its payload: Option.Some(v).
+    shadow paren: int = 0
+    while paren < variant_name.len() {
+        if variant_name.byte_at(paren) == 40u8 {
+            variant_name = variant_name.slice(0, paren)
+            paren = variant_name.len()
+        }
+        paren += 1
+    }
+    atom resolved: int = infer_resolve(ctx.infer, enum_ty)
+    atom head: str = infer_head(ctx.infer, resolved)
+    if enum_name == "" { enum_name = head }
+    if enum_name == "Option" {
+        if variant_name == "Some" {
+            atom node = ctx.infer.tys.get(resolved)
+            if head == "Option" && node.args.len() == 1 {
+                out.push(node.args.get(0))
+            } else {
+                out.push(infer_fresh(ctx.infer))
+            }
+        }
+        return out.len()
+    }
+    if enum_name == "Result" {
+        atom node = ctx.infer.tys.get(resolved)
+        if variant_name == "Ok" {
+            if head == "Result" && node.args.len() == 2 {
+                out.push(node.args.get(0))
+            } else {
+                out.push(infer_fresh(ctx.infer))
+            }
+        }
+        if variant_name == "Err" {
+            if head == "Result" && node.args.len() == 2 {
+                out.push(node.args.get(1))
+            } else {
+                out.push(infer_fresh(ctx.infer))
+            }
+        }
+        return out.len()
+    }
+    atom enum_node: int = defs_enum(ctx.db, enum_name)
+    if enum_node < 0 { return 0 }
+    atom variant: int = defs_child(nodes, enum_node, variant_name)
+    if variant < 0 { return 0 }
+    atom payload_text: str = nodes.get(variant).aux
+    if payload_text == "" { return 0 }
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    generics_parse(nodes.get(enum_node).generics, names, bounds)
+    shadow vars: Vec<int> = spawn Vec<int> {}
+    atom node = ctx.infer.tys.get(resolved)
+    shadow gi: int = 0
+    while gi < names.len() {
+        if head == enum_name && gi < node.args.len() {
+            vars.push(node.args.get(gi))
+        } else {
+            vars.push(infer_fresh(ctx.infer))
+        }
+        gi += 1
+    }
+    // Payload text is a comma list at the top level.
+    shadow parts: Vec<str> = spawn Vec<str> {}
+    shadow start: int = 0
+    shadow depth: int = 0
+    shadow j: int = 0
+    while j < payload_text.len() {
+        atom b: int = cast(payload_text.byte_at(j), int)
+        if b == 60 || b == 40 { depth += 1 }
+        if b == 62 || b == 41 { depth -= 1 }
+        if b == 44 && depth == 0 {
+            parts.push(payload_text.slice(start, j))
+            start = j + 1
+        }
+        j += 1
+    }
+    parts.push(payload_text.slice(start, payload_text.len()))
+    shadow k: int = 0
+    while k < parts.len() {
+        out.push(infer_type_text(ctx.infer, parts.get(k), names, names, vars))
+        k += 1
+    }
+    return out.len()
+}
+
+// A field read: forge field (substituted), tuple element,
+// or an enum variant value (Option.None, Ordering.Less).
+pulse tc_field_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    atom recv_node = nodes.get(node.a)
+    if recv_node.kind == ND_IDENT && tc_lookup(ctx, recv_node.text) < 0 {
+        // Type.Variant value form.
+        shadow enum_ty: int = -1
+        if expected >= 0 && infer_head(ctx.infer, expected) == recv_node.text {
+            enum_ty = expected
+        }
+        if recv_node.text == "Option" || recv_node.text == "Result" {
+            shadow vars: Vec<int> = spawn Vec<int> {}
+            shadow arity: int = 1
+            if recv_node.text == "Result" { arity = 2 }
+            shadow vi: int = 0
+            while vi < arity {
+                if enum_ty >= 0 {
+                    atom expected_node = ctx.infer.tys.get(infer_resolve(ctx.infer, enum_ty))
+                    if vi < expected_node.args.len() {
+                        vars.push(expected_node.args.get(vi))
+                    } else {
+                        vars.push(infer_fresh(ctx.infer))
+                    }
+                } else {
+                    vars.push(infer_fresh(ctx.infer))
+                }
+                vi += 1
+            }
+            if vars.len() == 1 { return ty_con1(ctx.infer.tys, recv_node.text, vars.get(0)) }
+            return ty_con2(ctx.infer.tys, recv_node.text, vars.get(0), vars.get(1))
+        }
+        atom enum_node: int = defs_enum(ctx.db, recv_node.text)
+        if enum_node >= 0 {
+            atom variant: int = defs_child(nodes, enum_node, node.text)
+            if variant < 0 {
+                diag_emit(diags, "XP2019", f"no variant `{node.text}` on type `{recv_node.text}`", node.lo, node.hi)
+                return infer_unknown(ctx.infer)
+            }
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow bounds: Vec<str> = spawn Vec<str> {}
+            generics_parse(nodes.get(enum_node).generics, names, bounds)
+            shadow vars: Vec<int> = spawn Vec<int> {}
+            shadow vi: int = 0
+            while vi < names.len() {
+                if enum_ty >= 0 {
+                    atom expected_node = ctx.infer.tys.get(infer_resolve(ctx.infer, enum_ty))
+                    if vi < expected_node.args.len() {
+                        vars.push(expected_node.args.get(vi))
+                    } else {
+                        vars.push(infer_fresh(ctx.infer))
+                    }
+                } else {
+                    vars.push(infer_fresh(ctx.infer))
+                }
+                vi += 1
+            }
+            atom out: int = ty_con(ctx.infer.tys, recv_node.text)
+            shadow out_node = ctx.infer.tys.get(out)
+            shadow oi: int = 0
+            while oi < vars.len() {
+                out_node.args.push(vars.get(oi))
+                oi += 1
+            }
+            ctx.infer.tys.set(out, out_node)
+            return out
+        }
+        // A type name with a field that is not a variant:
+        // associated values are not part of the language;
+        // defer rather than guess.
+        return infer_unknown(ctx.infer)
+    }
+    atom recv_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
+    atom resolved: int = infer_resolve(ctx.infer, recv_ty)
+    atom recv = ctx.infer.tys.get(resolved)
+    if recv.kind == TY_TUPLE {
+        atom index: int = tc_tuple_index(node.text)
+        if index >= 0 && index < recv.args.len() { return recv.args.get(index) }
+        diag_emit(diags, "XP2019", f"no field `{node.text}` on type `{infer_render(ctx.infer, resolved)}`", node.lo, node.hi)
+        return infer_unknown(ctx.infer)
+    }
+    atom head: str = infer_head(ctx.infer, resolved)
+    atom forge_node: int = defs_forge(ctx.db, head)
+    if forge_node >= 0 {
+        atom field: int = defs_child(nodes, forge_node, node.text)
+        if field < 0 {
+            diag_emit(diags, "XP2019", f"no field `{node.text}` on type `{head}`", node.lo, node.hi)
+            return infer_unknown(ctx.infer)
+        }
+        shadow names: Vec<str> = spawn Vec<str> {}
+        shadow bounds: Vec<str> = spawn Vec<str> {}
+        generics_parse(nodes.get(forge_node).generics, names, bounds)
+        shadow vars: Vec<int> = spawn Vec<int> {}
+        shadow gi: int = 0
+        while gi < names.len() {
+            if gi < recv.args.len() {
+                vars.push(recv.args.get(gi))
+            } else {
+                vars.push(infer_fresh(ctx.infer))
+            }
+            gi += 1
+        }
+        return infer_type_text(ctx.infer, nodes.get(field).aux, names, names, vars)
+    }
+    if head == "" || infer_is_unknown(ctx.infer, resolved) { return infer_unknown(ctx.infer) }
+    if recv.kind == TY_PARAM { return infer_unknown(ctx.infer) }
+    if ty_is_primitive_name(head) || head == "Vec" || head == "Map" || head == "Set" {
+        diag_emit(diags, "XP2019", f"no field `{node.text}` on type `{head}`", node.lo, node.hi)
+        return infer_unknown(ctx.infer)
+    }
+    // A type from a linked module: its fields are not loaded.
+    return infer_unknown(ctx.infer)
+}
+
+pulse tc_tuple_index(text: str) -> int {
+    if text.len() == 0 { return -1 }
+    shadow value: int = 0
+    shadow i: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b < 48 || b > 57 { return -1 }
+        value = value * 10 + (b - 48)
+        i += 1
+    }
+    return value
+}
+
+// spawn Type { field: value, ... }, tuple and array literals.
+pulse tc_spawn_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    if node.text == "()" {
+        shadow elems: Vec<int> = spawn Vec<int> {}
+        shadow elem: int = node.a
+        shadow position: int = 0
+        while elem >= 0 {
+            shadow elem_expected: int = -1
+            if expected >= 0 {
+                atom expected_resolved: int = infer_resolve(ctx.infer, expected)
+                atom expected_node = ctx.infer.tys.get(expected_resolved)
+                if expected_node.kind == TY_TUPLE && position < expected_node.args.len() {
+                    elem_expected = expected_node.args.get(position)
+                }
+            }
+            elems.push(tc_expr(ctx, nodes, elem, elem_expected, diags))
+            position += 1
+            elem = nodes.get(elem).c
+        }
+        atom out: int = ty_new(ctx.infer.tys, TY_TUPLE, "")
+        shadow out_node = ctx.infer.tys.get(out)
+        shadow i: int = 0
+        while i < elems.len() {
+            out_node.args.push(elems.get(i))
+            i += 1
+        }
+        ctx.infer.tys.set(out, out_node)
+        return out
+    }
+    if node.text == "[]" {
+        shadow elem_ty: int = infer_fresh(ctx.infer)
+        if expected >= 0 && infer_head(ctx.infer, expected) == "Vec" {
+            atom expected_node = ctx.infer.tys.get(infer_resolve(ctx.infer, expected))
+            if expected_node.args.len() == 1 { elem_ty = expected_node.args.get(0) }
+        }
+        shadow elem: int = node.a
+        while elem >= 0 {
+            atom actual: int = tc_expr(ctx, nodes, elem, elem_ty, diags)
+            tc_expect(ctx, elem_ty, actual, nodes.get(elem), "element", false, diags)
+            elem = nodes.get(elem).c
+        }
+        return ty_con1(ctx.infer.tys, "Vec", elem_ty)
+    }
+    atom spawn_ty: int = tc_type_text(ctx, node.text)
+    atom head: str = infer_head(ctx.infer, spawn_ty)
+    atom forge_node: int = defs_forge(ctx.db, head)
+    shadow field: int = node.a
+    shadow position: int = 0
+    while field >= 0 {
+        atom field_node = nodes.get(field)
+        shadow expected_field: int = -1
+        if forge_node >= 0 {
+            shadow decl: int = -1
+            if field_node.text != "" {
+                decl = defs_child(nodes, forge_node, field_node.text)
+            } else {
+                decl = defs_child_at(nodes, forge_node, position)
+            }
+            if decl >= 0 {
+                shadow names: Vec<str> = spawn Vec<str> {}
+                shadow bounds: Vec<str> = spawn Vec<str> {}
+                generics_parse(nodes.get(forge_node).generics, names, bounds)
+                shadow vars: Vec<int> = spawn Vec<int> {}
+                atom spawn_node = ctx.infer.tys.get(infer_resolve(ctx.infer, spawn_ty))
+                shadow gi: int = 0
+                while gi < names.len() {
+                    if gi < spawn_node.args.len() {
+                        vars.push(spawn_node.args.get(gi))
+                    } else {
+                        vars.push(infer_fresh(ctx.infer))
+                    }
+                    gi += 1
+                }
+                expected_field = infer_type_text(ctx.infer, nodes.get(decl).aux, names, names, vars)
+            }
+        }
+        if head == "Vec" {
+            atom spawn_node = ctx.infer.tys.get(infer_resolve(ctx.infer, spawn_ty))
+            if spawn_node.args.len() == 1 { expected_field = spawn_node.args.get(0) }
+        }
+        if field_node.a >= 0 {
+            atom actual: int = tc_expr(ctx, nodes, field_node.a, expected_field, diags)
+            if expected_field >= 0 {
+                tc_expect(ctx, expected_field, actual, field_node, "field initializer", false, diags)
+            }
+        }
+        position += 1
+        field = field_node.c
+    }
+    return spawn_ty
+}
+
+pulse defs_child_at(nodes: ref Vec<Node>, parent: int, index: int) -> int {
+    if parent < 0 { return -1 }
+    shadow child: int = nodes.get(parent).a
+    shadow i: int = 0
+    while child >= 0 {
+        if i == index { return child }
+        i += 1
+        child = nodes.get(child).c
+    }
+    return -1
+}
+
+// A closure: parameter types from annotation or the expected
+// pulse type (XP2060 when neither), return type likewise.
+pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    shadow expected_params: Vec<int> = spawn Vec<int> {}
+    shadow expected_ret: int = -1
+    if expected >= 0 {
+        atom expected_resolved: int = infer_resolve(ctx.infer, expected)
+        atom expected_node = ctx.infer.tys.get(expected_resolved)
+        if expected_node.kind == TY_FN {
+            shadow i: int = 0
+            while i < expected_node.args.len() {
+                expected_params.push(expected_node.args.get(i))
+                i += 1
+            }
+            expected_ret = expected_node.a
+        }
+    }
+    atom mark: int = ctx.names.len()
+    shadow param_tys: Vec<int> = spawn Vec<int> {}
+    shadow param: int = node.a
+    shadow position: int = 0
+    while param >= 0 {
+        atom param_node = nodes.get(param)
+        shadow param_ty: int = -1
+        if param_node.aux != "" {
+            param_ty = tc_type_text(ctx, param_node.aux)
+        } else {
+            if position < expected_params.len() {
+                param_ty = expected_params.get(position)
+            } else {
+                diag_emit(diags, "XP2060", f"cannot infer the type of closure parameter `{param_node.text}`", param_node.lo, param_node.hi)
+                param_ty = infer_unknown(ctx.infer)
+            }
+        }
+        param_tys.push(param_ty)
+        tc_push(ctx, param_node.text, param_ty, false)
+        position += 1
+        param = param_node.c
+    }
+    shadow ret_ty: int = expected_ret
+    if node.aux != "" { ret_ty = tc_type_text(ctx, node.aux) }
+    if ret_ty < 0 { ret_ty = infer_fresh(ctx.infer) }
+    if node.b >= 0 {
+        atom body = nodes.get(node.b)
+        if body.kind == ND_BLOCK {
+            atom saved_return: int = ctx.return_ty
+            ctx.return_ty = ret_ty
+            tc_block(ctx, nodes, node.b, diags)
+            ctx.return_ty = saved_return
+        } else {
+            atom actual: int = tc_expr(ctx, nodes, node.b, ret_ty, diags)
+            tc_expect(ctx, ret_ty, actual, body, "return value", false, diags)
+        }
+    }
+    tc_truncate(ctx, mark)
+    atom out: int = ty_new(ctx.infer.tys, TY_FN, "")
+    shadow out_node = ctx.infer.tys.get(out)
+    out_node.a = ret_ty
+    shadow i: int = 0
+    while i < param_tys.len() {
+        out_node.args.push(param_tys.get(i))
+        i += 1
+    }
+    ctx.infer.tys.set(out, out_node)
+    return out
+}
+
+pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return infer_unknown(ctx.infer) }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT { return tc_int_literal(ctx, node.text) }
+    if node.kind == ND_FLOAT { return tc_float_literal(ctx, node.text) }
+    if node.kind == ND_STR { return infer_con(ctx.infer, "str") }
+    if node.kind == ND_CHAR { return infer_con(ctx.infer, "char") }
+    if node.kind == ND_BOOL { return infer_con(ctx.infer, "bool") }
+    if node.kind == ND_IDENT {
+        atom found: int = tc_lookup(ctx, node.text)
+        if found >= 0 { return found }
+        atom pulse_node: int = defs_pulse(ctx.db, node.text)
+        if pulse_node >= 0 {
+            // A plain pulse used as a closure value.
+            return tc_pulse_fn_ty(ctx, nodes, pulse_node)
+        }
+        return infer_unknown(ctx.infer)
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "?" {
+            atom operand: int = tc_expr(ctx, nodes, node.a, -1, diags)
+            atom head: str = infer_head(ctx.infer, operand)
+            if head == "Result" || head == "Option" {
+                atom operand_node = ctx.infer.tys.get(infer_resolve(ctx.infer, operand))
+                if operand_node.args.len() >= 1 { return operand_node.args.get(0) }
+                return infer_fresh(ctx.infer)
+            }
+            if head != "" && !infer_is_var(ctx.infer, operand) {
+                diag_emit(diags, "XP2042", f"`?` applied to a non-Result/Option value of type `{infer_render(ctx.infer, operand)}`", node.lo, node.hi)
+            }
+            return infer_unknown(ctx.infer)
+        }
+        atom operand: int = tc_expr(ctx, nodes, node.a, -1, diags)
+        if node.text == "!" {
+            atom bool_ty: int = infer_con(ctx.infer, "bool")
+            tc_expect(ctx, bool_ty, operand, node, "operand", false, diags)
+            return infer_con(ctx.infer, "bool")
+        }
+        atom head: str = infer_head(ctx.infer, operand)
+        if node.text == "-" && (head == "u8" || head == "u16" || head == "u32" || head == "u64" || head == "usize" || head == "uint") {
+            diag_emit(diags, "XP2052", f"unary `-` on an unsigned type `{head}`", node.lo, node.hi)
+        }
+        if head == "char" {
+            diag_emit(diags, "XP2055", "operator not defined for `char`", node.lo, node.hi)
+            return infer_unknown(ctx.infer)
+        }
+        return operand
+    }
+    if node.kind == ND_BINARY {
+        atom left: int = tc_expr(ctx, nodes, node.a, -1, diags)
+        atom right: int = tc_expr(ctx, nodes, node.b, -1, diags)
+        return tc_binary_result(ctx, node.text, left, right, node, diags)
+    }
+    if node.kind == ND_FIELD { return tc_field_expr(ctx, nodes, idx, expected, diags) }
+    if node.kind == ND_SPAWN { return tc_spawn_expr(ctx, nodes, idx, expected, diags) }
+    if node.kind == ND_CLOSURE { return tc_closure_expr(ctx, nodes, idx, expected, diags) }
+    if node.kind == ND_INDEX {
+        atom recv_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
+        atom index_ty: int = tc_expr(ctx, nodes, node.b, -1, diags)
+        atom int_ty: int = infer_con(ctx.infer, "int")
+        tc_expect(ctx, int_ty, index_ty, nodes.get(node.b), "index", false, diags)
+        atom head: str = infer_head(ctx.infer, recv_ty)
+        if head == "Vec" {
+            atom recv_node = ctx.infer.tys.get(infer_resolve(ctx.infer, recv_ty))
+            if recv_node.args.len() == 1 { return recv_node.args.get(0) }
+            return infer_unknown(ctx.infer)
+        }
+        if head != "" && !infer_is_var(ctx.infer, recv_ty) {
+            diag_emit(diags, "XP2059", f"[] indexing is only supported on Vec; receiver has type `{infer_render(ctx.infer, recv_ty)}`", node.lo, node.hi)
+        }
+        return infer_unknown(ctx.infer)
+    }
+    if node.kind == ND_CALL { return tc_call(ctx, nodes, idx, expected, diags) }
+    if node.kind == ND_PROBE || node.kind == ND_IF || node.kind == ND_BLOCK {
+        tc_stmt(ctx, nodes, idx, diags)
+        return infer_unknown(ctx.infer)
+    }
+    // A statement-shaped node in expression position: check
+    // its children so nothing is silently skipped.
+    if node.a >= 0 { tc_expr(ctx, nodes, node.a, -1, diags) }
+    if node.b >= 0 { tc_expr(ctx, nodes, node.b, -1, diags) }
+    return infer_unknown(ctx.infer)
+}
+
+// The pulse type of a declared pulse used as a value; its
+// generics instantiate fresh, as at a call site.
+pulse tc_pulse_fn_ty(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int) -> int {
+    atom node = nodes.get(pulse_node)
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    shadow vars: Vec<int> = spawn Vec<int> {}
+    generics_instantiate(ctx.infer, node.generics, "", ctx.param_names, names, bounds, vars)
+    shadow param_tys: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < defs_sig_param_count(nodes, pulse_node) {
+        atom param: int = defs_sig_param_at(nodes, pulse_node, i)
+        param_tys.push(infer_type_text(ctx.infer, nodes.get(param).aux, names, names, vars))
+        i += 1
+    }
+    atom ret_ty: int = infer_type_text(ctx.infer, node.aux, names, names, vars)
+    atom out: int = ty_new(ctx.infer.tys, TY_FN, "")
+    shadow out_node = ctx.infer.tys.get(out)
+    out_node.a = ret_ty
+    shadow j: int = 0
+    while j < param_tys.len() {
+        out_node.args.push(param_tys.get(j))
+        j += 1
+    }
+    ctx.infer.tys.set(out, out_node)
+    return out
+}

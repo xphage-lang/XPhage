@@ -134,6 +134,7 @@ pulse p_parse_unary(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<
 
 pulse p_parse_postfix(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
     shadow expr: int = p_parse_primary(p, toks, nodes, diags)
+    shadow call_generics: str = ""
     while true {
         atom tok = p_peek(p, toks)
         if tok.text == "::" {
@@ -171,7 +172,7 @@ pulse p_parse_postfix(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
                 scan_pos += 1
             }
             if generic_ok {
-                p_parse_generics(p, toks)
+                call_generics = p_parse_generics(p, toks)
             } else {
                 p.pos = save
                 return expr
@@ -211,6 +212,12 @@ pulse p_parse_postfix(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
             }
             p_expect(p, toks, diags, ")")
             atom node: int = ast_new(nodes, ND_CALL, "", tok.lo, tok.hi)
+            if call_generics != "" {
+                shadow gdecl = nodes.get(node)
+                gdecl.generics = call_generics
+                nodes.set(node, gdecl)
+                call_generics = ""
+            }
             ast_set_a(nodes, node, expr)
             ast_set_b(nodes, node, first_arg)
             expr = node
@@ -225,7 +232,8 @@ pulse p_parse_primary(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
     atom tok = p_bump(p, toks)
     if tok.kind == TK_INT { return ast_new(nodes, ND_INT, tok.text, tok.lo, tok.hi) }
     if tok.kind == TK_FLOAT { return ast_new(nodes, ND_FLOAT, tok.text, tok.lo, tok.hi) }
-    if tok.kind == TK_STR || tok.kind == TK_CHAR { return ast_new(nodes, ND_STR, tok.text, tok.lo, tok.hi) }
+    if tok.kind == TK_STR { return ast_new(nodes, ND_STR, tok.text, tok.lo, tok.hi) }
+    if tok.kind == TK_CHAR { return ast_new(nodes, ND_CHAR, tok.text, tok.lo, tok.hi) }
     if tok.text == "true" || tok.text == "false" {
         return ast_new(nodes, ND_BOOL, tok.text, tok.lo, tok.hi)
     }
@@ -626,7 +634,12 @@ pulse p_parse_enum(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
                 atom tok = p_bump(p, toks)
                 if tok.text == "(" { depth += 1 }
                 if tok.text == ")" { depth -= 1 }
-                if depth > 0 { payload = f"{payload}{tok.text}" }
+                if depth > 0 {
+                    payload = f"{payload}{tok.text}"
+                    if tok.text == "ref" || tok.text == "mut_ref" || tok.text == "own" {
+                        payload = f"{payload} "
+                    }
+                }
             }
             shadow vdecl = nodes.get(variant)
             vdecl.aux = payload
@@ -651,11 +664,17 @@ pulse p_parse_method(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec
     shadow item: int = -1
     if p_at(p, toks, "pulse") {
         item = p_parse_pulse(p, toks, nodes, diags)
+        shadow adecl = nodes.get(item)
+        adecl.assoc = 1
+        nodes.set(item, adecl)
     } else {
         // Synthesise the missing pulse keyword positionally.
         atom name = p_peek(p, toks)
         item = ast_new(nodes, ND_PULSE, name.text, name.lo, name.hi)
         p_bump(p, toks)
+        shadow mgdecl = nodes.get(item)
+        mgdecl.generics = p_parse_generics(p, toks)
+        nodes.set(item, mgdecl)
         p_expect(p, toks, diags, "(")
         shadow first: int = -1
         shadow last: int = -1
@@ -707,14 +726,27 @@ pulse p_parse_nexus(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<
     return node
 }
 
+// impl [<generics>] [Nexus for] Type { methods }
+// Inherent impls name only the type; nexus impls name the
+// nexus and the target. text is the nexus ("" when inherent),
+// aux the target type text, generics the impl parameters.
 pulse p_parse_impl(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
     atom kw = p_bump(p, toks)
+    shadow generics: str = p_parse_generics(p, toks)
     atom name = p_bump(p, toks)
-    atom node: int = ast_new(nodes, ND_IMPL, name.text, kw.lo, name.hi)
-    p_parse_generics(p, toks)
-    p_expect(p, toks, diags, "for")
+    shadow name_generics: str = p_parse_generics(p, toks)
+    shadow nexus_name: str = ""
+    shadow target: str = ""
+    if p_eat(p, toks, "for") {
+        nexus_name = name.text
+        target = p_parse_type(p, toks)
+    } else {
+        target = f"{name.text}{name_generics}"
+    }
+    atom node: int = ast_new(nodes, ND_IMPL, nexus_name, kw.lo, name.hi)
     shadow decl = nodes.get(node)
-    decl.aux = p_parse_type(p, toks)
+    decl.aux = target
+    decl.generics = generics
     nodes.set(node, decl)
     p_expect(p, toks, diags, "{")
     shadow first: int = -1
@@ -847,7 +879,7 @@ pulse parse_module(toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_re
                 // Remaining signatures chain through c of the last
                 // item appended below via aux marker on first.
                 shadow edecl = nodes.get(item)
-                edecl.aux = "extern"
+                edecl.value = 1
                 nodes.set(item, edecl)
             } else {
                 shadow save: int = p.allow_no_body

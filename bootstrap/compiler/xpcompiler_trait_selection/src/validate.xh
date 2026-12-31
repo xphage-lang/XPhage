@@ -1,0 +1,147 @@
+// xpcompiler_trait_selection/validate -- impl declarations
+// checked against their nexus, coherence and the orphan
+// rule. Signature comparison is textual after substituting
+// Self with the impl target and stripping spaces, with the
+// numeric aliases canonicalised: a nexus declares the shape
+// once, and every impl must match it exactly (XP2017).
+
+// Type text with spaces stripped and Self replaced by the
+// impl target, so `-> Self` in a nexus and `-> Dog` in
+// `impl Named for Dog` compare equal.
+pulse trait_normalise(text: str, self_target: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        atom is_alpha: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if is_alpha {
+            atom start: int = i
+            while i < text.len() && generics_is_ident_byte(cast(text.byte_at(i), int)) { i += 1 }
+            atom word: str = text.slice(start, i)
+            if word == "Self" {
+                out = f"{out}{trait_normalise(self_target, self_target)}"
+            } else {
+                out = f"{out}{ty_canon_name(word)}"
+            }
+        } else {
+            if b != 32 { out = f"{out}{text.slice(i, i + 1)}" }
+            i += 1
+        }
+    }
+    return out
+}
+
+pulse trait_sig_matches(nodes: ref Vec<Node>, nexus_method: int, impl_method: int, target: str) -> bool {
+    if trait_method_is_assoc(nodes, nexus_method) != trait_method_is_assoc(nodes, impl_method) {
+        return false
+    }
+    if defs_sig_param_count(nodes, nexus_method) != defs_sig_param_count(nodes, impl_method) {
+        return false
+    }
+    shadow i: int = 0
+    while i < defs_sig_param_count(nodes, nexus_method) {
+        atom expected: str = trait_normalise(nodes.get(defs_sig_param_at(nodes, nexus_method, i)).aux, target)
+        atom actual: str = trait_normalise(nodes.get(defs_sig_param_at(nodes, impl_method, i)).aux, target)
+        if expected != actual { return false }
+        i += 1
+    }
+    shadow expected_ret: str = trait_normalise(nodes.get(nexus_method).aux, target)
+    shadow actual_ret: str = trait_normalise(nodes.get(impl_method).aux, target)
+    if expected_ret == "" { expected_ret = "void" }
+    if actual_ret == "" { actual_ret = "void" }
+    return expected_ret == actual_ret
+}
+
+// Do two impl targets overlap -- could one type match both?
+// Equal targets do; a generic impl overlaps a concrete one
+// with the same head (impl<T> N for Box<T> and impl N for
+// Box<int>), as does an alpha-renamed generic.
+pulse trait_targets_overlap(nodes: ref Vec<Node>, db: ref DeclDb, left: int, right: int) -> bool {
+    atom left_target: str = trait_normalise(db.impl_target.get(left), "")
+    atom right_target: str = trait_normalise(db.impl_target.get(right), "")
+    if left_target == right_target { return true }
+    if defs_type_head(db.impl_target.get(left)) != defs_type_head(db.impl_target.get(right)) {
+        return false
+    }
+    atom left_generics: str = nodes.get(db.impl_nodes.get(left)).generics
+    atom right_generics: str = nodes.get(db.impl_nodes.get(right)).generics
+    return left_generics.len() > 2 || right_generics.len() > 2
+}
+
+pulse trait_validate_one_impl(db: ref DeclDb, nodes: ref Vec<Node>, lib_names: ref Vec<str>, impl_idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom impl_node: int = db.impl_nodes.get(impl_idx)
+    atom node = nodes.get(impl_node)
+    atom nexus_name: str = db.impl_nexus.get(impl_idx)
+    atom target: str = db.impl_target.get(impl_idx)
+    if nexus_name == "" { return 0 }
+    shadow errors: int = 0
+    // Coherence: an earlier impl of the same nexus for an
+    // overlapping target already exists.
+    shadow earlier: int = 0
+    while earlier < impl_idx {
+        if db.impl_nexus.get(earlier) == nexus_name {
+            if trait_targets_overlap(nodes, db, earlier, impl_idx) {
+                diag_emit(diags, "XP2022", f"duplicate `impl {nexus_name} for {target}`: this type already implements this nexus", node.lo, node.hi)
+                errors += 1
+                earlier = impl_idx
+            }
+        }
+        earlier += 1
+    }
+    atom nexus_node: int = defs_nexus(db, nexus_name)
+    if nexus_node < 0 {
+        if !trait_in_names(lib_names, nexus_name) && nexus_name != "Numeric" {
+            diag_emit(diags, "XP2016", f"unknown nexus `{nexus_name}`", node.lo, node.hi)
+            return errors + 1
+        }
+        // Orphan rule: the nexus is foreign, so the type must
+        // be local -- otherwise the nexus's own module could
+        // add this impl and the two would compete.
+        atom head: str = defs_type_head(target)
+        if !defs_is_local_type(db, head) {
+            diag_emit(diags, "XP2023", f"orphan impl of nexus `{nexus_name}` for type `{target}`: neither the nexus nor the type is defined here", node.lo, node.hi)
+            errors += 1
+        }
+        return errors
+    }
+    // Every required nexus method must be provided, with a
+    // matching signature; default methods may be overridden
+    // but must still match.
+    shadow method: int = nodes.get(nexus_node).a
+    while method >= 0 {
+        atom decl = nodes.get(method)
+        atom provided: int = defs_child(nodes, impl_node, decl.text)
+        if provided < 0 {
+            if decl.b < 0 {
+                diag_emit(diags, "XP2015", f"`impl {nexus_name} for {target}` is missing method `{decl.text}`", node.lo, node.hi)
+                errors += 1
+            }
+        } else {
+            if !trait_sig_matches(nodes, method, provided, target) {
+                diag_emit(diags, "XP2017", f"method `{decl.text}` in `impl {nexus_name} for {target}` does not match the signature declared by nexus `{nexus_name}`", nodes.get(provided).lo, nodes.get(provided).hi)
+                errors += 1
+            }
+        }
+        method = decl.c
+    }
+    shadow provided_method: int = node.a
+    while provided_method >= 0 {
+        atom decl = nodes.get(provided_method)
+        if defs_child(nodes, nexus_node, decl.text) < 0 {
+            diag_emit(diags, "XP2018", f"method `{decl.text}` is not a member of nexus `{nexus_name}`", decl.lo, decl.hi)
+            errors += 1
+        }
+        provided_method = decl.c
+    }
+    return errors
+}
+
+pulse trait_validate_impls(db: ref DeclDb, nodes: ref Vec<Node>, lib_names: ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+    shadow errors: int = 0
+    shadow i: int = 0
+    while i < db.impl_nexus.len() {
+        errors += trait_validate_one_impl(db, nodes, lib_names, i, diags)
+        i += 1
+    }
+    return errors
+}

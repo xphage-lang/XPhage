@@ -1,0 +1,124 @@
+// xpcompiler_infer/generics -- generic parameter lists and
+// instantiation. A declaration's generics text ("<T: Cmp +
+// Clone, E>") parses into parameter names and, per parameter,
+// its nexus bounds joined with '+'. Instantiating a generic
+// pulse, forge, enum or impl at a use site gives every
+// parameter a fresh inference variable; explicit type
+// arguments (identity<int>(7)) bind theirs first, and the
+// remaining variables are pinned by argument and expected
+// types through unification. Bounds become obligations for
+// xpcompiler_trait_selection once the variables are pinned.
+
+pulse generics_is_ident_byte(b: int) -> bool {
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    if b >= 48 && b <= 57 { return true }
+    return b == 95
+}
+
+// Split "<T: Cmp + Clone, E>" into names and bounds. Bounds
+// for a parameter are stored '+'-joined, "" when unbounded.
+pulse generics_parse(text: str, names: mut_ref Vec<str>, bounds: mut_ref Vec<str>) -> int {
+    shadow i: int = 0
+    if i < text.len() && text.byte_at(i) == 60u8 { i += 1 }
+    while i < text.len() {
+        while i < text.len() && text.byte_at(i) == 32u8 { i += 1 }
+        if i >= text.len() || text.byte_at(i) == 62u8 { break }
+        atom start: int = i
+        while i < text.len() && generics_is_ident_byte(cast(text.byte_at(i), int)) { i += 1 }
+        if i == start { break }
+        names.push(text.slice(start, i))
+        shadow bound: str = ""
+        while i < text.len() && text.byte_at(i) == 32u8 { i += 1 }
+        if i < text.len() && text.byte_at(i) == 58u8 {
+            i += 1
+            // Bound list runs to the next top-level ',' or '>'.
+            shadow depth: int = 0
+            while i < text.len() {
+                atom b: int = cast(text.byte_at(i), int)
+                if b == 60 { depth += 1 }
+                if b == 62 {
+                    if depth == 0 { break }
+                    depth -= 1
+                }
+                if b == 44 && depth == 0 { break }
+                if b != 32 { bound = f"{bound}{text.slice(i, i + 1)}" }
+                i += 1
+            }
+        }
+        bounds.push(bound)
+        while i < text.len() && text.byte_at(i) == 32u8 { i += 1 }
+        if i < text.len() && text.byte_at(i) == 44u8 { i += 1 }
+    }
+    return names.len()
+}
+
+// Split explicit type arguments "<int, Vec<str>>" at
+// top-level commas into type texts.
+pulse generics_parse_args(text: str, out: mut_ref Vec<str>) -> int {
+    if text.len() < 2 { return 0 }
+    shadow i: int = 1
+    shadow start: int = 1
+    shadow depth: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 60 { depth += 1 }
+        if b == 62 {
+            if depth == 0 {
+                if i > start { out.push(text.slice(start, i)) }
+                return out.len()
+            }
+            depth -= 1
+        }
+        if b == 44 && depth == 0 {
+            out.push(text.slice(start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    return out.len()
+}
+
+// Does a bounds string ("Cmp+Clone") name this nexus?
+pulse generics_bound_has(bounds: str, nexus_name: str) -> bool {
+    shadow start: int = 0
+    shadow i: int = 0
+    while i <= bounds.len() {
+        if i == bounds.len() || bounds.byte_at(i) == 43u8 {
+            if bounds.slice(start, i) == nexus_name { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+// Fresh variables for a parameter list, with explicit type
+// arguments bound first. `caller_params` are the generic
+// parameters in scope at the use site, so an explicit
+// argument naming one (f<T>(x) inside a generic pulse)
+// stays a parameter. Returns the parameter count; a count
+// mismatch on explicit arguments is the caller's diagnostic
+// (XP2013), reported through `explicit_count`.
+pulse generics_instantiate(ctx: mut_ref InferCtx, generics_text: str, explicit_text: str, caller_params: ref Vec<str>, names: mut_ref Vec<str>, bounds: mut_ref Vec<str>, vars: mut_ref Vec<int>) -> int {
+    generics_parse(generics_text, names, bounds)
+    shadow explicit: Vec<str> = spawn Vec<str> {}
+    generics_parse_args(explicit_text, explicit)
+    shadow i: int = 0
+    while i < names.len() {
+        if i < explicit.len() {
+            shadow none: Vec<str> = spawn Vec<str> {}
+            shadow no_repl: Vec<int> = spawn Vec<int> {}
+            vars.push(infer_type_text(ctx, explicit.get(i), caller_params, none, no_repl))
+        } else {
+            vars.push(infer_fresh(ctx))
+        }
+        i += 1
+    }
+    return names.len()
+}
+
+pulse generics_explicit_count(explicit_text: str) -> int {
+    shadow explicit: Vec<str> = spawn Vec<str> {}
+    return generics_parse_args(explicit_text, explicit)
+}

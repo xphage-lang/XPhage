@@ -25,6 +25,40 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler type inference and nexus selection: new
+  `xpcompiler_infer` (unification with occurs check,
+  literal-variable defaulting, generic instantiation) and
+  `xpcompiler_trait_selection` (bound obligations, method and
+  associated-function selection, impl validation, coherence,
+  orphan rule) modules in the bootstrap pipeline, structured
+  types and a declaration registry in `xpcompiler_middle`,
+  and a rewritten `xpcompiler_hir_typeck` (checker/expr/call)
+  driving them — generic parameters are pinned by explicit
+  type arguments, the expected return type and the arguments,
+  expected types propagate into initialisers, returns, spawn
+  fields, probe arms and closures, and method calls resolve
+  through inherent/nexus impls, type-parameter bounds and the
+  builtin Vec/Map/Set/str tables. Diagnostics match stage 0
+  code for code: XP2002 unknown function, XP2003 not
+  callable, XP2004 arity, XP2012 bound not satisfied, XP2013
+  generic argument mismatch, XP2015-XP2019 nexus/impl/method
+  errors, XP2022 duplicate impl, XP2023 orphan impl, XP2042
+  `?` on a non-Result/Option, XP2050 sized numeric mismatch,
+  XP2057/XP2058 str methods, XP2059 indexing, XP2060 closure
+  parameter, XP2065 mismatched types, XP2078 iterating a
+  non-Vec; 42 inference tests join the front-end suite (81
+  total), and xpcompiler still checks all 9 examples, every
+  stdlib module and its own source clean, now with inferred
+  types. Parser now keeps explicit generic call arguments,
+  associated (`pulse`-marked) methods, inherent/generic
+  impls and char literals. Design record with primary-source
+  citations: `bootstrap/INFERENCE.md`. Known limits:
+  declarations come from the module being checked, so a
+  `~link`-ed stdlib pulse's signature is not loaded (its call
+  returns unknown) and an obligation against a linked nexus
+  is deferred unless an impl in the checked module satisfies
+  it.
+
 - xpcompiler ownership checking: new `xpcompiler_borrowck`
   module (place/expr/checker, 867 lines) in the bootstrap
   pipeline after type checking — value copies by default, only

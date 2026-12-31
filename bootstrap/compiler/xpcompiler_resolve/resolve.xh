@@ -28,7 +28,7 @@ pulse resolve_known(names: ref Vec<str>, name: str) -> bool {
 pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
-    if node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM {
+    if node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS || node.kind == ND_IMPL {
         atom mark: int = names.len()
         // Generic parameters <T: Bound, E> are in scope in the body.
         if node.generics.len() > 2 {
@@ -96,6 +96,17 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
         atom mark: int = names.len()
         resolve_walk(nodes, node.a, names, diags)
         while names.len() > mark { names.pop() }
+        resolve_walk(nodes, node.c, names, diags)
+        return 1
+    }
+    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
+        // A call to a name that does not exist is XP2002 in
+        // stage 0, distinct from an unresolved value XP2001.
+        atom callee = nodes.get(node.a)
+        if !resolve_known(names, callee.text) {
+            diag_emit(diags, "XP2002", f"cannot find function `{callee.text}` in this scope", callee.lo, callee.hi)
+        }
+        resolve_walk(nodes, node.b, names, diags)
         resolve_walk(nodes, node.c, names, diags)
         return 1
     }

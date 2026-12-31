@@ -1,0 +1,353 @@
+// xpcompiler_hir_typeck/call -- call inference: free pulses,
+// closures, enum variant constructors, associated functions
+// and method calls. A generic signature instantiates its
+// parameters as fresh variables; explicit type arguments
+// bind first, the expected return type second, then each
+// argument -- so the first constraint that fixes a parameter
+// wins and a later disagreement is XP2013. Bounds are
+// discharged after the arguments (XP2012). Method selection
+// itself lives in xpcompiler_trait_selection; the builtin
+// Vec/Map/Set/str method tables live here because they are
+// language surface, not impls.
+
+// Instantiate a signature (pulse or method) and check a call
+// against it. `names`/`vars` already carry the impl and Self
+// substitution for a method; the signature's own generics
+// are added here.
+pulse tc_call_signature(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, sig_node: int, call_node: ref Node, arg_nodes: ref Vec<int>, expected: int, base_names: ref Vec<str>, base_vars: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
+    atom sig = nodes.get(sig_node)
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow vars: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < base_names.len() {
+        names.push(base_names.get(i))
+        vars.push(base_vars.get(i))
+        i += 1
+    }
+    shadow own_names: Vec<str> = spawn Vec<str> {}
+    shadow own_bounds: Vec<str> = spawn Vec<str> {}
+    shadow own_vars: Vec<int> = spawn Vec<int> {}
+    generics_instantiate(ctx.infer, sig.generics, call_node.generics, ctx.param_names, own_names, own_bounds, own_vars)
+    atom explicit: int = generics_explicit_count(call_node.generics)
+    if explicit > 0 && explicit != own_names.len() {
+        diag_emit(diags, "XP2013", f"wrong number of type arguments: expected {own_names.len()}, found {explicit}", call_node.lo, call_node.hi)
+    }
+    shadow j: int = 0
+    while j < own_names.len() {
+        names.push(own_names.get(j))
+        vars.push(own_vars.get(j))
+        j += 1
+    }
+    shadow param_tys: Vec<int> = spawn Vec<int> {}
+    shadow required: int = 0
+    shadow k: int = 0
+    while k < defs_sig_param_count(nodes, sig_node) {
+        atom param: int = defs_sig_param_at(nodes, sig_node, k)
+        param_tys.push(infer_type_text(ctx.infer, nodes.get(param).aux, names, names, vars))
+        if nodes.get(param).a < 0 { required += 1 }
+        k += 1
+    }
+    atom ret_ty: int = infer_type_text(ctx.infer, sig.aux, names, names, vars)
+    if arg_nodes.len() < required || arg_nodes.len() > param_tys.len() {
+        diag_emit(diags, "XP2004", f"this function takes {param_tys.len()} argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+    }
+    // The expected type pins return-only parameters before
+    // the arguments are checked, as in stage 0.
+    if expected >= 0 { infer_unify(ctx.infer, ret_ty, expected) }
+    atom generic: bool = own_names.len() > 0
+    tc_check_args(ctx, nodes, arg_nodes, param_tys, generic, diags)
+    trait_check_bounds(ctx.infer, ctx.db, nodes, own_names, own_vars, own_bounds, ctx.param_names, ctx.param_bounds, ctx.lib_names, call_node, diags)
+    return ret_ty
+}
+
+pulse tc_call_fn_ty(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, fn_ty: int, call_node: ref Node, arg_nodes: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
+    atom resolved: int = infer_resolve(ctx.infer, fn_ty)
+    atom node = ctx.infer.tys.get(resolved)
+    if node.kind != TY_FN {
+        tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+        return infer_unknown(ctx.infer)
+    }
+    if arg_nodes.len() != node.args.len() {
+        diag_emit(diags, "XP2004", f"this function takes {node.args.len()} argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+    }
+    shadow param_tys: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < node.args.len() {
+        param_tys.push(node.args.get(i))
+        i += 1
+    }
+    tc_check_args(ctx, nodes, arg_nodes, param_tys, false, diags)
+    return node.a
+}
+
+// Builtin Vec/Map/Set/str methods. Returns the result type,
+// or -1 when the receiver head has no builtin table or the
+// method is not in it (the caller then reports XP2019, or
+// XP2057 for str). Arity errors are reported here.
+pulse tc_builtin_method(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, recv_ty: int, method: str, call_node: ref Node, arg_nodes: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
+    atom resolved: int = infer_resolve(ctx.infer, recv_ty)
+    atom recv = ctx.infer.tys.get(resolved)
+    atom head: str = infer_head(ctx.infer, resolved)
+    shadow param_tys: Vec<int> = spawn Vec<int> {}
+    shadow ret_ty: int = -1
+    shadow arity: int = -1
+    if head == "Vec" {
+        shadow elem: int = infer_unknown(ctx.infer)
+        if recv.args.len() == 1 { elem = recv.args.get(0) }
+        if method == "push" { arity = 1 param_tys.push(elem) ret_ty = infer_con(ctx.infer, "void") }
+        if method == "get" || method == "at" || method == "remove_at" { arity = 1 param_tys.push(infer_con(ctx.infer, "int")) ret_ty = elem }
+        if method == "set" { arity = 2 param_tys.push(infer_con(ctx.infer, "int")) param_tys.push(elem) ret_ty = elem }
+        if method == "pop" || method == "first" || method == "last" { arity = 0 ret_ty = elem }
+        if method == "len" || method == "size" { arity = 0 ret_ty = infer_con(ctx.infer, "int") }
+        if method == "is_empty" { arity = 0 ret_ty = infer_con(ctx.infer, "bool") }
+        if method == "clear" { arity = 0 ret_ty = infer_con(ctx.infer, "void") }
+        if method == "reserve" { arity = 1 param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, "void") }
+    }
+    if head == "Map" {
+        shadow key_ty: int = infer_unknown(ctx.infer)
+        shadow value_ty: int = infer_unknown(ctx.infer)
+        if recv.args.len() == 2 { key_ty = recv.args.get(0) value_ty = recv.args.get(1) }
+        if method == "set" { arity = 2 param_tys.push(key_ty) param_tys.push(value_ty) ret_ty = value_ty }
+        if method == "get" { arity = 1 param_tys.push(key_ty) ret_ty = value_ty }
+        if method == "get_or" { arity = 2 param_tys.push(key_ty) param_tys.push(value_ty) ret_ty = value_ty }
+        if method == "has" { arity = 1 param_tys.push(key_ty) ret_ty = infer_con(ctx.infer, "bool") }
+        if method == "remove" { arity = 1 param_tys.push(key_ty) ret_ty = infer_con(ctx.infer, "int") }
+        if method == "len" || method == "size" { arity = 0 ret_ty = infer_con(ctx.infer, "int") }
+        if method == "is_empty" { arity = 0 ret_ty = infer_con(ctx.infer, "bool") }
+        if method == "clear" { arity = 0 ret_ty = infer_con(ctx.infer, "void") }
+        if method == "keys" { arity = 0 ret_ty = ty_con1(ctx.infer.tys, "Vec", key_ty) }
+        if method == "values" { arity = 0 ret_ty = ty_con1(ctx.infer.tys, "Vec", value_ty) }
+    }
+    if head == "Set" {
+        shadow elem: int = infer_unknown(ctx.infer)
+        if recv.args.len() == 1 { elem = recv.args.get(0) }
+        if method == "add" || method == "has" { arity = 1 param_tys.push(elem) ret_ty = infer_con(ctx.infer, "bool") }
+        if method == "remove" { arity = 1 param_tys.push(elem) ret_ty = infer_con(ctx.infer, "int") }
+        if method == "len" || method == "size" { arity = 0 ret_ty = infer_con(ctx.infer, "int") }
+        if method == "is_empty" { arity = 0 ret_ty = infer_con(ctx.infer, "bool") }
+        if method == "clear" { arity = 0 ret_ty = infer_con(ctx.infer, "void") }
+        if method == "to_vec" { arity = 0 ret_ty = ty_con1(ctx.infer.tys, "Vec", elem) }
+    }
+    if head == "str" {
+        if method == "len" { arity = 0 ret_ty = infer_con(ctx.infer, "int") }
+        if method == "byte_at" { arity = 1 param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, "u8") }
+        if method == "char_at" { arity = 1 param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, "char") }
+        if method == "char_len_at" { arity = 1 param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, "int") }
+        if method == "slice" { arity = 2 param_tys.push(infer_con(ctx.infer, "int")) param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, "str") }
+    }
+    if arity < 0 { return -1 }
+    if arg_nodes.len() != arity {
+        shadow code: str = "XP2004"
+        if head == "str" { code = "XP2058" }
+        diag_emit(diags, code, f"`{head}.{method}` takes {arity} argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+    }
+    tc_check_args(ctx, nodes, arg_nodes, param_tys, false, diags)
+    return ret_ty
+}
+
+pulse tc_is_builtin_head(head: str) -> bool {
+    return head == "Vec" || head == "Map" || head == "Set" || head == "str"
+}
+
+// A method call on a receiver value.
+pulse tc_method_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, expected: int, diags: mut_ref Vec<Diag>) -> int {
+    atom call_node = nodes.get(call_idx)
+    atom field_node = nodes.get(call_node.a)
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    tc_arg_nodes(nodes, call_node.b, arg_nodes)
+    atom recv_ty: int = tc_expr(ctx, nodes, field_node.a, -1, diags)
+    atom head: str = infer_head(ctx.infer, recv_ty)
+    // A user impl method wins over a builtin of the same
+    // name and over a closure field.
+    shadow hit: MethodHit = spawn MethodHit {}
+    atom found: bool = trait_select_method(ctx.infer, ctx.db, nodes, recv_ty, field_node.text, false, ctx.param_names, ctx.param_bounds, ctx.lib_names, hit)
+    if found && !hit.deferred {
+        return tc_call_signature(ctx, nodes, hit.method_node, call_node, arg_nodes, expected, hit.names, hit.vars, diags)
+    }
+    if tc_is_builtin_head(head) {
+        atom builtin: int = tc_builtin_method(ctx, nodes, recv_ty, field_node.text, call_node, arg_nodes, diags)
+        if builtin >= 0 { return builtin }
+        if head == "str" {
+            diag_emit(diags, "XP2057", f"`str` has no method `{field_node.text}`", field_node.lo, field_node.hi)
+        } else {
+            diag_emit(diags, "XP2019", f"`{head}` has no method `{field_node.text}`", field_node.lo, field_node.hi)
+        }
+        tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+        return infer_unknown(ctx.infer)
+    }
+    if found && hit.deferred {
+        tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+        return infer_unknown(ctx.infer)
+    }
+    // A closure stored in a forge field.
+    atom forge_node: int = defs_forge(ctx.db, head)
+    if forge_node >= 0 && defs_child(nodes, forge_node, field_node.text) >= 0 {
+        atom field_ty: int = tc_field_expr(ctx, nodes, call_node.a, -1, diags)
+        atom resolved_field: int = infer_resolve(ctx.infer, field_ty)
+        if ctx.infer.tys.get(resolved_field).kind == TY_FN {
+            return tc_call_fn_ty(ctx, nodes, field_ty, call_node, arg_nodes, diags)
+        }
+        tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+        return infer_unknown(ctx.infer)
+    }
+    if head != "" && (ty_is_primitive_name(head) || defs_enum(ctx.db, head) >= 0 || forge_node >= 0) {
+        diag_emit(diags, "XP2019", f"no method `{field_node.text}` found for type `{head}`", field_node.lo, field_node.hi)
+        tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+        return infer_unknown(ctx.infer)
+    }
+    if infer_is_var(ctx.infer, recv_ty) || infer_is_unknown(ctx.infer, recv_ty) {
+        tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+        return infer_unknown(ctx.infer)
+    }
+    atom recv_resolved: int = infer_resolve(ctx.infer, recv_ty)
+    if ctx.infer.tys.get(recv_resolved).kind == TY_PARAM {
+        diag_emit(diags, "XP2019", f"no method `{field_node.text}` found for type `{head}`: it is not provided by the bounds of `{head}`", field_node.lo, field_node.hi)
+        tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+        return infer_unknown(ctx.infer)
+    }
+    // A type from a linked module: its impls are not loaded.
+    tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+    return infer_unknown(ctx.infer)
+}
+
+// Type.Variant(args), Type::assoc(args), T::assoc(args).
+pulse tc_assoc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, expected: int, diags: mut_ref Vec<Diag>) -> int {
+    atom call_node = nodes.get(call_idx)
+    atom field_node = nodes.get(call_node.a)
+    atom recv_node = nodes.get(field_node.a)
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    tc_arg_nodes(nodes, call_node.b, arg_nodes)
+    atom type_name: str = recv_node.text
+    // Enum variant constructor.
+    if type_name == "Option" || type_name == "Result" || defs_enum(ctx.db, type_name) >= 0 {
+        shadow enum_ty: int = -1
+        if expected >= 0 && infer_head(ctx.infer, expected) == type_name {
+            enum_ty = expected
+        } else {
+            if type_name == "Option" {
+                enum_ty = ty_con1(ctx.infer.tys, "Option", infer_fresh(ctx.infer))
+            } else {
+                if type_name == "Result" {
+                    enum_ty = ty_con2(ctx.infer.tys, "Result", infer_fresh(ctx.infer), infer_fresh(ctx.infer))
+                } else {
+                    atom enum_node: int = defs_enum(ctx.db, type_name)
+                    shadow names: Vec<str> = spawn Vec<str> {}
+                    shadow bounds: Vec<str> = spawn Vec<str> {}
+                    generics_parse(nodes.get(enum_node).generics, names, bounds)
+                    enum_ty = ty_con(ctx.infer.tys, type_name)
+                    shadow out_node = ctx.infer.tys.get(enum_ty)
+                    shadow gi: int = 0
+                    while gi < names.len() {
+                        out_node.args.push(infer_fresh(ctx.infer))
+                        gi += 1
+                    }
+                    ctx.infer.tys.set(enum_ty, out_node)
+                }
+            }
+        }
+        shadow payload: Vec<int> = spawn Vec<int> {}
+        tc_variant_payload(ctx, nodes, enum_ty, f"{type_name}.{field_node.text}", payload)
+        if payload.len() == 0 && arg_nodes.len() > 0 {
+            diag_emit(diags, "XP2004", f"variant `{type_name}.{field_node.text}` takes 0 argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+        }
+        if payload.len() > 0 && arg_nodes.len() != payload.len() {
+            diag_emit(diags, "XP2004", f"variant `{type_name}.{field_node.text}` takes {payload.len()} argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+        }
+        tc_check_args(ctx, nodes, arg_nodes, payload, false, diags)
+        return enum_ty
+    }
+    // Associated function on a type or a type parameter.
+    shadow recv_ty: int = -1
+    if ty_name_is_param(ctx.param_names, type_name) {
+        recv_ty = ty_new(ctx.infer.tys, TY_PARAM, type_name)
+        if type_name == "Self" && ctx.self_ty >= 0 { recv_ty = ctx.self_ty }
+    } else {
+        recv_ty = ty_con(ctx.infer.tys, type_name)
+    }
+    shadow hit: MethodHit = spawn MethodHit {}
+    atom found: bool = trait_select_method(ctx.infer, ctx.db, nodes, recv_ty, field_node.text, true, ctx.param_names, ctx.param_bounds, ctx.lib_names, hit)
+    if found && !hit.deferred {
+        return tc_call_signature(ctx, nodes, hit.method_node, call_node, arg_nodes, expected, hit.names, hit.vars, diags)
+    }
+    tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+    if found && hit.deferred { return infer_unknown(ctx.infer) }
+    if defs_is_local_type(ctx.db, type_name) || ty_name_is_param(ctx.param_names, type_name) || ty_is_primitive_name(type_name) {
+        diag_emit(diags, "XP2019", f"no associated function `{field_node.text}` found for type `{type_name}`", field_node.lo, field_node.hi)
+    }
+    return infer_unknown(ctx.infer)
+}
+
+pulse tc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    tc_arg_nodes(nodes, node.b, arg_nodes)
+    if callee.kind == ND_FIELD {
+        atom recv_node = nodes.get(callee.a)
+        if recv_node.kind == ND_IDENT && tc_lookup(ctx, recv_node.text) < 0 {
+            // Type.Variant / Type::assoc / T::assoc, unless
+            // the name is a pulse or a linked value.
+            if defs_pulse(ctx.db, recv_node.text) < 0 {
+                return tc_assoc_call(ctx, nodes, idx, expected, diags)
+            }
+        }
+        return tc_method_call(ctx, nodes, idx, expected, diags)
+    }
+    if callee.kind == ND_IDENT {
+        if callee.text == "cast" {
+            if arg_nodes.len() >= 1 { tc_expr(ctx, nodes, arg_nodes.get(0), -1, diags) }
+            if arg_nodes.len() >= 2 {
+                atom target_node = nodes.get(arg_nodes.get(1))
+                if target_node.kind == ND_IDENT {
+                    return tc_type_text(ctx, target_node.text)
+                }
+            }
+            return infer_unknown(ctx.infer)
+        }
+        if callee.text == "panic" {
+            tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+            return infer_fresh(ctx.infer)
+        }
+        if callee.text == "beam" || callee.text == "eprint" {
+            tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+            return infer_con(ctx.infer, "void")
+        }
+        atom bound_ty: int = tc_lookup(ctx, callee.text)
+        if bound_ty >= 0 {
+            atom resolved: int = infer_resolve(ctx.infer, bound_ty)
+            atom bound_node = ctx.infer.tys.get(resolved)
+            if bound_node.kind == TY_FN {
+                return tc_call_fn_ty(ctx, nodes, bound_ty, node, arg_nodes, diags)
+            }
+            if bound_node.kind == TY_VAR || bound_node.kind == TY_UNKNOWN {
+                tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+                return infer_unknown(ctx.infer)
+            }
+            diag_emit(diags, "XP2003", f"`{callee.text}` is not a function and cannot be called", callee.lo, callee.hi)
+            tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+            return infer_unknown(ctx.infer)
+        }
+        atom pulse_node: int = defs_pulse(ctx.db, callee.text)
+        if pulse_node >= 0 {
+            shadow none: Vec<str> = spawn Vec<str> {}
+            shadow no_vars: Vec<int> = spawn Vec<int> {}
+            return tc_call_signature(ctx, nodes, pulse_node, node, arg_nodes, expected, none, no_vars, diags)
+        }
+        // A ~link-ed stdlib pulse: its signature is not
+        // loaded, so the result is unknown and the arguments
+        // are checked only for internal consistency.
+        tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+        return infer_unknown(ctx.infer)
+    }
+    atom callee_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
+    atom resolved: int = infer_resolve(ctx.infer, callee_ty)
+    atom callee_node = ctx.infer.tys.get(resolved)
+    if callee_node.kind == TY_FN {
+        return tc_call_fn_ty(ctx, nodes, callee_ty, node, arg_nodes, diags)
+    }
+    if callee_node.kind != TY_VAR && callee_node.kind != TY_UNKNOWN {
+        diag_emit(diags, "XP2003", f"value of type `{infer_render(ctx.infer, resolved)}` is not callable", callee.lo, callee.hi)
+    }
+    tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+    return infer_unknown(ctx.infer)
+}

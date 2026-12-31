@@ -13,7 +13,9 @@ source
   -> xpcompiler_parse        AST            (xpcompiler_ast)
   -> xpcompiler_resolve      resolved names
   -> xpcompiler_ast_lowering HIR            (xpcompiler_hir)
-  -> xpcompiler_hir_typeck   typed HIR      (xpcompiler_middle::ty)
+  -> xpcompiler_hir_typeck   typed HIR      (xpcompiler_middle::ty,
+                                             xpcompiler_infer,
+                                             xpcompiler_trait_selection)
   -> xpcompiler_borrowck     ownership (XP3001-XP3008)
   -> xpcompiler_lint         warnings
   -> xpcompiler_mir          basic blocks / CFG
@@ -37,8 +39,10 @@ source
 | `xpcompiler_resolve` | `rustc_resolve` | scopes, XP2001 |
 | `xpcompiler_hir` | `rustc_hir` | implemented |
 | `xpcompiler_ast_lowering` | `rustc_ast_lowering` | desugaring |
-| `xpcompiler_middle` | `rustc_middle` | types; TyCtxt analogue grows here |
-| `xpcompiler_hir_typeck` | `rustc_hir_typeck` | stage-0 rules |
+| `xpcompiler_middle` | `rustc_middle` | structured types, declaration registry |
+| `xpcompiler_infer` | `rustc_infer` | unification, instantiation |
+| `xpcompiler_trait_selection` | `rustc_trait_selection` | obligations, method selection |
+| `xpcompiler_hir_typeck` | `rustc_hir_typeck` | inference-driving checker |
 | `xpcompiler_lint` | `rustc_lint` | unused-binding lint |
 | `xpcompiler_borrowck` | `rustc_borrowck` | ownership, XP3001-XP3008 |
 | `xpcompiler_mir` | `rustc_middle::mir` | basic blocks |
@@ -54,8 +58,7 @@ source
 
 Planned, in rustc order, each added only with a real
 implementation: `xpcompiler_expand` (macros),
-`xpcompiler_hir_analysis`, `xpcompiler_infer`,
-`xpcompiler_trait_selection`, `xpcompiler_pattern_analysis`,
+`xpcompiler_hir_analysis`, `xpcompiler_pattern_analysis`,
 `xpcompiler_mir_build`, `xpcompiler_mir_transform`,
 `xpcompiler_mir_dataflow`, `xpcompiler_monomorphize`,
 `xpcompiler_codegen_ssa`, `xpcompiler_codegen_llvm`,
@@ -83,3 +86,7 @@ stage 1 — the self-hosting proof, as in rustc's bootstrap.
   crate structure: https://rustc-dev-guide.rust-lang.org/overview.html
 - nightly-rustc crate index (crate names/layout):
   https://doc.rust-lang.org/1.101.0/nightly-rustc/index.html
+- Rust Compiler Development Guide — type inference and trait
+  solving: https://rustc-dev-guide.rust-lang.org/type-inference.html
+  and https://rustc-dev-guide.rust-lang.org/traits/resolution.html
+  (see INFERENCE.md for the design record)

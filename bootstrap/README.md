@@ -10,14 +10,19 @@ pipeline, query system and planned phases.
 
 ## Modules
 
-23 modules today: span, errors, data_structures (interner,
+25 modules today: span, errors, data_structures (interner,
 fingerprint), lexer, ast, parse, resolve, hir, ast_lowering,
-middle (types), hir_typeck, borrowck (ownership),
+middle (structured types, declaration registry), infer
+(unification, generic instantiation), trait_selection
+(nexus obligations, method selection, impl validation),
+hir_typeck, borrowck (ownership),
 lint, mir, const_eval, query_system
 (dep graph, query cache), incremental, metadata, target, abi,
 session, interface, driver. Each maps to its rustc analogue;
-later phases (expand, infer, monomorphize,
+later phases (expand, monomorphize,
 codegen) are added only with real implementations.
+[INFERENCE.md](INFERENCE.md) is the design record for the
+inference phase.
 
 ## Bootstrap stages (like rustc)
 
@@ -47,9 +52,16 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_parse/parser.xh \
        bootstrap/compiler/xpcompiler_resolve/resolve.xh \
        bootstrap/compiler/xpcompiler_middle/src/ty.xh \
+       bootstrap/compiler/xpcompiler_middle/src/defs.xh \
        bootstrap/compiler/xpcompiler_hir/src/hir.xh \
        bootstrap/compiler/xpcompiler_ast_lowering/src/lowering.xh \
+       bootstrap/compiler/xpcompiler_infer/src/infer.xh \
+       bootstrap/compiler/xpcompiler_infer/src/generics.xh \
+       bootstrap/compiler/xpcompiler_trait_selection/src/selection.xh \
+       bootstrap/compiler/xpcompiler_trait_selection/src/validate.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/typeck.xh \
+       bootstrap/compiler/xpcompiler_hir_typeck/src/expr.xh \
+       bootstrap/compiler/xpcompiler_hir_typeck/src/call.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/place.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/expr.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/borrowck.xh \
@@ -90,7 +102,12 @@ added this way, on top of the existing
 
 ## Current scope, honestly
 
-Lexer, parser, name resolution, HIR lowering, type checking,
+Lexer, parser, name resolution, HIR lowering, type inference
+and nexus selection (generic instantiation from arguments,
+explicit type arguments and expected types; bound checking,
+method and associated-function selection, impl validation,
+coherence and the orphan rule -- stage-0 codes XP2002-XP2019,
+XP2022, XP2023, XP2050, XP2057-XP2060, XP2065, XP2078),
 ownership checking (XP3001-XP3008, stage-0 codes/messages),
 lint and MIR basic blocks for the full surface grammar the
 examples and stdlib use: generic/declared-only/extern pulses,
@@ -101,6 +118,10 @@ bitwise/shift, numeric suffixes, f-strings, transitive `~link`
 stdlib loading and multi-file programs. Verified: the front-end
 tests pass under stage 0, and xpcompiler checks all shipped
 examples, every stdlib module and its own source clean.
+Declarations are collected from the module being checked, so a
+`~link`-ed stdlib pulse's signature is not loaded: calls to it
+return unknown and a bound against a linked nexus is deferred
+unless an impl in the checked module satisfies it.
 
 There is no code generation yet, so
 xpcompiler cannot yet compile itself to a binary — that is the

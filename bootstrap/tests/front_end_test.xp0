@@ -130,6 +130,61 @@ pulse main() -> int {
     atom scalar_ok: str = "pulse take(n: own int) -> int { return n } pulse main() -> int { shadow n: int = 7 beam take(n) beam n return n }"
     check("ownership: scalars copy, never move", run_front_end(scalar_ok) == 0)
 
+    // Type inference + nexus selection (xpcompiler_infer,
+    // xpcompiler_trait_selection): generic instantiation,
+    // bounds, method/associated selection, impl validation.
+    // Codes agree with stage 0.
+    check("XP2013 generic argument mismatch", count_code("pulse pair<T>(a: T, b: T) -> T { return a } pulse main() -> int { beam pair(1, \"s\") return 0 }", "XP2013") == 1)
+    check("XP2013 expected type pins generic", count_code("pulse identity<T>(v: T) -> T { return v } pulse main() -> int { atom x: str = identity(7) beam x return 0 }", "XP2013") == 1)
+    check("XP2013 explicit type argument mismatch", count_code("pulse identity<T>(v: T) -> T { return v } pulse main() -> int { beam identity<int>(\"s\") return 0 }", "XP2013") == 1)
+    check("inference: nested generic + container element", run_front_end("pulse identity<T>(v: T) -> T { return v } pulse main() -> int { shadow v: Vec<int> = spawn Vec<int> {} v.push(identity(identity(7))) atom n: int = v.get(0) return n }") == 0)
+    check("XP2065 container element mismatch", count_code("pulse main() -> int { shadow v: Vec<int> = spawn Vec<int> {} v.push(\"s\") return 0 }", "XP2065") == 1)
+    atom named_decl: str = "nexus Named { name() -> str label() -> str { return self.name() } } forge Dog { n: str = \"rex\" } impl Named for Dog { name() -> str { return self.n } } pulse describe<T: Named>(v: T) -> str { return v.label() } "
+    check("nexus bound + default method", run_front_end(named_decl + "pulse main() -> int { atom d: Dog = spawn Dog {} beam describe(d) return 0 }") == 0)
+    check("XP2012 bound not satisfied", count_code(named_decl + "pulse main() -> int { beam describe(5) return 0 }", "XP2012") == 1)
+    check("XP2016 unknown nexus in bound", count_code("pulse f<T: Nope>(v: T) -> T { return v } pulse main() -> int { return f(1) }", "XP2016") == 1)
+    check("XP2015 impl missing method", count_code("nexus Named { name() -> str } forge Dog { n: str = \"rex\" } impl Named for Dog { } pulse main() -> int { return 0 }", "XP2015") == 1)
+    check("XP2018 impl extra method", count_code("nexus Named { name() -> str } forge Dog { n: str = \"rex\" } impl Named for Dog { name() -> str { return self.n } extra() -> int { return 1 } } pulse main() -> int { return 0 }", "XP2018") == 1)
+    check("XP2017 impl signature mismatch", count_code("nexus Named { name() -> str } forge Dog { n: str = \"rex\" } impl Named for Dog { name(x: int) -> int { return x } } pulse main() -> int { return 0 }", "XP2017") == 1)
+    check("XP2022 duplicate impl", count_code("nexus Named { name() -> str } forge Dog { n: str = \"rex\" } impl Named for Dog { name() -> str { return self.n } } impl Named for Dog { name() -> str { return \"dog\" } } pulse main() -> int { return 0 }", "XP2022") == 1)
+    atom point_decl: str = "forge Point { x: int = 0 } impl Point { pulse origin() -> Self { return spawn Point { x: 0 } } get() -> int { return self.x } } "
+    check("inherent impl + associated function", run_front_end(point_decl + "pulse main() -> int { atom p = Point::origin() beam p.get() return 0 }") == 0)
+    check("XP2019 unknown method", count_code(point_decl + "pulse main() -> int { atom p = Point::origin() beam p.nope() return 0 }", "XP2019") == 1)
+    check("XP2019 unknown associated function", count_code(point_decl + "pulse main() -> int { atom p = Point::nope() return 0 }", "XP2019") == 1)
+    check("XP2019 method not in bounds", count_code("pulse f<T>(v: T) -> str { return v.name() } pulse main() -> int { return 0 }", "XP2019") == 1)
+    check("generic impl method return type", count_code("forge Box<T> { v: T } impl<T> Box<T> { get() -> T { return self.v } } pulse main() -> int { atom b: Box<str> = spawn Box<str> { v: \"x\" } atom n: int = b.get() return n }", "XP2065") == 1)
+    check("generic nexus impl satisfies bound", run_front_end("nexus Named { name() -> str } forge Box<T> { v: T } impl<T> Named for Box<T> { name() -> str { return \"box\" } } pulse describe<T: Named>(v: T) -> str { return v.name() } pulse main() -> int { atom b: Box<int> = spawn Box<int> { v: 1 } beam describe(b) return 0 }") == 0)
+    atom default_decl: str = "nexus Default { pulse default() -> Self } impl Default for int { pulse default() -> Self { return 0 } } pulse default_of<T: Default>(seed: T) -> T { return T::default() } "
+    check("associated function through bound", run_front_end(default_decl + "pulse main() -> int { return default_of(1) }") == 0)
+    check("XP2012 associated bound not satisfied", count_code(default_decl + "pulse main() -> int { beam default_of(\"s\") return 0 }", "XP2012") == 1)
+    check("XP2004 wrong argument count", count_code("pulse add(a: int, b: int) -> int { return a + b } pulse main() -> int { beam add(1) return 0 }", "XP2004") == 1)
+    check("XP2003 not callable", count_code("pulse main() -> int { atom x: int = 5 beam x(1) return 0 }", "XP2003") == 1)
+    check("XP2002 unknown function", count_code("pulse main() -> int { beam missing_fn(1) return 0 }", "XP2002") == 1)
+    check("XP2057 str has no such method", count_code("pulse main() -> int { atom s: str = \"hi\" beam s.nope() return 0 }", "XP2057") == 1)
+    check("XP2058 str method arity", count_code("pulse main() -> int { atom s: str = \"hi\" beam s.len(1) return 0 }", "XP2058") == 1)
+    check("XP2059 indexing non-Vec", count_code(point_decl + "pulse main() -> int { atom p = Point::origin() beam p[0] return 0 }", "XP2059") == 1)
+    check("XP2078 iterating non-Vec", count_code("pulse main() -> int { for c in \"hi\" { beam c } return 0 }", "XP2078") == 1)
+    check("closure parameter from expected type", run_front_end("pulse apply(f: pulse(int) -> int) -> int { return f(1) } pulse main() -> int { return apply(|x| x + 1) }") == 0)
+    check("XP2060 closure parameter cannot infer", count_code("pulse main() -> int { atom f = |x| x * 2 beam f(1) return 0 }", "XP2060") == 1)
+    check("Option expected type + probe payload", run_front_end("pulse get() -> Option<int> { return Option.None } pulse main() -> int { probe get() { diverge Option.Some(v) -> { atom n: int = v beam n } diverge Option.None -> { beam 0 } } return 0 }") == 0)
+    check("XP2065 probe payload mismatch", count_code("pulse get() -> Option<int> { return Option.Some(1) } pulse main() -> int { probe get() { diverge Option.Some(v) -> { atom s: str = v beam s } diverge Option.None -> { beam 0 } } return 0 }", "XP2065") == 1)
+    check("try operator unwraps Result", run_front_end("pulse get() -> Result<int, str> { return Result.Ok(1) } pulse use_it() -> Result<int, str> { atom v: int = get()? return Result.Ok(v) } pulse main() -> int { return 0 }") == 0)
+    check("XP2065 spawn field mismatch", count_code("forge Point { x: int = 0 } pulse main() -> int { atom p = spawn Point { x: \"s\" } beam p.x return 0 }", "XP2065") == 1)
+    check("XP2019 unknown field", count_code("forge Point { x: int = 0 } pulse main() -> int { atom p = spawn Point {} beam p.y return 0 }", "XP2019") == 1)
+    check("field type chains into container", count_code("forge Holder { items: Vec<int> = spawn Vec<int> {} } pulse main() -> int { atom h: Holder = spawn Holder {} atom s: str = h.items.get(0) beam s return 0 }", "XP2065") == 1)
+    check("XP2050 sized numeric mismatch", count_code("pulse main() -> int { shadow a: u8 = 1 shadow b: int = a return b }", "XP2050") == 1)
+    check("XP2012 Numeric bound", count_code("pulse f<T: Numeric>(v: T) -> T { return v } pulse main() -> int { beam f(\"s\") return 0 }", "XP2012") == 1)
+    check("tuple element type", count_code("pulse main() -> int { atom pair = (1, \"two\") atom n: int = pair.1 return n }", "XP2065") == 1)
+    check("inferred binding assignment mismatch", count_code("pulse main() -> int { shadow x = 1 x = \"s\" beam x return 0 }", "XP2065") == 1)
+    check("for element type", count_code("pulse main() -> int { shadow v: Vec<str> = spawn Vec<str> {} for x in v { atom n: int = x beam n } return 0 }", "XP2065") == 1)
+    shadow infer_ctx: InferCtx = spawn InferCtx {}
+    atom occurs_var: int = infer_fresh(infer_ctx)
+    atom occurs_ty: int = ty_con1(infer_ctx.tys, "Vec", occurs_var)
+    check("occurs check rejects infinite type", !infer_unify(infer_ctx, occurs_var, occurs_ty))
+    atom bind_var: int = infer_fresh(infer_ctx)
+    atom int_ty: int = infer_con(infer_ctx, "int")
+    check("unification binds and renders", infer_unify(infer_ctx, bind_var, int_ty) && infer_render(infer_ctx, bind_var) == "int")
+
     if failures > 0 {
         beam f"{failures} test(s) failed"
         return 1

@@ -1,35 +1,331 @@
-// xpcompiler_middle/ty -- type representation (rustc_middle::ty).
-// Stage-0 types are small codes; composite types (Vec<T>, forge,
-// generics) join as arena entries when type checking grows.
+// xpcompiler_middle/ty -- structured types (rustc_middle::ty).
+// A type is an arena value addressed by index, like AST nodes:
+//   TY_UNKNOWN  error recovery / a ~link signature not loaded;
+//               unifies with anything so one error does not
+//               cascade into a page of follow-on errors
+//   TY_PARAM    a named generic parameter (T, Self); only ever
+//               equal to itself until instantiation replaces it
+//   TY_VAR      an inference variable; `a` is the variable id
+//               the substitution in xpcompiler_infer binds
+//   TY_CON      a constructor: Vec<T>, Option<T>, a forge or
+//               enum, int/str/bool/char, sized numerics, void;
+//               `name` is the head, `args` the type arguments
+//   TY_TUPLE    (A, B, ...) in `args`
+//   TY_FN       pulse(A, B) -> R: params in `args`, return in `a`
+//   TY_QUAL     ref/mut_ref/own wrapper: qualifier in `name`,
+//               wrapped type in `a`; unification strips it
+//               (borrowck owns the qualifier rules)
+// Type text from the parser ("Vec<Map<str, int>>",
+// "pulse(T) -> U", "ref Vec<T>") parses into this arena with
+// ty_parse; `params` names the generic parameters in scope so
+// they become TY_PARAM instead of constructors.
 
 atom TY_UNKNOWN: int = 0
-atom TY_INT: int = 1
-atom TY_FLOAT: int = 2
-atom TY_STR: int = 3
-atom TY_BOOL: int = 4
-atom TY_VOID: int = 5
-atom TY_CHAR: int = 6
+atom TY_PARAM: int = 1
+atom TY_VAR: int = 2
+atom TY_CON: int = 3
+atom TY_TUPLE: int = 4
+atom TY_FN: int = 5
+atom TY_QUAL: int = 6
 
-pulse ty_from_name(name: str) -> int {
-    if name == "int" || name == "i64" || name == "i32" || name == "u64" || name == "u32" { return TY_INT }
-    if name == "float" || name == "f64" || name == "f32" { return TY_FLOAT }
-    if name == "str" { return TY_STR }
-    if name == "bool" { return TY_BOOL }
-    if name == "char" { return TY_CHAR }
-    if name == "" || name == "void" { return TY_VOID }
-    return TY_UNKNOWN
+forge Ty {
+    kind: int = 0
+    name: str = ""
+    a: int = -1
+    args: Vec<int> = spawn Vec<int> {}
 }
 
-pulse ty_name(ty: int) -> str {
-    if ty == 1 { return "int" }
-    if ty == 2 { return "float" }
-    if ty == 3 { return "str" }
-    if ty == 4 { return "bool" }
-    if ty == 5 { return "void" }
-    if ty == 6 { return "char" }
-    return "unknown"
+pulse ty_new(tys: mut_ref Vec<Ty>, kind: int, name: str) -> int {
+    tys.push(spawn Ty { kind: kind name: name })
+    return tys.len() - 1
 }
 
-pulse ty_is_numeric(ty: int) -> bool {
-    return ty == TY_INT || ty == TY_FLOAT
+pulse ty_unknown(tys: mut_ref Vec<Ty>) -> int {
+    return ty_new(tys, TY_UNKNOWN, "")
+}
+
+pulse ty_con(tys: mut_ref Vec<Ty>, name: str) -> int {
+    return ty_new(tys, TY_CON, ty_canon_name(name))
+}
+
+pulse ty_con1(tys: mut_ref Vec<Ty>, name: str, arg: int) -> int {
+    atom idx: int = ty_con(tys, name)
+    shadow ty = tys.get(idx)
+    ty.args.push(arg)
+    tys.set(idx, ty)
+    return idx
+}
+
+pulse ty_con2(tys: mut_ref Vec<Ty>, name: str, arg0: int, arg1: int) -> int {
+    atom idx: int = ty_con(tys, name)
+    shadow ty = tys.get(idx)
+    ty.args.push(arg0)
+    ty.args.push(arg1)
+    tys.set(idx, ty)
+    return idx
+}
+
+// Numeric aliases are one type, not two that happen to unify:
+// int is i64, float is f64, byte is u8 (docs/NUMERIC_TYPES.md).
+pulse ty_canon_name(name: str) -> str {
+    if name == "i64" { return "int" }
+    if name == "f64" { return "float" }
+    if name == "byte" { return "u8" }
+    return name
+}
+
+pulse ty_is_int_family(name: str) -> bool {
+    if name == "int" || name == "i8" || name == "i16" || name == "i32" { return true }
+    if name == "u8" || name == "u16" || name == "u32" || name == "u64" { return true }
+    if name == "isize" || name == "usize" || name == "uint" { return true }
+    return false
+}
+
+pulse ty_is_float_family(name: str) -> bool {
+    return name == "float" || name == "f32"
+}
+
+pulse ty_is_numeric_name(name: str) -> bool {
+    return ty_is_int_family(name) || ty_is_float_family(name)
+}
+
+pulse ty_is_primitive_name(name: str) -> bool {
+    if ty_is_numeric_name(name) { return true }
+    return name == "str" || name == "bool" || name == "char" || name == "void"
+}
+
+// Head constructor name with qualifiers stripped; "" when the
+// type has no head (unknown, variable, tuple, pulse type).
+pulse ty_head(tys: ref Vec<Ty>, idx: int) -> str {
+    if idx < 0 || idx >= tys.len() { return "" }
+    atom ty = tys.get(idx)
+    if ty.kind == TY_QUAL { return ty_head(tys, ty.a) }
+    if ty.kind == TY_CON || ty.kind == TY_PARAM { return ty.name }
+    return ""
+}
+
+pulse ty_strip_qual(tys: ref Vec<Ty>, idx: int) -> int {
+    if idx < 0 || idx >= tys.len() { return idx }
+    atom ty = tys.get(idx)
+    if ty.kind == TY_QUAL { return ty_strip_qual(tys, ty.a) }
+    return idx
+}
+
+// ---- parsing type text ----------------------------------------------
+// The parser stores types as text; this is the one place that
+// text becomes structure. Grammar: qualifiers, pulse types,
+// tuples, [T], paths A::B, constructors with <args>, names.
+
+forge TyParser { pos: int = 0 }
+
+pulse ty_skip_space(text: str, p: mut_ref TyParser) -> int {
+    while p.pos < text.len() && text.byte_at(p.pos) == 32u8 {
+        p.pos += 1
+    }
+    return p.pos
+}
+
+pulse ty_peek(text: str, p: ref TyParser) -> str {
+    if p.pos >= text.len() { return "" }
+    return text.slice(p.pos, p.pos + 1)
+}
+
+pulse ty_take_ident(text: str, p: mut_ref TyParser) -> str {
+    ty_skip_space(text, p)
+    atom start: int = p.pos
+    while p.pos < text.len() {
+        atom b: int = cast(text.byte_at(p.pos), int)
+        atom is_alpha: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        atom is_digit: bool = b >= 48 && b <= 57
+        if !is_alpha && !is_digit { break }
+        if p.pos == start && is_digit { break }
+        p.pos += 1
+    }
+    return text.slice(start, p.pos)
+}
+
+pulse ty_name_is_param(params: ref Vec<str>, name: str) -> bool {
+    if name == "Self" { return true }
+    shadow i: int = 0
+    while i < params.len() {
+        if params.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse ty_parse_inner(tys: mut_ref Vec<Ty>, text: str, p: mut_ref TyParser, params: ref Vec<str>) -> int {
+    ty_skip_space(text, p)
+    if p.pos >= text.len() { return ty_con(tys, "void") }
+    atom ch: str = ty_peek(text, p)
+    if ch == "(" {
+        p.pos += 1
+        shadow elems: Vec<int> = spawn Vec<int> {}
+        while true {
+            ty_skip_space(text, p)
+            if ty_peek(text, p) == ")" { break }
+            elems.push(ty_parse_inner(tys, text, p, params))
+            ty_skip_space(text, p)
+            if ty_peek(text, p) == "," {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        if ty_peek(text, p) == ")" { p.pos += 1 }
+        if elems.len() == 1 { return elems.get(0) }
+        atom idx: int = ty_new(tys, TY_TUPLE, "")
+        shadow ty = tys.get(idx)
+        shadow i: int = 0
+        while i < elems.len() {
+            ty.args.push(elems.get(i))
+            i += 1
+        }
+        tys.set(idx, ty)
+        return idx
+    }
+    if ch == "[" {
+        p.pos += 1
+        atom elem: int = ty_parse_inner(tys, text, p, params)
+        ty_skip_space(text, p)
+        if ty_peek(text, p) == "]" { p.pos += 1 }
+        return ty_con1(tys, "Vec", elem)
+    }
+    shadow name: str = ty_take_ident(text, p)
+    if name == "" {
+        // Unreadable type text: unknown, so checking continues
+        // without inventing a mismatch.
+        if p.pos < text.len() { p.pos += 1 }
+        return ty_unknown(tys)
+    }
+    if name == "ref" || name == "mut_ref" || name == "own" {
+        atom inner: int = ty_parse_inner(tys, text, p, params)
+        atom idx: int = ty_new(tys, TY_QUAL, name)
+        shadow ty = tys.get(idx)
+        ty.a = inner
+        tys.set(idx, ty)
+        return idx
+    }
+    if name == "pulse" {
+        shadow fn_params: Vec<int> = spawn Vec<int> {}
+        ty_skip_space(text, p)
+        if ty_peek(text, p) == "(" {
+            p.pos += 1
+            while true {
+                ty_skip_space(text, p)
+                if ty_peek(text, p) == ")" { break }
+                fn_params.push(ty_parse_inner(tys, text, p, params))
+                ty_skip_space(text, p)
+                if ty_peek(text, p) == "," {
+                    p.pos += 1
+                } else {
+                    break
+                }
+            }
+            if ty_peek(text, p) == ")" { p.pos += 1 }
+        }
+        shadow ret: int = ty_con(tys, "void")
+        ty_skip_space(text, p)
+        if p.pos + 1 < text.len() && text.slice(p.pos, p.pos + 2) == "->" {
+            p.pos += 2
+            ret = ty_parse_inner(tys, text, p, params)
+        }
+        atom idx: int = ty_new(tys, TY_FN, "")
+        shadow ty = tys.get(idx)
+        ty.a = ret
+        shadow i: int = 0
+        while i < fn_params.len() {
+            ty.args.push(fn_params.get(i))
+            i += 1
+        }
+        tys.set(idx, ty)
+        return idx
+    }
+    // Path A::B keeps the last segment as the head name; the
+    // qualifier is a realm/module, not part of type identity
+    // at this phase.
+    while p.pos + 1 < text.len() && text.slice(p.pos, p.pos + 2) == "::" {
+        p.pos += 2
+        atom segment: str = ty_take_ident(text, p)
+        if segment != "" { name = segment }
+    }
+    if ty_name_is_param(params, name) {
+        return ty_new(tys, TY_PARAM, name)
+    }
+    atom idx: int = ty_con(tys, name)
+    ty_skip_space(text, p)
+    if ty_peek(text, p) == "<" {
+        p.pos += 1
+        shadow args: Vec<int> = spawn Vec<int> {}
+        while true {
+            ty_skip_space(text, p)
+            if ty_peek(text, p) == ">" { break }
+            args.push(ty_parse_inner(tys, text, p, params))
+            ty_skip_space(text, p)
+            if ty_peek(text, p) == "," {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        if ty_peek(text, p) == ">" { p.pos += 1 }
+        shadow ty = tys.get(idx)
+        shadow i: int = 0
+        while i < args.len() {
+            ty.args.push(args.get(i))
+            i += 1
+        }
+        tys.set(idx, ty)
+    }
+    return idx
+}
+
+// Parse type text; "" is void (a pulse with no `->` returns
+// nothing). A trailing fragment that does not parse is ignored
+// rather than guessed at.
+pulse ty_parse(tys: mut_ref Vec<Ty>, text: str, params: ref Vec<str>) -> int {
+    if text == "" { return ty_con(tys, "void") }
+    shadow p: TyParser = spawn TyParser { pos: 0 }
+    return ty_parse_inner(tys, text, p, params)
+}
+
+// Render a type as written, for diagnostics. Inference
+// variables render as ?T<id> here; xpcompiler_infer renders
+// through the substitution.
+pulse ty_render(tys: ref Vec<Ty>, idx: int) -> str {
+    if idx < 0 || idx >= tys.len() { return "unknown" }
+    atom ty = tys.get(idx)
+    if ty.kind == TY_UNKNOWN { return "unknown" }
+    if ty.kind == TY_PARAM { return ty.name }
+    if ty.kind == TY_VAR { return f"?T{ty.a}" }
+    if ty.kind == TY_QUAL { return f"{ty.name} {ty_render(tys, ty.a)}" }
+    if ty.kind == TY_TUPLE {
+        shadow out: str = "("
+        shadow i: int = 0
+        while i < ty.args.len() {
+            if i > 0 { out = f"{out}, " }
+            out = f"{out}{ty_render(tys, ty.args.get(i))}"
+            i += 1
+        }
+        return f"{out})"
+    }
+    if ty.kind == TY_FN {
+        shadow out: str = "pulse("
+        shadow i: int = 0
+        while i < ty.args.len() {
+            if i > 0 { out = f"{out}, " }
+            out = f"{out}{ty_render(tys, ty.args.get(i))}"
+            i += 1
+        }
+        return f"{out}) -> {ty_render(tys, ty.a)}"
+    }
+    if ty.args.len() == 0 { return ty.name }
+    shadow out: str = f"{ty.name}<"
+    shadow i: int = 0
+    while i < ty.args.len() {
+        if i > 0 { out = f"{out}, " }
+        out = f"{out}{ty_render(tys, ty.args.get(i))}"
+        i += 1
+    }
+    return f"{out}>"
 }

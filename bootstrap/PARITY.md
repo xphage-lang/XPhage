@@ -12,7 +12,7 @@ proves it -- never on a claim.
   passes under the stage-0 compiler.
 - xpcompiler checks all 9 shipped examples clean.
 - xpcompiler checks every stdlib module (`library/*/*.xh`,
-  28 modules) clean.
+  29 modules) clean, with inferred types, not just names.
 - xpcompiler checks its own source (all `bootstrap/compiler/**`
   modules, driver and tests, as one multi-file program) clean.
   That is front-end self-hosting evidence, not stage 2: it does
@@ -32,6 +32,40 @@ Diagnostics: XP1002/XP1003/XP1005/XP1006 parse, XP2001
 unresolved, XP2030 atom assignment, XP2065 type mismatch,
 XP4001 unused binding (warning, never fails the build).
 
+Type inference (`xpcompiler_infer`, `xpcompiler_trait_selection`,
+structured types and the declaration registry in
+`xpcompiler_middle`; design record in INFERENCE.md) is in the
+pipeline inside type checking: Hindley-Milner unification with
+occurs check and literal-variable defaulting, generic
+instantiation from explicit type arguments, the expected
+return type and the arguments, expected-type propagation into
+initialisers/returns/spawn fields/probe arms/closures, nexus
+bound obligations (parameter bound, then impl-header
+unification with nested bounds), method and associated-
+function selection (inherent impl, nexus impl and defaults,
+type-parameter bounds, builtin Vec/Map/Set/str tables), and
+impl validation with coherence and the orphan rule. The
+compile-fail corpus agrees with stage 0 code for code:
+XP2002 unknown function, XP2003 not callable, XP2004 arity,
+XP2012 bound not satisfied, XP2013 generic argument mismatch,
+XP2015 missing method, XP2016 unknown nexus, XP2017 signature
+mismatch, XP2018 extra method, XP2019 no such method/field/
+variant, XP2022 duplicate impl, XP2023 orphan impl, XP2042
+`?` on a non-Result/Option, XP2050 sized numeric mismatch,
+XP2052 unsigned negation, XP2055 char arithmetic, XP2057/
+XP2058 str methods, XP2059 indexing, XP2060 closure
+parameter, XP2065 mismatched types, XP2078 iterating a
+non-Vec. Known limit: declarations come from the module
+being checked, so a `~link`-ed stdlib pulse's signature is
+not loaded (its call returns unknown, its arguments are
+checked only internally) and an obligation against a linked
+nexus is deferred unless an impl in the checked module
+satisfies it, because the linked module may provide the
+impl; a nexus declared in the checked module is checked in
+full. Parser now also keeps explicit generic call arguments,
+associated (`pulse`-marked) methods, inherent and generic
+impls, and char literals as their own node kind.
+
 Ownership checking (`xpcompiler_borrowck`, place + expr +
 checker modules) is in the pipeline after type checking:
 value copies by default, only `own` sinks move, scalars never
@@ -50,20 +84,16 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 ## Next phases, in order
 
-1. **Full type inference** (`xpcompiler_infer`,
-   `xpcompiler_trait_selection`): generic instantiation,
-   nexus resolution, method calls. Gate: stdlib checks with
-   inferred types, not just names.
-2. **MIR building + dataflow** (`xpcompiler_mir_build`,
+1. **MIR building + dataflow** (`xpcompiler_mir_build`,
    `xpcompiler_mir_dataflow`): real CFG per pulse, not counts.
-3. **Codegen** (`xpcompiler_codegen_lysogen` first -- own
+2. **Codegen** (`xpcompiler_codegen_lysogen` first -- own
    backend, no LLVM dependency -- then LLVM): emit object code
    for the checked program. Gate: examples compile to binaries
    that run with the same output as stage 0.
-4. **Driver parity**: `build`, `--backend=`, `--target=`,
+3. **Driver parity**: `build`, `--backend=`, `--target=`,
    `--emit=`, `fmt`, `doc`, `lsp`, `repl`, `split`, `--explain`,
    `--libs`, `--version` -- same flags, same output shape.
-5. **Stage 2**: xpcompiler compiles xpcompiler; the stage-2
+4. **Stage 2**: xpcompiler compiles xpcompiler; the stage-2
    binary passes the same front-end tests and checks the same
    corpus. Only then does it replace the C++ compiler.
 

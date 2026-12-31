@@ -1,0 +1,285 @@
+// xpcompiler_infer -- the inference context (rustc_infer
+// analogue). Hindley-Milner in XPhage's own style: unknowns
+// are inference variables, checking emits equality
+// constraints, and unification binds variables in the
+// substitution -- with an occurs check, so a variable never
+// binds to a type containing itself. Integer and float
+// literal variables stay flexible until context pins them to
+// a sized type, then default to int/float, as in rustc.
+//
+// The context owns the type arena (xpcompiler_middle::ty)
+// and the substitution. Snapshot/rollback lets trait
+// selection try an impl header match and undo every binding
+// when the candidate does not apply.
+
+atom VAR_GENERAL: int = 0
+atom VAR_INT_LIT: int = 1
+atom VAR_FLOAT_LIT: int = 2
+
+forge InferCtx {
+    tys: Vec<Ty> = spawn Vec<Ty> {}
+    subst: Vec<int> = spawn Vec<int> {}
+    var_kind: Vec<int> = spawn Vec<int> {}
+}
+
+pulse infer_new_var(ctx: mut_ref InferCtx, kind: int) -> int {
+    atom id: int = ctx.subst.len()
+    ctx.subst.push(-1)
+    ctx.var_kind.push(kind)
+    atom idx: int = ty_new(ctx.tys, TY_VAR, "")
+    shadow ty = ctx.tys.get(idx)
+    ty.a = id
+    ctx.tys.set(idx, ty)
+    return idx
+}
+
+pulse infer_fresh(ctx: mut_ref InferCtx) -> int {
+    return infer_new_var(ctx, VAR_GENERAL)
+}
+
+pulse infer_unknown(ctx: mut_ref InferCtx) -> int {
+    return ty_unknown(ctx.tys)
+}
+
+pulse infer_con(ctx: mut_ref InferCtx, name: str) -> int {
+    return ty_con(ctx.tys, name)
+}
+
+// Follow bound variables to the type they stand for now.
+pulse infer_resolve(ctx: ref InferCtx, idx: int) -> int {
+    if idx < 0 || idx >= ctx.tys.len() { return idx }
+    atom ty = ctx.tys.get(idx)
+    if ty.kind == TY_VAR {
+        if ty.a >= 0 && ty.a < ctx.subst.len() {
+            atom bound: int = ctx.subst.get(ty.a)
+            if bound >= 0 { return infer_resolve(ctx, bound) }
+        }
+    }
+    if ty.kind == TY_QUAL { return infer_resolve(ctx, ty.a) }
+    return idx
+}
+
+pulse infer_is_unknown(ctx: ref InferCtx, idx: int) -> bool {
+    atom resolved: int = infer_resolve(ctx, idx)
+    if resolved < 0 || resolved >= ctx.tys.len() { return true }
+    return ctx.tys.get(resolved).kind == TY_UNKNOWN
+}
+
+pulse infer_is_var(ctx: ref InferCtx, idx: int) -> bool {
+    atom resolved: int = infer_resolve(ctx, idx)
+    if resolved < 0 || resolved >= ctx.tys.len() { return false }
+    return ctx.tys.get(resolved).kind == TY_VAR
+}
+
+// The concrete head a type is known to have, "" when it is
+// still a variable/unknown/tuple/pulse type. A literal
+// variable reports its default, because that is the type it
+// will have if nothing else constrains it.
+pulse infer_head(ctx: ref InferCtx, idx: int) -> str {
+    atom resolved: int = infer_resolve(ctx, idx)
+    if resolved < 0 || resolved >= ctx.tys.len() { return "" }
+    atom ty = ctx.tys.get(resolved)
+    if ty.kind == TY_VAR {
+        if ty.a >= 0 && ty.a < ctx.var_kind.len() {
+            if ctx.var_kind.get(ty.a) == VAR_INT_LIT { return "int" }
+            if ctx.var_kind.get(ty.a) == VAR_FLOAT_LIT { return "float" }
+        }
+        return ""
+    }
+    return ty_head(ctx.tys, resolved)
+}
+
+pulse infer_occurs(ctx: ref InferCtx, var_id: int, idx: int) -> bool {
+    atom resolved: int = infer_resolve(ctx, idx)
+    if resolved < 0 || resolved >= ctx.tys.len() { return false }
+    atom ty = ctx.tys.get(resolved)
+    if ty.kind == TY_VAR { return ty.a == var_id }
+    if ty.kind == TY_QUAL || ty.kind == TY_FN {
+        if infer_occurs(ctx, var_id, ty.a) { return true }
+    }
+    shadow i: int = 0
+    while i < ty.args.len() {
+        if infer_occurs(ctx, var_id, ty.args.get(i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Bind one variable, honouring its kind: an integer-literal
+// variable binds only to integer-family types (or another
+// variable/parameter it must follow), a float-literal
+// variable only to float-family types.
+pulse infer_bind(ctx: mut_ref InferCtx, var_ty: int, target: int) -> bool {
+    atom var_node = ctx.tys.get(var_ty)
+    atom var_id: int = var_node.a
+    atom resolved: int = infer_resolve(ctx, target)
+    if resolved == var_ty { return true }
+    if infer_occurs(ctx, var_id, resolved) { return false }
+    shadow kind: int = VAR_GENERAL
+    if var_id >= 0 && var_id < ctx.var_kind.len() { kind = ctx.var_kind.get(var_id) }
+    if kind != VAR_GENERAL {
+        atom head: str = infer_head(ctx, resolved)
+        atom target_node = ctx.tys.get(resolved)
+        if target_node.kind == TY_CON {
+            if kind == VAR_INT_LIT && !ty_is_int_family(head) { return false }
+            if kind == VAR_FLOAT_LIT && !ty_is_float_family(head) { return false }
+        }
+        if target_node.kind == TY_TUPLE || target_node.kind == TY_FN { return false }
+    }
+    ctx.subst.set(var_id, resolved)
+    return true
+}
+
+// Equality constraint: make two types the same, binding
+// variables as needed. Unknown unifies with anything (error
+// recovery); qualifiers are stripped; constructors must
+// share head and arity, then arguments unify pairwise.
+pulse infer_unify(ctx: mut_ref InferCtx, left: int, right: int) -> bool {
+    atom a: int = infer_resolve(ctx, left)
+    atom b: int = infer_resolve(ctx, right)
+    if a == b { return true }
+    if a < 0 || b < 0 { return true }
+    atom ta = ctx.tys.get(a)
+    atom tb = ctx.tys.get(b)
+    if ta.kind == TY_UNKNOWN || tb.kind == TY_UNKNOWN { return true }
+    if ta.kind == TY_VAR { return infer_bind(ctx, a, b) }
+    if tb.kind == TY_VAR { return infer_bind(ctx, b, a) }
+    if ta.kind != tb.kind { return false }
+    if ta.kind == TY_PARAM { return ta.name == tb.name }
+    if ta.kind == TY_CON {
+        if ta.name != tb.name { return false }
+        if ta.args.len() != tb.args.len() { return false }
+    }
+    if ta.kind == TY_FN {
+        if ta.args.len() != tb.args.len() { return false }
+        if !infer_unify(ctx, ta.a, tb.a) { return false }
+    }
+    if ta.args.len() != tb.args.len() { return false }
+    shadow i: int = 0
+    while i < ta.args.len() {
+        if !infer_unify(ctx, ta.args.get(i), tb.args.get(i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Snapshot the substitution so a failed candidate match can
+// be rolled back without leaving bindings behind.
+pulse infer_snapshot(ctx: ref InferCtx) -> Vec<int> {
+    shadow snap: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < ctx.subst.len() {
+        snap.push(ctx.subst.get(i))
+        i += 1
+    }
+    return snap
+}
+
+pulse infer_rollback(ctx: mut_ref InferCtx, snap: ref Vec<int>) -> int {
+    shadow i: int = 0
+    while i < snap.len() && i < ctx.subst.len() {
+        ctx.subst.set(i, snap.get(i))
+        i += 1
+    }
+    while ctx.subst.len() > snap.len() {
+        ctx.subst.pop()
+        ctx.var_kind.pop()
+    }
+    return ctx.subst.len()
+}
+
+// Copy a type, replacing named parameters with the given
+// replacements (instantiation of a generic signature, Self
+// substitution in an impl). Variables and unknowns copy as
+// themselves; structure is rebuilt so later bindings on the
+// copy never rewrite the original signature.
+pulse infer_instantiate(ctx: mut_ref InferCtx, idx: int, names: ref Vec<str>, replacements: ref Vec<int>) -> int {
+    if idx < 0 || idx >= ctx.tys.len() { return infer_unknown(ctx) }
+    atom ty = ctx.tys.get(idx)
+    if ty.kind == TY_PARAM {
+        shadow i: int = 0
+        while i < names.len() && i < replacements.len() {
+            if names.get(i) == ty.name { return replacements.get(i) }
+            i += 1
+        }
+        return idx
+    }
+    if ty.kind == TY_VAR || ty.kind == TY_UNKNOWN { return idx }
+    shadow args: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < ty.args.len() {
+        args.push(infer_instantiate(ctx, ty.args.get(i), names, replacements))
+        i += 1
+    }
+    shadow inner: int = -1
+    if ty.kind == TY_QUAL || ty.kind == TY_FN {
+        inner = infer_instantiate(ctx, ty.a, names, replacements)
+    }
+    atom out: int = ty_new(ctx.tys, ty.kind, ty.name)
+    shadow node = ctx.tys.get(out)
+    node.a = inner
+    shadow j: int = 0
+    while j < args.len() {
+        node.args.push(args.get(j))
+        j += 1
+    }
+    ctx.tys.set(out, node)
+    return out
+}
+
+// Parse type text in a parameter scope, then instantiate the
+// parameters: the one-step form signature checking uses.
+pulse infer_type_text(ctx: mut_ref InferCtx, text: str, params: ref Vec<str>, names: ref Vec<str>, replacements: ref Vec<int>) -> int {
+    atom parsed: int = ty_parse(ctx.tys, text, params)
+    if names.len() == 0 { return parsed }
+    return infer_instantiate(ctx, parsed, names, replacements)
+}
+
+// Render through the substitution, defaulting literal
+// variables, for diagnostics.
+pulse infer_render(ctx: ref InferCtx, idx: int) -> str {
+    atom resolved: int = infer_resolve(ctx, idx)
+    if resolved < 0 || resolved >= ctx.tys.len() { return "unknown" }
+    atom ty = ctx.tys.get(resolved)
+    if ty.kind == TY_VAR {
+        atom head: str = infer_head(ctx, resolved)
+        if head != "" { return head }
+        return f"?T{ty.a}"
+    }
+    if ty.kind == TY_UNKNOWN { return "unknown" }
+    if ty.kind == TY_PARAM { return ty.name }
+    if ty.kind == TY_QUAL {
+        // The qualifier was stripped by resolve; this arm is
+        // for a qualifier nested inside a constructor.
+        return infer_render(ctx, ty.a)
+    }
+    if ty.kind == TY_TUPLE {
+        shadow out: str = "("
+        shadow i: int = 0
+        while i < ty.args.len() {
+            if i > 0 { out = f"{out}, " }
+            out = f"{out}{infer_render(ctx, ty.args.get(i))}"
+            i += 1
+        }
+        return f"{out})"
+    }
+    if ty.kind == TY_FN {
+        shadow out: str = "pulse("
+        shadow i: int = 0
+        while i < ty.args.len() {
+            if i > 0 { out = f"{out}, " }
+            out = f"{out}{infer_render(ctx, ty.args.get(i))}"
+            i += 1
+        }
+        return f"{out}) -> {infer_render(ctx, ty.a)}"
+    }
+    if ty.args.len() == 0 { return ty.name }
+    shadow out: str = f"{ty.name}<"
+    shadow i: int = 0
+    while i < ty.args.len() {
+        if i > 0 { out = f"{out}, " }
+        out = f"{out}{infer_render(ctx, ty.args.get(i))}"
+        i += 1
+    }
+    return f"{out}>"
+}

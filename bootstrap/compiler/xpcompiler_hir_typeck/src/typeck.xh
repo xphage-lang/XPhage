@@ -1,221 +1,512 @@
-// xpcompiler_hir_typeck -- type checking (rustc_hir_typeck).
-// Stage-0 rules, checked for real: literal types, numeric
-// arithmetic, boolean logic, comparison results, declared
-// return types, and assignment to immutable atom bindings.
+// xpcompiler_hir_typeck -- type checking with inference
+// (rustc_hir_typeck analogue). The checker walks each pulse
+// with a scoped environment of inferred binding types,
+// propagates an expected type into initialisers, returns,
+// arguments, spawn fields and probe arms, and emits equality
+// constraints to xpcompiler_infer: a generic call instantiates
+// its parameters as fresh variables, explicit type arguments
+// and the expected return type bind first, then arguments
+// pin the rest -- a second argument disagreeing with the
+// type an earlier one fixed is XP2013, bounds are discharged
+// by xpcompiler_trait_selection (XP2012), and method calls
+// resolve through impls, bounds and the builtin container
+// tables. Diagnostic codes match stage 0: XP2003 not
+// callable, XP2004 arity, XP2012 bound, XP2013 generic
+// mismatch, XP2019 no such method/field, XP2030 atom
+// assignment, XP2050 sized numeric mismatch, XP2057/XP2058
+// str methods, XP2059 indexing, XP2060 closure parameter,
+// XP2065 mismatched types, XP2078 iterating a non-Vec.
+//
+// Expression inference lives in expr.xh, calls and method
+// selection in call.xh; this file owns the context, the
+// environment and statement/item walking.
 
-pulse typeck_lookup(names: ref Vec<str>, types: ref Vec<int>, name: str) -> int {
-    shadow i: int = names.len() - 1
+forge TypeCtx {
+    infer: InferCtx = spawn InferCtx {}
+    db: DeclDb = spawn DeclDb {}
+    lib_names: Vec<str> = spawn Vec<str> {}
+    names: Vec<str> = spawn Vec<str> {}
+    tys: Vec<int> = spawn Vec<int> {}
+    mutable: Vec<bool> = spawn Vec<bool> {}
+    param_names: Vec<str> = spawn Vec<str> {}
+    param_bounds: Vec<str> = spawn Vec<str> {}
+    return_ty: int = -1
+    self_ty: int = -1
+}
+
+pulse tc_lookup(ctx: ref TypeCtx, name: str) -> int {
+    shadow i: int = ctx.names.len() - 1
     while i >= 0 {
-        if names.get(i) == name { return types.get(i) }
+        if ctx.names.get(i) == name { return ctx.tys.get(i) }
         i -= 1
     }
-    return TY_UNKNOWN
+    return -1
 }
 
-pulse typeck_expr(nodes: ref Vec<Node>, idx: int, names: ref Vec<str>, types: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
-    if idx < 0 || idx >= nodes.len() { return TY_UNKNOWN }
+pulse tc_lookup_mutable(ctx: ref TypeCtx, name: str) -> bool {
+    shadow i: int = ctx.names.len() - 1
+    while i >= 0 {
+        if ctx.names.get(i) == name { return ctx.mutable.get(i) }
+        i -= 1
+    }
+    return true
+}
+
+pulse tc_push(ctx: mut_ref TypeCtx, name: str, ty: int, mutable: bool) -> int {
+    ctx.names.push(name)
+    ctx.tys.push(ty)
+    ctx.mutable.push(mutable)
+    return ctx.names.len()
+}
+
+pulse tc_truncate(ctx: mut_ref TypeCtx, mark: int) -> int {
+    while ctx.names.len() > mark {
+        ctx.names.pop()
+        ctx.tys.pop()
+        ctx.mutable.pop()
+    }
+    return ctx.names.len()
+}
+
+// Type text in the current scope: generic parameters stay
+// parameters, Self becomes the receiver type of the impl or
+// nexus being checked.
+pulse tc_type_text(ctx: mut_ref TypeCtx, text: str) -> int {
+    atom parsed: int = ty_parse(ctx.infer.tys, text, ctx.param_names)
+    if ctx.self_ty >= 0 {
+        shadow names: Vec<str> = spawn Vec<str> {}
+        shadow repl: Vec<int> = spawn Vec<int> {}
+        names.push("Self")
+        repl.push(ctx.self_ty)
+        return infer_instantiate(ctx.infer, parsed, names, repl)
+    }
+    return parsed
+}
+
+// One equality constraint with a stage-0 diagnostic when it
+// fails. Sized numeric types that differ are XP2050, a
+// generic argument that disagrees with an already-fixed
+// parameter is XP2013, everything else XP2065.
+pulse tc_expect(ctx: mut_ref TypeCtx, expected: int, actual: int, node: ref Node, what: str, generic: bool, diags: mut_ref Vec<Diag>) -> bool {
+    if expected < 0 || actual < 0 { return true }
+    atom expected_text: str = infer_render(ctx.infer, expected)
+    atom actual_text: str = infer_render(ctx.infer, actual)
+    if infer_unify(ctx.infer, expected, actual) { return true }
+    shadow code: str = "XP2065"
+    atom expected_head: str = infer_head(ctx.infer, expected)
+    atom actual_head: str = infer_head(ctx.infer, actual)
+    if ty_is_numeric_name(expected_head) && ty_is_numeric_name(actual_head) {
+        if expected_head != actual_head { code = "XP2050" }
+    }
+    if generic { code = "XP2013" }
+    diag_emit(diags, code, f"mismatched types in {what}: expected `{expected_text}`, found `{actual_text}`", node.lo, node.hi)
+    return false
+}
+
+pulse tc_arg_nodes(nodes: ref Vec<Node>, first: int, out: mut_ref Vec<int>) -> int {
+    shadow arg: int = first
+    while arg >= 0 {
+        out.push(arg)
+        arg = nodes.get(arg).c
+    }
+    return out.len()
+}
+
+// Check call arguments against parameter types, propagating
+// each parameter type as the argument's expected type.
+pulse tc_check_args(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, arg_nodes: ref Vec<int>, param_tys: ref Vec<int>, generic: bool, diags: mut_ref Vec<Diag>) -> int {
+    shadow i: int = 0
+    while i < arg_nodes.len() {
+        shadow expected: int = -1
+        if i < param_tys.len() { expected = param_tys.get(i) }
+        atom arg_ty: int = tc_expr(ctx, nodes, arg_nodes.get(i), expected, diags)
+        if expected >= 0 {
+            tc_expect(ctx, expected, arg_ty, nodes.get(arg_nodes.get(i)), "argument", generic, diags)
+        }
+        i += 1
+    }
+    return arg_nodes.len()
+}
+
+pulse tc_check_arg_exprs(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, arg_nodes: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
+    shadow i: int = 0
+    while i < arg_nodes.len() {
+        tc_expr(ctx, nodes, arg_nodes.get(i), -1, diags)
+        i += 1
+    }
+    return arg_nodes.len()
+}
+
+// The type of an assignment target place.
+pulse tc_place_ty(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 { return infer_unknown(ctx.infer) }
     atom node = nodes.get(idx)
-    if node.kind == ND_INT { return TY_INT }
-    if node.kind == ND_FLOAT { return TY_FLOAT }
-    if node.kind == ND_STR { return TY_STR }
-    if node.kind == ND_BOOL { return TY_BOOL }
-    if node.kind == ND_IDENT { return typeck_lookup(names, types, node.text) }
-    if node.kind == ND_UNARY {
-        atom inner: int = typeck_expr(nodes, node.a, names, types, diags)
-        if node.text == "!" { return TY_BOOL }
-        return inner
+    if node.kind == ND_IDENT {
+        atom found: int = tc_lookup(ctx, node.text)
+        if found >= 0 { return found }
+        return infer_unknown(ctx.infer)
     }
-    if node.kind == ND_BINARY {
-        atom left: int = typeck_expr(nodes, node.a, names, types, diags)
-        atom right: int = typeck_expr(nodes, node.b, names, types, diags)
-        if node.text == "&&" || node.text == "||" {
-            if left != TY_UNKNOWN && left != TY_BOOL {
-                diag_emit(diags, "XP2065", f"logical operator needs bool, found {ty_name(left)}", node.lo, node.hi)
-            }
-            return TY_BOOL
-        }
-        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" {
-            return TY_BOOL
-        }
-        if node.text == ".." || node.text == "..=" {
-            return TY_UNKNOWN
-        }
-        if node.text == "+" && (left == TY_STR || right == TY_STR) {
-            return TY_STR
-        }
-        if left != TY_UNKNOWN && right != TY_UNKNOWN && left != right {
-            diag_emit(diags, "XP2065", f"arithmetic on mismatched types {ty_name(left)} and {ty_name(right)}", node.lo, node.hi)
-            return TY_UNKNOWN
-        }
-        if left != TY_UNKNOWN && !ty_is_numeric(left) {
-            diag_emit(diags, "XP2065", f"arithmetic needs a numeric type, found {ty_name(left)}", node.lo, node.hi)
-            return TY_UNKNOWN
-        }
-        return left
-    }
-    if node.kind == ND_CALL {
-        typeck_expr(nodes, node.b, names, types, diags)
-        return TY_UNKNOWN
-    }
-    typeck_expr(nodes, node.a, names, types, diags)
-    typeck_expr(nodes, node.b, names, types, diags)
-    typeck_expr(nodes, node.c, names, types, diags)
-    return TY_UNKNOWN
+    return tc_expr(ctx, nodes, idx, -1, diags)
 }
 
-pulse typeck_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, types: mut_ref Vec<int>, mutable: mut_ref Vec<bool>, return_ty: int, diags: mut_ref Vec<Diag>) -> int {
+pulse tc_walk_list(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, first: int, diags: mut_ref Vec<Diag>) -> int {
+    shadow stmt: int = first
+    shadow count: int = 0
+    while stmt >= 0 {
+        tc_stmt(ctx, nodes, stmt, diags)
+        count += 1
+        stmt = nodes.get(stmt).c
+    }
+    return count
+}
+
+// A block's statements in a fresh scope. The block node's
+// own c link is not followed: for an if, it chains the else
+// block, which the if handler walks separately.
+pulse tc_block(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, block: int, diags: mut_ref Vec<Diag>) -> int {
+    if block < 0 { return 0 }
+    atom mark: int = ctx.names.len()
+    tc_walk_list(ctx, nodes, nodes.get(block).a, diags)
+    tc_truncate(ctx, mark)
+    return 1
+}
+
+pulse tc_binding(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    shadow declared: int = -1
+    if node.aux != "" { declared = tc_type_text(ctx, node.aux) }
+    shadow ty: int = declared
+    if node.a >= 0 {
+        atom init_ty: int = tc_expr(ctx, nodes, node.a, declared, diags)
+        if declared >= 0 {
+            tc_expect(ctx, declared, init_ty, node, "initializer", false, diags)
+        } else {
+            ty = init_ty
+        }
+    }
+    if ty < 0 { ty = infer_fresh(ctx.infer) }
+    tc_push(ctx, node.text, ty, node.kind == ND_SHADOW)
+    return ty
+}
+
+// Probe arm bindings: the payload types of the matched
+// variant, instantiated with the scrutinee's type arguments
+// (Option<T>.Some binds T, a local generic enum likewise).
+pulse tc_probe_bindings(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, scrutinee: int, arm: ref Node, diags: mut_ref Vec<Diag>) -> int {
+    shadow binding_names: Vec<str> = spawn Vec<str> {}
+    shadow start: int = 0
+    shadow i: int = 0
+    while i <= arm.aux.len() {
+        if i == arm.aux.len() || arm.aux.byte_at(i) == 44u8 {
+            if i > start { binding_names.push(arm.aux.slice(start, i)) }
+            start = i + 1
+        }
+        i += 1
+    }
+    if binding_names.len() == 0 { return 0 }
+    shadow payload_tys: Vec<int> = spawn Vec<int> {}
+    tc_variant_payload(ctx, nodes, scrutinee, arm.text, payload_tys)
+    shadow j: int = 0
+    while j < binding_names.len() {
+        shadow ty: int = -1
+        if j < payload_tys.len() { ty = payload_tys.get(j) }
+        if ty < 0 { ty = infer_unknown(ctx.infer) }
+        tc_push(ctx, binding_names.get(j), ty, false)
+        j += 1
+    }
+    return binding_names.len()
+}
+
+pulse tc_stmt(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
-    if node.kind == ND_PULSE {
-        atom mark: int = names.len()
-        typeck_walk(nodes, node.a, names, types, mutable, ty_from_name(node.aux), diags)
-        typeck_walk(nodes, node.b, names, types, mutable, ty_from_name(node.aux), diags)
-        while names.len() > mark {
-            names.pop()
-            types.pop()
-            mutable.pop()
-        }
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
-        return 1
-    }
-    if node.kind == ND_PARAM {
-        names.push(node.text)
-        types.push(ty_from_name(node.aux))
-        mutable.push(false)
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
-        return 1
-    }
+    if node.kind == ND_BLOCK { return tc_block(ctx, nodes, idx, diags) }
     if node.kind == ND_ATOM || node.kind == ND_SHADOW {
-        shadow declared: int = ty_from_name(node.aux)
-        if node.a >= 0 {
-            atom inferred: int = typeck_expr(nodes, node.a, names, types, diags)
-            if declared != TY_UNKNOWN && declared != TY_VOID && inferred != TY_UNKNOWN && declared != inferred {
-                diag_emit(diags, "XP2065", f"binding `{node.text}` declared {ty_name(declared)} but initialised with {ty_name(inferred)}", node.lo, node.hi)
-            }
-            if declared == TY_UNKNOWN || declared == TY_VOID { declared = inferred }
-        }
-        names.push(node.text)
-        types.push(declared)
-        mutable.push(node.kind == ND_SHADOW)
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        tc_binding(ctx, nodes, idx, diags)
         return 1
     }
     if node.kind == ND_RETURN {
-        if node.a >= 0 && return_ty != TY_UNKNOWN && return_ty != TY_VOID {
-            atom actual: int = typeck_expr(nodes, node.a, names, types, diags)
-            if actual != TY_UNKNOWN && actual != return_ty {
-                diag_emit(diags, "XP2065", f"return type mismatch: expected {ty_name(return_ty)}, found {ty_name(actual)}", node.lo, node.hi)
+        if node.a >= 0 {
+            atom actual: int = tc_expr(ctx, nodes, node.a, ctx.return_ty, diags)
+            if ctx.return_ty >= 0 {
+                atom head: str = infer_head(ctx.infer, ctx.return_ty)
+                if head != "void" {
+                    tc_expect(ctx, ctx.return_ty, actual, node, "return value", false, diags)
+                }
             }
         }
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_IF || node.kind == ND_WHILE {
+        atom cond_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
+        atom bool_ty: int = infer_con(ctx.infer, "bool")
+        tc_expect(ctx, bool_ty, cond_ty, nodes.get(node.a), "condition", false, diags)
+        tc_block(ctx, nodes, node.b, diags)
+        if node.kind == ND_IF && node.b >= 0 {
+            atom else_block: int = nodes.get(node.b).c
+            if else_block >= 0 { tc_block(ctx, nodes, else_block, diags) }
+        }
+        return 1
+    }
+    if node.kind == ND_FOR {
+        shadow elem_ty: int = -1
+        atom iter_node = nodes.get(node.a)
+        if iter_node.kind == ND_BINARY && (iter_node.text == ".." || iter_node.text == "..=") {
+            tc_expr(ctx, nodes, node.a, -1, diags)
+            elem_ty = infer_con(ctx.infer, "int")
+        } else {
+            atom iter_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
+            atom resolved: int = infer_resolve(ctx.infer, iter_ty)
+            atom head: str = infer_head(ctx.infer, resolved)
+            if head == "Vec" {
+                atom iter = ctx.infer.tys.get(resolved)
+                if iter.args.len() == 1 {
+                    elem_ty = iter.args.get(0)
+                } else {
+                    elem_ty = infer_unknown(ctx.infer)
+                }
+            } else {
+                if head != "" && !infer_is_var(ctx.infer, resolved) {
+                    diag_emit(diags, "XP2078", f"cannot iterate a value of type `{infer_render(ctx.infer, resolved)}`: `for` iterates a Vec or a range (`0..n`)", node.lo, node.hi)
+                }
+                elem_ty = infer_unknown(ctx.infer)
+            }
+        }
+        atom mark: int = ctx.names.len()
+        tc_push(ctx, node.text, elem_ty, false)
+        tc_block(ctx, nodes, node.b, diags)
+        tc_truncate(ctx, mark)
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        atom scrutinee: int = tc_expr(ctx, nodes, node.a, -1, diags)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom arm_node = nodes.get(arm)
+            atom mark: int = ctx.names.len()
+            tc_probe_bindings(ctx, nodes, scrutinee, arm_node, diags)
+            if arm_node.a >= 0 {
+                atom body = nodes.get(arm_node.a)
+                if body.kind == ND_BLOCK {
+                    tc_walk_list(ctx, nodes, body.a, diags)
+                } else {
+                    if body.kind == ND_RETURN || body.kind == ND_EXPR_STMT || body.kind == ND_ASSIGN {
+                        tc_stmt(ctx, nodes, arm_node.a, diags)
+                    } else {
+                        tc_expr(ctx, nodes, arm_node.a, -1, diags)
+                    }
+                }
+            }
+            tc_truncate(ctx, mark)
+            arm = arm_node.c
+        }
         return 1
     }
     if node.kind == ND_ASSIGN {
         atom target = nodes.get(node.a)
         if target.kind == ND_IDENT {
-            shadow i: int = names.len() - 1
-            while i >= 0 {
-                if names.get(i) == target.text {
-                    if !mutable.get(i) {
-                        diag_emit(diags, "XP2030", f"cannot assign to `{target.text}`", target.lo, target.hi)
-                    }
-                    i = -1
-                } else {
-                    i -= 1
-                }
+            if tc_lookup(ctx, target.text) >= 0 && !tc_lookup_mutable(ctx, target.text) {
+                diag_emit(diags, "XP2030", f"cannot assign to `{target.text}`", target.lo, target.hi)
             }
         }
-        typeck_expr(nodes, node.b, names, types, diags)
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
-        return 1
-    }
-    if node.kind == ND_BLOCK {
-        atom mark: int = names.len()
-        typeck_walk(nodes, node.a, names, types, mutable, return_ty, diags)
-        while names.len() > mark {
-            names.pop()
-            types.pop()
-            mutable.pop()
+        atom target_ty: int = tc_place_ty(ctx, nodes, node.a, diags)
+        atom value_ty: int = tc_expr(ctx, nodes, node.b, target_ty, diags)
+        if node.text == "=" {
+            tc_expect(ctx, target_ty, value_ty, node, "assignment", false, diags)
+        } else {
+            // Compound assignment: the operation must type
+            // check and its result must fit the target.
+            atom op: str = node.text.slice(0, node.text.len() - 1)
+            atom result_ty: int = tc_binary_result(ctx, op, target_ty, value_ty, node, diags)
+            tc_expect(ctx, target_ty, result_ty, node, "assignment", false, diags)
         }
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
         return 1
     }
-    if node.kind == ND_FOR {
-        typeck_expr(nodes, node.a, names, types, diags)
-        atom mark: int = names.len()
-        names.push(node.text)
-        types.push(TY_INT)
-        mutable.push(false)
-        typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
-        while names.len() > mark {
-            names.pop()
-            types.pop()
-            mutable.pop()
-        }
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+    if node.kind == ND_EXPR_STMT {
+        if node.a >= 0 { tc_expr(ctx, nodes, node.a, -1, diags) }
         return 1
     }
-    if node.kind == ND_CLOSURE {
-        atom mark: int = names.len()
-        typeck_walk(nodes, node.a, names, types, mutable, return_ty, diags)
-        typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
-        while names.len() > mark {
-            names.pop()
-            types.pop()
-            mutable.pop()
-        }
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
-        return 1
-    }
-    if node.kind == ND_DIVERGE {
-        atom mark: int = names.len()
-        shadow start: int = 0
-        shadow i: int = 0
-        while i <= node.aux.len() {
-            if i == node.aux.len() || node.aux.byte_at(i) == 44u8 {
-                if i > start {
-                    names.push(node.aux.slice(start, i))
-                    types.push(TY_UNKNOWN)
-                    mutable.push(false)
-                }
-                start = i + 1
-            }
-            i += 1
-        }
-        typeck_walk(nodes, node.a, names, types, mutable, return_ty, diags)
-        while names.len() > mark {
-            names.pop()
-            types.pop()
-            mutable.pop()
-        }
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
-        return 1
-    }
-    if node.kind == ND_PROBE {
-        typeck_expr(nodes, node.a, names, types, diags)
-        typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
-        return 1
-    }
-    if node.kind == ND_EXPR_STMT || node.kind == ND_IF || node.kind == ND_WHILE {
-        typeck_expr(nodes, node.a, names, types, diags)
-        typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
-        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
-        return 1
-    }
-    typeck_walk(nodes, node.a, names, types, mutable, return_ty, diags)
-    typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
-    typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+    // Anything else in statement position is an expression.
+    tc_expr(ctx, nodes, idx, -1, diags)
     return 1
 }
 
-pulse typeck_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+// One pulse or method body. `extra_names`/`extra_bounds`
+// carry the impl or nexus generics around a method;
+// `self_ty` is the receiver type (-1 for a free pulse).
+pulse tc_pulse(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int, self_ty: int, extra_names: ref Vec<str>, extra_bounds: ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(pulse_node)
+    shadow saved_names: Vec<str> = ctx.param_names
+    shadow saved_bounds: Vec<str> = ctx.param_bounds
+    atom saved_return: int = ctx.return_ty
+    atom saved_self: int = ctx.self_ty
     shadow names: Vec<str> = spawn Vec<str> {}
-    shadow types: Vec<int> = spawn Vec<int> {}
-    shadow mutable: Vec<bool> = spawn Vec<bool> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < extra_names.len() {
+        names.push(extra_names.get(i))
+        bounds.push(extra_bounds.get(i))
+        i += 1
+    }
+    generics_parse(node.generics, names, bounds)
+    ctx.param_names = names
+    ctx.param_bounds = bounds
+    ctx.self_ty = self_ty
+    ctx.return_ty = tc_type_text(ctx, node.aux)
+    atom mark: int = ctx.names.len()
+    if self_ty >= 0 && !trait_method_is_assoc(nodes, pulse_node) {
+        tc_push(ctx, "self", self_ty, true)
+    }
+    shadow param: int = node.a
+    while param >= 0 {
+        atom param_node = nodes.get(param)
+        shadow param_ty: int = -1
+        if param_node.text == "self" && self_ty >= 0 {
+            param_ty = self_ty
+        } else {
+            if param_node.aux != "" {
+                param_ty = tc_type_text(ctx, param_node.aux)
+            } else {
+                param_ty = infer_fresh(ctx.infer)
+            }
+        }
+        if param_node.a >= 0 {
+            atom default_ty: int = tc_expr(ctx, nodes, param_node.a, param_ty, diags)
+            tc_expect(ctx, param_ty, default_ty, param_node, "default value", false, diags)
+        }
+        tc_push(ctx, param_node.text, param_ty, false)
+        param = param_node.c
+    }
+    if node.b >= 0 { tc_block(ctx, nodes, node.b, diags) }
+    tc_truncate(ctx, mark)
+    ctx.param_names = saved_names
+    ctx.param_bounds = saved_bounds
+    ctx.return_ty = saved_return
+    ctx.self_ty = saved_self
+    return 1
+}
+
+// Field defaults of a forge and discriminant expressions of
+// an enum, checked in the declaration's generic scope.
+pulse tc_decl_defaults(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, decl_node: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(decl_node)
+    shadow saved_names: Vec<str> = ctx.param_names
+    shadow saved_bounds: Vec<str> = ctx.param_bounds
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    generics_parse(node.generics, names, bounds)
+    ctx.param_names = names
+    ctx.param_bounds = bounds
+    shadow child: int = node.a
+    while child >= 0 {
+        atom child_node = nodes.get(child)
+        if child_node.a >= 0 {
+            shadow expected: int = -1
+            if child_node.aux != "" && node.kind == ND_FORGE {
+                expected = tc_type_text(ctx, child_node.aux)
+            }
+            atom actual: int = tc_expr(ctx, nodes, child_node.a, expected, diags)
+            if expected >= 0 {
+                tc_expect(ctx, expected, actual, child_node, "field initializer", false, diags)
+            }
+        }
+        child = child_node.c
+    }
+    ctx.param_names = saved_names
+    ctx.param_bounds = saved_bounds
+    return 1
+}
+
+pulse typeck_module_with_libs(nodes: ref Vec<Node>, module: int, lib_names: ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
     atom before: int = diags.len()
-    if module >= 0 {
-        typeck_walk(nodes, nodes.get(module).a, names, types, mutable, TY_UNKNOWN, diags)
+    if module < 0 { return 0 }
+    shadow ctx: TypeCtx = spawn TypeCtx {}
+    shadow i: int = 0
+    while i < lib_names.len() {
+        ctx.lib_names.push(lib_names.get(i))
+        i += 1
+    }
+    defs_collect(nodes, module, ctx.db)
+    trait_validate_impls(ctx.db, nodes, ctx.lib_names, diags)
+    // Bounds written on declarations name real nexuses.
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.generics != "" {
+            trait_validate_bounds(node.generics, ctx.db, ctx.lib_names, node, diags)
+        }
+        item = node.c
+    }
+    // Top-level bindings (flux/atom/shadow) are globals: a
+    // pulse may read one declared below it.
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            tc_binding(ctx, nodes, item, diags)
+        }
+        item = node.c
+    }
+    shadow none: Vec<str> = spawn Vec<str> {}
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE {
+            tc_pulse(ctx, nodes, item, -1, none, none, diags)
+        } else { if node.kind == ND_FORGE || node.kind == ND_ENUM {
+            tc_decl_defaults(ctx, nodes, item, diags)
+        } else { if node.kind == ND_NEXUS {
+            // Default method bodies check with Self bound by
+            // this nexus, so self.other_method() resolves.
+            shadow extra_names: Vec<str> = spawn Vec<str> {}
+            shadow extra_bounds: Vec<str> = spawn Vec<str> {}
+            extra_names.push("Self")
+            extra_bounds.push(node.text)
+            shadow nexus_generics: Vec<str> = spawn Vec<str> {}
+            shadow nexus_bounds: Vec<str> = spawn Vec<str> {}
+            generics_parse(node.generics, nexus_generics, nexus_bounds)
+            shadow gi: int = 0
+            while gi < nexus_generics.len() {
+                extra_names.push(nexus_generics.get(gi))
+                extra_bounds.push(nexus_bounds.get(gi))
+                gi += 1
+            }
+            atom self_ty: int = ty_new(ctx.infer.tys, TY_PARAM, "Self")
+            shadow method: int = node.a
+            while method >= 0 {
+                if nodes.get(method).b >= 0 {
+                    tc_pulse(ctx, nodes, method, self_ty, extra_names, extra_bounds, diags)
+                }
+                method = nodes.get(method).c
+            }
+        } else { if node.kind == ND_IMPL {
+            shadow extra_names: Vec<str> = spawn Vec<str> {}
+            shadow extra_bounds: Vec<str> = spawn Vec<str> {}
+            generics_parse(node.generics, extra_names, extra_bounds)
+            shadow saved_names: Vec<str> = ctx.param_names
+            shadow saved_bounds: Vec<str> = ctx.param_bounds
+            ctx.param_names = extra_names
+            ctx.param_bounds = extra_bounds
+            atom self_ty: int = tc_type_text(ctx, node.aux)
+            ctx.param_names = saved_names
+            ctx.param_bounds = saved_bounds
+            shadow method: int = node.a
+            while method >= 0 {
+                tc_pulse(ctx, nodes, method, self_ty, extra_names, extra_bounds, diags)
+                method = nodes.get(method).c
+            }
+        } else { if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            // Already checked as globals above.
+        } else {
+            // Implicit-main top-level statement.
+            tc_stmt(ctx, nodes, item, diags)
+        } } } } }
+        item = node.c
     }
     return diags.len() - before
+}
+
+pulse typeck_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    shadow none: Vec<str> = spawn Vec<str> {}
+    return typeck_module_with_libs(nodes, module, none, diags)
 }
