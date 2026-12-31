@@ -1,0 +1,548 @@
+// proptest -- property-based testing: seeded generation, shrinking,
+// seed replay
+//
+//     ~link "proptest"
+//
+// Written in XPhage, the same source on every backend. No native
+// code of its own: generation is the `math` module's explicit-state
+// splitmix64 `Rng`, so a run is a pure function of its seed -- the
+// same seed produces the same cases, the same counterexample and
+// the same shrunk minimum on every backend, every run. That is the
+// whole point for an agent-driven workflow: a failure report
+// carries its seed, and anyone (human or agent) can replay the
+// exact failing case instead of chasing a flaky one.
+//
+// The model follows QuickCheck (Claessen & Hughes, "QuickCheck: A
+// Lightweight Tool for Random Testing of Haskell Programs", ICFP
+// 2000) and the shrinking discipline popularised by Hypothesis
+// (MacIver et al.): state a property that must hold for all inputs,
+// generate many inputs, and when one fails, automatically shrink it
+// toward the smallest input that still fails -- a one-row
+// reproduction instead of a 535-row one. Implemented in XPhage's
+// own style; no code is taken from either project.
+//
+// Contract
+//   * Determinism: `prop_check_*` with the same PropConfig, range
+//     and property always returns the same result. There is no
+//     clock, no entropy source and no hidden state anywhere in
+//     this module.
+//   * Edge cases first: the first cases are always the range
+//     boundaries (lo, hi, lo+1, hi-1, and 0/-1/1 when inside the
+//     range), because boundaries are where properties break; the
+//     seeded random cases follow. `cases` caps the total, edge
+//     cases included.
+//   * Shrinking is greedy and bounded: candidates move strictly
+//     toward the shrink target (0 clamped into the range for ints,
+//     shorter-then-smaller for vecs and strings), a candidate is
+//     accepted only while the property still fails, and
+//     `max_shrink_steps` caps the work. The shrunk value therefore
+//     still fails the property -- it is a smaller counterexample,
+//     never a passing input dressed up as one. It is a local
+//     minimum under this candidate order, not a proof of the
+//     global minimum.
+//   * Replay: `prop_replay_*` regenerates case N of a run from
+//     (seed, case_index, range) alone, exactly as the checker
+//     generated it, so a reported failure can be reproduced in
+//     isolation. Case indices are 0-based; `cases_run - 1` is the
+//     index of a failing case.
+//   * A property that panics panics the run (the language has no
+//     catch on every backend yet); properties should return false
+//     for bad input, not panic on it.
+//   * Ranges are inclusive. lo > hi, a negative max_len, an empty
+//     alphabet, or cases < 1 are programmer errors and panic by
+//     name, matching `rng_int`.
+//
+// Names starting `propx_` are private helpers.
+
+~link "core"
+~link "math"
+~link "string"
+
+// ============================================================ config
+
+forge PropConfig {
+    seed: u64
+    cases: int
+    max_shrink_steps: int
+}
+
+// 100 cases, up to 1000 shrink steps: the QuickCheck defaults,
+// scaled for a compiler test loop.
+pulse prop_config(seed: u64, cases: int) -> PropConfig {
+    if cases < 1 { panic("prop_config: cases < 1") }
+    return spawn PropConfig { seed: seed, cases: cases, max_shrink_steps: 1000 }
+}
+
+pulse prop_config_default(seed: u64) -> PropConfig {
+    return prop_config(seed, 100)
+}
+
+pulse propx_check_config(cfg: ref PropConfig) {
+    if cfg.cases < 1 { panic("proptest: cases < 1") }
+    if cfg.max_shrink_steps < 0 { panic("proptest: max_shrink_steps < 0") }
+}
+
+// ============================================================ generators
+//
+// Generators take the Rng as mut_ref, exactly like math's rng_*
+// draws: the caller owns the state, nothing is hidden.
+
+pulse prop_gen_int(r: mut_ref Rng, lo: int, hi: int) -> int {
+    return rng_int(r, lo, hi)
+}
+
+pulse prop_gen_bool(r: mut_ref Rng) -> bool {
+    return rng_bool(r)
+}
+
+pulse prop_gen_float(r: mut_ref Rng, lo: float, hi: float) -> float {
+    return rng_float_range(r, lo, hi)
+}
+
+// Length is uniform in [0, max_len]; elements uniform in [lo, hi].
+pulse prop_gen_vec_int(r: mut_ref Rng, max_len: int, lo: int, hi: int) -> Vec<int> {
+    if max_len < 0 { panic("prop_gen_vec_int: max_len < 0") }
+    atom n = rng_int(r, 0, max_len)
+    shadow out: Vec<int> = spawn Vec<int> { }
+    for i in 0..n {
+        out.push(rng_int(r, lo, hi))
+    }
+    return out
+}
+
+// Length is uniform in [0, max_len]; each character is drawn
+// uniformly from `alphabet` (by byte; use an ASCII alphabet).
+pulse prop_gen_string(r: mut_ref Rng, max_len: int, alphabet: str) -> str {
+    if max_len < 0 { panic("prop_gen_string: max_len < 0") }
+    if str_len(alphabet) == 0 { panic("prop_gen_string: empty alphabet") }
+    atom n = rng_int(r, 0, max_len)
+    shadow out = ""
+    for i in 0..n {
+        atom k = rng_int(r, 0, str_len(alphabet) - 1)
+        out = out + str_slice(alphabet, k, k + 1)
+    }
+    return out
+}
+
+// Uniform choice from a non-empty option list; None when empty.
+pulse prop_gen_choice(r: mut_ref Rng, options: ref Vec<int>) -> Option<int> {
+    if options.len() == 0 { return Option.None }
+    return Option.Some(options.get(rng_int(r, 0, options.len() - 1)))
+}
+
+// ============================================================ shrink candidates
+
+// Candidates for shrinking x toward target, simplest first: the
+// target itself, then points closing half the remaining distance
+// each time. Every candidate is strictly closer to target than x
+// (empty when x == target), which is what makes greedy shrinking
+// terminate.
+pulse prop_shrink_int_candidates(x: int, target: int) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    if x == target { return out }
+    out.push(target)
+    shadow step = x - target
+    while step > 1 || step < -1 {
+        step = step / 2
+        atom cand = x - step
+        if cand != target && cand != x {
+            out.push(cand)
+        }
+    }
+    return out
+}
+
+pulse propx_clamp(x: int, lo: int, hi: int) -> int {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+pulse propx_shrink_int(x: int, lo: int, hi: int, max_steps: int,
+                       prop: pulse(int) -> bool, steps_out: mut_ref Vec<int>) -> int {
+    atom target = propx_clamp(0, lo, hi)
+    shadow current = x
+    shadow steps = 0
+    shadow improved = true
+    while improved && steps < max_steps {
+        improved = false
+        atom cands = prop_shrink_int_candidates(current, target)
+        for i in 0..cands.len() {
+            if steps >= max_steps { break }
+            atom cand = cands.get(i)
+            steps = steps + 1
+            if !prop(cand) {
+                current = cand
+                improved = true
+                break
+            }
+        }
+    }
+    steps_out.push(steps)
+    return current
+}
+
+// ============================================================ int properties
+
+forge PropIntResult {
+    passed: bool
+    cases_run: int
+    seed: u64
+    has_counterexample: bool
+    counterexample: int
+    shrunk: int
+    shrink_steps: int
+}
+
+pulse propx_edge_ints(lo: int, hi: int) -> Vec<int> {
+    shadow raw: Vec<int> = spawn Vec<int> { }
+    raw.push(lo)
+    raw.push(hi)
+    raw.push(0)
+    raw.push(lo + 1)
+    raw.push(hi - 1)
+    raw.push(-1)
+    raw.push(1)
+    shadow out: Vec<int> = spawn Vec<int> { }
+    for i in 0..raw.len() {
+        atom v = raw.get(i)
+        if v < lo || v > hi { continue }
+        shadow seen = false
+        for j in 0..out.len() {
+            if out.get(j) == v { seen = true }
+        }
+        if !seen { out.push(v) }
+    }
+    return out
+}
+
+// The exact value case `case_index` of a prop_check_int run
+// generated, from the seed alone.
+pulse prop_replay_int(seed: u64, case_index: int, lo: int, hi: int) -> int {
+    if lo > hi { panic("prop_replay_int: lo > hi") }
+    if case_index < 0 { panic("prop_replay_int: case_index < 0") }
+    atom edges = propx_edge_ints(lo, hi)
+    if case_index < edges.len() { return edges.get(case_index) }
+    shadow r = rng_new(seed)
+    shadow value = lo
+    for i in edges.len()..case_index + 1 {
+        value = rng_int(r, lo, hi)
+    }
+    return value
+}
+
+pulse prop_check_int(cfg: ref PropConfig, lo: int, hi: int,
+                     prop: pulse(int) -> bool) -> PropIntResult {
+    propx_check_config(cfg)
+    if lo > hi { panic("prop_check_int: lo > hi") }
+    atom edges = propx_edge_ints(lo, hi)
+    shadow r = rng_new(cfg.seed)
+    for case_index in 0..cfg.cases {
+        shadow value = lo
+        if case_index < edges.len() {
+            value = edges.get(case_index)
+        } else {
+            value = rng_int(r, lo, hi)
+        }
+        if !prop(value) {
+            shadow steps_box: Vec<int> = spawn Vec<int> { }
+            atom shrunk = propx_shrink_int(value, lo, hi, cfg.max_shrink_steps, prop, steps_box)
+            return spawn PropIntResult {
+                passed: false, cases_run: case_index + 1, seed: cfg.seed,
+                has_counterexample: true, counterexample: value,
+                shrunk: shrunk, shrink_steps: steps_box.get(0)
+            }
+        }
+    }
+    return spawn PropIntResult {
+        passed: true, cases_run: cfg.cases, seed: cfg.seed,
+        has_counterexample: false, counterexample: 0, shrunk: 0, shrink_steps: 0
+    }
+}
+
+pulse prop_report_int(result: ref PropIntResult) -> str {
+    if result.passed {
+        return f"proptest: passed {result.cases_run} cases (seed {result.seed})"
+    }
+    return f"proptest: FAILED after {result.cases_run} cases (seed {result.seed}); counterexample {result.counterexample}, shrunk to {result.shrunk} in {result.shrink_steps} shrink steps; replay with prop_replay_int(seed, {result.cases_run - 1}, lo, hi)"
+}
+
+// ============================================================ pair properties
+
+forge PropPairResult {
+    passed: bool
+    cases_run: int
+    seed: u64
+    has_counterexample: bool
+    counterexample_a: int
+    counterexample_b: int
+    shrunk_a: int
+    shrunk_b: int
+    shrink_steps: int
+}
+
+pulse prop_check_pair_int(cfg: ref PropConfig, lo: int, hi: int,
+                          prop: pulse(int, int) -> bool) -> PropPairResult {
+    propx_check_config(cfg)
+    if lo > hi { panic("prop_check_pair_int: lo > hi") }
+    shadow r = rng_new(cfg.seed)
+    for case_index in 0..cfg.cases {
+        atom a = rng_int(r, lo, hi)
+        atom b = rng_int(r, lo, hi)
+        if !prop(a, b) {
+            // Shrink a with b fixed, then b with the shrunk a fixed,
+            // alternating until neither moves (bounded by the cap).
+            shadow ca = a
+            shadow cb = b
+            shadow steps = 0
+            shadow improved = true
+            while improved && steps < cfg.max_shrink_steps {
+                improved = false
+                shadow box_a: Vec<int> = spawn Vec<int> { }
+                atom fixed_b = cb
+                atom na = propx_shrink_int(ca, lo, hi, cfg.max_shrink_steps - steps,
+                    |x: int| -> bool { return prop(x, fixed_b) }, box_a)
+                steps = steps + box_a.get(0)
+                if na != ca { ca = na; improved = true }
+                shadow box_b: Vec<int> = spawn Vec<int> { }
+                atom fixed_a = ca
+                atom nb = propx_shrink_int(cb, lo, hi, cfg.max_shrink_steps - steps,
+                    |y: int| -> bool { return prop(fixed_a, y) }, box_b)
+                steps = steps + box_b.get(0)
+                if nb != cb { cb = nb; improved = true }
+            }
+            return spawn PropPairResult {
+                passed: false, cases_run: case_index + 1, seed: cfg.seed,
+                has_counterexample: true, counterexample_a: a, counterexample_b: b,
+                shrunk_a: ca, shrunk_b: cb, shrink_steps: steps
+            }
+        }
+    }
+    return spawn PropPairResult {
+        passed: true, cases_run: cfg.cases, seed: cfg.seed,
+        has_counterexample: false, counterexample_a: 0, counterexample_b: 0,
+        shrunk_a: 0, shrunk_b: 0, shrink_steps: 0
+    }
+}
+
+// ============================================================ vec properties
+
+forge PropVecResult {
+    passed: bool
+    cases_run: int
+    seed: u64
+    has_counterexample: bool
+    counterexample: Vec<int>
+    shrunk: Vec<int>
+    shrink_steps: int
+}
+
+pulse propx_vec_copy(v: ref Vec<int>) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    for i in 0..v.len() { out.push(v.get(i)) }
+    return out
+}
+
+pulse propx_vec_without(v: ref Vec<int>, start: int, count: int) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    for i in 0..v.len() {
+        if i < start || i >= start + count { out.push(v.get(i)) }
+    }
+    return out
+}
+
+pulse propx_vec_with(v: ref Vec<int>, index: int, value: int) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    for i in 0..v.len() {
+        if i == index { out.push(value) } else { out.push(v.get(i)) }
+    }
+    return out
+}
+
+// Greedy vec shrink: first remove chunks (half the vec, then
+// smaller chunks down to single elements), then shrink each
+// element toward the target. Repeats while anything improves.
+pulse propx_shrink_vec(v: ref Vec<int>, lo: int, hi: int, max_steps: int,
+                       prop: pulse(ref Vec<int>) -> bool, steps_out: mut_ref Vec<int>) -> Vec<int> {
+    atom target = propx_clamp(0, lo, hi)
+    shadow current = propx_vec_copy(v)
+    shadow steps = 0
+    shadow improved = true
+    while improved && steps < max_steps {
+        improved = false
+        // Removal pass, largest chunk first.
+        shadow chunk = current.len() / 2
+        if chunk < 1 { chunk = 1 }
+        while chunk >= 1 && steps < max_steps {
+            shadow start = 0
+            while start + chunk <= current.len() && steps < max_steps {
+                atom cand = propx_vec_without(current, start, chunk)
+                steps = steps + 1
+                if !prop(cand) {
+                    current = cand
+                    improved = true
+                } else {
+                    start = start + chunk
+                }
+            }
+            if chunk == 1 { break }
+            chunk = chunk / 2
+        }
+        // Element pass.
+        for i in 0..current.len() {
+            if steps >= max_steps { break }
+            atom cands = prop_shrink_int_candidates(current.get(i), target)
+            for j in 0..cands.len() {
+                if steps >= max_steps { break }
+                atom cand = propx_vec_with(current, i, cands.get(j))
+                steps = steps + 1
+                if !prop(cand) {
+                    current = cand
+                    improved = true
+                    break
+                }
+            }
+        }
+    }
+    steps_out.push(steps)
+    return current
+}
+
+pulse prop_replay_vec_int(seed: u64, case_index: int, max_len: int, lo: int, hi: int) -> Vec<int> {
+    if lo > hi { panic("prop_replay_vec_int: lo > hi") }
+    if case_index < 0 { panic("prop_replay_vec_int: case_index < 0") }
+    shadow r = rng_new(seed)
+    shadow value: Vec<int> = spawn Vec<int> { }
+    for i in 0..case_index + 1 {
+        value = prop_gen_vec_int(r, max_len, lo, hi)
+    }
+    return value
+}
+
+pulse prop_check_vec_int(cfg: ref PropConfig, max_len: int, lo: int, hi: int,
+                         prop: pulse(ref Vec<int>) -> bool) -> PropVecResult {
+    propx_check_config(cfg)
+    if lo > hi { panic("prop_check_vec_int: lo > hi") }
+    if max_len < 0 { panic("prop_check_vec_int: max_len < 0") }
+    shadow r = rng_new(cfg.seed)
+    for case_index in 0..cfg.cases {
+        atom value = prop_gen_vec_int(r, max_len, lo, hi)
+        if !prop(value) {
+            shadow steps_box: Vec<int> = spawn Vec<int> { }
+            atom shrunk = propx_shrink_vec(value, lo, hi, cfg.max_shrink_steps, prop, steps_box)
+            return spawn PropVecResult {
+                passed: false, cases_run: case_index + 1, seed: cfg.seed,
+                has_counterexample: true, counterexample: value,
+                shrunk: shrunk, shrink_steps: steps_box.get(0)
+            }
+        }
+    }
+    shadow empty: Vec<int> = spawn Vec<int> { }
+    return spawn PropVecResult {
+        passed: true, cases_run: cfg.cases, seed: cfg.seed,
+        has_counterexample: false, counterexample: empty,
+        shrunk: propx_vec_copy(empty), shrink_steps: 0
+    }
+}
+
+pulse prop_vec_to_str(v: ref Vec<int>) -> str {
+    shadow out = "["
+    for i in 0..v.len() {
+        if i > 0 { out = out + ", " }
+        out = out + f"{v.get(i)}"
+    }
+    return out + "]"
+}
+
+pulse prop_report_vec(result: ref PropVecResult) -> str {
+    if result.passed {
+        return f"proptest: passed {result.cases_run} cases (seed {result.seed})"
+    }
+    return f"proptest: FAILED after {result.cases_run} cases (seed {result.seed}); counterexample {prop_vec_to_str(result.counterexample)}, shrunk to {prop_vec_to_str(result.shrunk)} in {result.shrink_steps} shrink steps"
+}
+
+// ============================================================ string properties
+
+forge PropStringResult {
+    passed: bool
+    cases_run: int
+    seed: u64
+    has_counterexample: bool
+    counterexample: str
+    shrunk: str
+    shrink_steps: int
+}
+
+pulse propx_shrink_string(s: str, alphabet: str, max_steps: int,
+                          prop: pulse(str) -> bool, steps_out: mut_ref Vec<int>) -> str {
+    atom simplest = str_slice(alphabet, 0, 1)
+    shadow current = s
+    shadow steps = 0
+    shadow improved = true
+    while improved && steps < max_steps {
+        improved = false
+        shadow chunk = str_len(current) / 2
+        if chunk < 1 { chunk = 1 }
+        while chunk >= 1 && steps < max_steps {
+            shadow start = 0
+            while start + chunk <= str_len(current) && steps < max_steps {
+                atom cand = str_slice(current, 0, start) + str_slice_from(current, start + chunk)
+                steps = steps + 1
+                if !prop(cand) {
+                    current = cand
+                    improved = true
+                } else {
+                    start = start + chunk
+                }
+            }
+            if chunk == 1 { break }
+            chunk = chunk / 2
+        }
+        for i in 0..str_len(current) {
+            if steps >= max_steps { break }
+            if str_slice(current, i, i + 1) == simplest { continue }
+            atom cand = str_slice(current, 0, i) + simplest + str_slice_from(current, i + 1)
+            steps = steps + 1
+            if !prop(cand) {
+                current = cand
+                improved = true
+            }
+        }
+    }
+    steps_out.push(steps)
+    return current
+}
+
+pulse prop_replay_string(seed: u64, case_index: int, max_len: int, alphabet: str) -> str {
+    if case_index < 0 { panic("prop_replay_string: case_index < 0") }
+    shadow r = rng_new(seed)
+    shadow value = ""
+    for i in 0..case_index + 1 {
+        value = prop_gen_string(r, max_len, alphabet)
+    }
+    return value
+}
+
+pulse prop_check_string(cfg: ref PropConfig, max_len: int, alphabet: str,
+                        prop: pulse(str) -> bool) -> PropStringResult {
+    propx_check_config(cfg)
+    if max_len < 0 { panic("prop_check_string: max_len < 0") }
+    if str_len(alphabet) == 0 { panic("prop_check_string: empty alphabet") }
+    shadow r = rng_new(cfg.seed)
+    for case_index in 0..cfg.cases {
+        atom value = prop_gen_string(r, max_len, alphabet)
+        if !prop(value) {
+            shadow steps_box: Vec<int> = spawn Vec<int> { }
+            atom shrunk = propx_shrink_string(value, alphabet, cfg.max_shrink_steps, prop, steps_box)
+            return spawn PropStringResult {
+                passed: false, cases_run: case_index + 1, seed: cfg.seed,
+                has_counterexample: true, counterexample: value,
+                shrunk: shrunk, shrink_steps: steps_box.get(0)
+            }
+        }
+    }
+    return spawn PropStringResult {
+        passed: true, cases_run: cfg.cases, seed: cfg.seed,
+        has_counterexample: false, counterexample: "", shrunk: "", shrink_steps: 0
+    }
+}
