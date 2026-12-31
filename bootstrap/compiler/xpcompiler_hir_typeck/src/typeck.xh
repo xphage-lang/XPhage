@@ -37,6 +37,12 @@ pulse typeck_expr(nodes: ref Vec<Node>, idx: int, names: ref Vec<str>, types: re
         if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" {
             return TY_BOOL
         }
+        if node.text == ".." || node.text == "..=" {
+            return TY_UNKNOWN
+        }
+        if node.text == "+" && (left == TY_STR || right == TY_STR) {
+            return TY_STR
+        }
         if left != TY_UNKNOWN && right != TY_UNKNOWN && left != right {
             diag_emit(diags, "XP3002", f"arithmetic on mismatched types {ty_name(left)} and {ty_name(right)}", node.lo, node.hi)
             return TY_UNKNOWN
@@ -131,6 +137,63 @@ pulse typeck_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, types
             types.pop()
             mutable.pop()
         }
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_FOR {
+        typeck_expr(nodes, node.a, names, types, diags)
+        atom mark: int = names.len()
+        names.push(node.text)
+        types.push(TY_INT)
+        mutable.push(false)
+        typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
+        while names.len() > mark {
+            names.pop()
+            types.pop()
+            mutable.pop()
+        }
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_CLOSURE {
+        atom mark: int = names.len()
+        typeck_walk(nodes, node.a, names, types, mutable, return_ty, diags)
+        typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
+        while names.len() > mark {
+            names.pop()
+            types.pop()
+            mutable.pop()
+        }
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_DIVERGE {
+        atom mark: int = names.len()
+        shadow start: int = 0
+        shadow i: int = 0
+        while i <= node.aux.len() {
+            if i == node.aux.len() || node.aux.byte_at(i) == 44u8 {
+                if i > start {
+                    names.push(node.aux.slice(start, i))
+                    types.push(TY_UNKNOWN)
+                    mutable.push(false)
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        typeck_walk(nodes, node.a, names, types, mutable, return_ty, diags)
+        while names.len() > mark {
+            names.pop()
+            types.pop()
+            mutable.pop()
+        }
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        typeck_expr(nodes, node.a, names, types, diags)
+        typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
         typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
         return 1
     }
