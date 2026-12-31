@@ -8,8 +8,8 @@ AlgoMore, ParserExt, BackendControl, BackendHeap,
 BackendClosureFfi, BackendCurry, ParserDecl,
 ParserStmt, BackendNestedHeap, BackendEmitterLink,
 AnalyserJoin, AnalyserLoan,
-AnalyserPlaceholder), each importing the
-previous layer.
+AnalyserPlaceholder, AnalyserScope),
+each importing the previous layer.
 Declaration names are unchanged from the single-file form.
 Scope, honestly: a mechanized proof for the modelled
 fragment only — not the whole language, not the compiler,
@@ -42,3 +42,4 @@ import XPhageCore.BackendEmitterLink
 import XPhageCore.AnalyserJoin
 import XPhageCore.AnalyserLoan
 import XPhageCore.AnalyserPlaceholder
+import XPhageCore.AnalyserScope
