@@ -1,4 +1,6 @@
-// crypt -- hashing, HMAC, AES-256-GCM, RSA, Ed25519, X25519,
+// crypt -- hashing (SHA-2/SHA-3/BLAKE2), HMAC, AES-256-GCM and
+// ChaCha20-Poly1305 AEAD (both with AAD), HKDF/PBKDF2/scrypt
+// KDFs, HOTP/TOTP, JWT HS256, RSA, Ed25519, X25519,
 // secure random, UUIDs and hex/base64/base32 encoding, written
 // in XPhage over `extern "C"` primitives in the xprt runtime
 // (xprt_crypt_* in xprt/xprt.c).
@@ -45,12 +47,12 @@
 //   * hash_sha1/hash_md5 are legacy digests for interoperability
 //     only, not for security.
 //
-// Removed, deliberately (all were declared-only in the old
-// stub; none is declared now): argon2_* and bcrypt_* (password
-// hashing is not in OpenSSL 3.0's EVP surface this module
-// targets -- it needs a dedicated KDF dependency, a package),
-// and hash_blake3 (BLAKE3 is not an OpenSSL digest). Calling
-// those names is an ordinary undeclared-identifier error.
+// Password hashing is scrypt (RFC 7914, memory-hard) and
+// PBKDF2-HMAC-SHA256 (RFC 8018) via OpenSSL; argon2_*/bcrypt_*
+// remain undeclared (not in OpenSSL's EVP surface -- a package),
+// as does hash_blake3 (BLAKE3 is not an OpenSSL digest; BLAKE2
+// is, and is provided). Calling those names is an ordinary
+// undeclared-identifier error.
 
 ~link "core"
 
@@ -84,6 +86,16 @@ extern "C" {
     pulse xprt_crypt_encode(kind: str, data: str) -> int
     pulse xprt_crypt_decode(kind: str, data: str) -> int
     pulse xprt_crypt_rand_token(n: int) -> int
+    pulse xprt_crypt_aes_encrypt_aad(plain: str, key_hex: str, iv_hex: str, aad: str) -> int
+    pulse xprt_crypt_aes_decrypt_aad(ct_hex: str, key_hex: str, iv_hex: str, aad: str) -> int
+    pulse xprt_crypt_chacha_encrypt(plain: str, key_hex: str, nonce_hex: str, aad: str) -> int
+    pulse xprt_crypt_chacha_decrypt(ct_hex: str, key_hex: str, nonce_hex: str, aad: str) -> int
+    pulse xprt_crypt_hkdf_sha256(ikm_hex: str, salt_hex: str, info: str, out_len: int) -> int
+    pulse xprt_crypt_pbkdf2_sha256(pass: str, salt_hex: str, iter: int, out_len: int) -> int
+    pulse xprt_crypt_scrypt(pass: str, salt_hex: str, n: int, r: int, p: int, out_len: int) -> int
+    pulse xprt_crypt_hotp(secret_hex: str, counter: int, digits: int) -> int
+    pulse xprt_crypt_const_time_eq(a: str, b: str) -> int
+    pulse xprt_crypt_hmac_b64url(data: str, key: str) -> int
     pulse xprt_crypt_result2() -> str
     pulse xprt_fs_result() -> str
     pulse xprt_fs_errmsg() -> str
@@ -294,4 +306,165 @@ pulse crypt_rand_int(lo: int, hi: int) -> int {
 // crypt_rand_token(32) is a 43-character session-token shape.
 pulse crypt_rand_token(bytes: int) -> str {
     return cryptx_result(xprt_crypt_rand_token(bytes))
+}
+
+
+// ============================================================ next-level: AEAD, KDF, OTP, JWT
+// Design + sources: docs/net-crypt-next-level.md (RFC 8439
+// ChaCha20-Poly1305, RFC 5869 HKDF, RFC 8018 PBKDF2, RFC 7914
+// scrypt, RFC 4226 HOTP, RFC 6238 TOTP, RFC 7519 JWT).
+
+pulse hash_sha3_256(data: str) -> str {
+    return cryptx_result(xprt_crypt_hash("sha3-256", data))
+}
+pulse hash_sha3_512(data: str) -> str {
+    return cryptx_result(xprt_crypt_hash("sha3-512", data))
+}
+pulse hash_blake2b512(data: str) -> str {
+    return cryptx_result(xprt_crypt_hash("blake2b512", data))
+}
+pulse hash_hmac_sha512(data: str, key: str) -> str {
+    return cryptx_result(xprt_crypt_hmac("sha512", data, key))
+}
+
+// AEAD with additional authenticated data: the AAD is
+// authenticated but not encrypted (headers, ids, context).
+// Decrypt returns "" on any authentication failure, like
+// aes_decrypt. ChaCha20-Poly1305 is the fast AEAD on hardware
+// without AES acceleration (most phones); same 32-byte key /
+// 12-byte nonce / hex ciphertext||tag shape as AES-256-GCM.
+pulse aes_encrypt_aad(plaintext: str, key: str, iv: str, aad: str) -> str {
+    return cryptx_result(xprt_crypt_aes_encrypt_aad(plaintext, key, iv, aad))
+}
+pulse aes_decrypt_aad(ciphertext: str, key: str, iv: str, aad: str) -> str {
+    atom st = xprt_crypt_aes_decrypt_aad(ciphertext, key, iv, aad)
+    if st != 0 { return "" }
+    return xprt_fs_result()
+}
+pulse chacha_generate_key() -> str { return crypt_rand_bytes(32) }
+pulse chacha_generate_nonce() -> str { return crypt_rand_bytes(12) }
+pulse chacha_encrypt(plaintext: str, key: str, nonce: str, aad: str) -> str {
+    return cryptx_result(xprt_crypt_chacha_encrypt(plaintext, key, nonce, aad))
+}
+pulse chacha_decrypt(ciphertext: str, key: str, nonce: str, aad: str) -> str {
+    atom st = xprt_crypt_chacha_decrypt(ciphertext, key, nonce, aad)
+    if st != 0 { return "" }
+    return xprt_fs_result()
+}
+
+// HKDF-SHA256 (RFC 5869): derive key material from an input
+// secret (e.g. an X25519 shared secret -- never use that raw
+// as a key). ikm/salt are hex; salt may be "" (zero salt);
+// info is a context string separating derived keys.
+pulse hkdf_sha256(ikm_hex: str, salt_hex: str, info: str, out_len: int) -> str {
+    return cryptx_result(xprt_crypt_hkdf_sha256(ikm_hex, salt_hex, info, out_len))
+}
+// PBKDF2-HMAC-SHA256 (RFC 8018). Prefer scrypt for passwords;
+// PBKDF2 is for interoperability. iterations >= 600000 for
+// password storage (OWASP guidance at time of writing).
+pulse pbkdf2_sha256(password: str, salt_hex: str, iterations: int, out_len: int) -> str {
+    return cryptx_result(xprt_crypt_pbkdf2_sha256(password, salt_hex, iterations, out_len))
+}
+// scrypt (RFC 7914), memory-hard password KDF. A sane
+// interactive-login starting point is n=32768, r=8, p=1
+// (~32 MiB); store n/r/p and the salt beside the output.
+pulse scrypt_derive(password: str, salt_hex: str, n: int, r: int, p: int, out_len: int) -> str {
+    return cryptx_result(xprt_crypt_scrypt(password, salt_hex, n, r, p, out_len))
+}
+// Password record: "scrypt$n$r$p$salt_hex$hash_hex", with a
+// fresh 16-byte salt. password_verify recomputes and compares
+// in constant time; malformed records verify false.
+pulse password_hash(password: str) -> str {
+    atom salt = crypt_rand_bytes(16)
+    atom hash = scrypt_derive(password, salt, 32768, 8, 1, 32)
+    return f"scrypt$32768$8$1${salt}${hash}"
+}
+
+pulse cryptx_split(s: str, delim: str) -> Vec<str> {
+    shadow parts: Vec<str> = spawn Vec<str> { }
+    shadow start = 0
+    shadow i = 0
+    while i < s.len() {
+        if s.slice(i, i + 1) == delim {
+            parts.push(s.slice(start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    parts.push(s.slice(start, s.len()))
+    return parts
+}
+pulse cryptx_parse_int(s: str) -> int {
+    shadow v = 0
+    shadow i = 0
+    while i < s.len() {
+        atom b = cast(s.byte_at(i), int)
+        if b < 48 || b > 57 { return 0 - 1 }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    if s.len() == 0 { return 0 - 1 }
+    return v
+}
+pulse password_verify(password: str, record: str) -> bool {
+    atom parts = cryptx_split(record, "$")
+    if parts.len() != 6 { return false }
+    if parts.get(0) != "scrypt" { return false }
+    atom n = cryptx_parse_int(parts.get(1))
+    atom r = cryptx_parse_int(parts.get(2))
+    atom p = cryptx_parse_int(parts.get(3))
+    if n < 2 || r < 1 || p < 1 { return false }
+    atom expected = parts.get(5)
+    atom actual = scrypt_derive(password, parts.get(4), n, r, p, expected.len() / 2)
+    return crypt_const_time_eq(actual, expected)
+}
+
+// Constant-time string equality for MACs/tokens/hashes:
+// content comparison does not early-exit (length is not secret).
+pulse crypt_const_time_eq(a: str, b: str) -> bool {
+    return xprt_crypt_const_time_eq(a, b) == 1
+}
+
+// HOTP (RFC 4226): secret hex, counter, 6-10 digits.
+// TOTP (RFC 6238): time_step seconds (30 standard), unix_time
+// in seconds; verify accepts a +-window step drift.
+pulse hotp(secret_hex: str, counter: int, digits: int) -> str {
+    return cryptx_result(xprt_crypt_hotp(secret_hex, counter, digits))
+}
+pulse totp(secret_hex: str, unix_time: int, time_step: int, digits: int) -> str {
+    if time_step <= 0 { panic("totp: time_step must be positive") }
+    return hotp(secret_hex, unix_time / time_step, digits)
+}
+pulse totp_verify(secret_hex: str, code: str, unix_time: int, time_step: int, digits: int, window: int) -> bool {
+    if time_step <= 0 { return false }
+    shadow step = unix_time / time_step - window
+    shadow last = unix_time / time_step + window
+    while step <= last {
+        if step >= 0 && crypt_const_time_eq(hotp(secret_hex, step, digits), code) {
+            return true
+        }
+        step += 1
+    }
+    return false
+}
+
+// JWT HS256 (RFC 7519): header is fixed {"alg":"HS256",
+// "typ":"JWT"}; payload_json is the caller's claims JSON.
+// Verify checks the signature in constant time and returns
+// the payload JSON, or "" for any malformed/forged token.
+// Expiry (exp) checking is the caller's job on the payload.
+pulse jwt_sign_hs256(payload_json: str, secret: str) -> str {
+    atom header = base64_url_encode("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+    atom payload = base64_url_encode(payload_json)
+    atom signing_input = f"{header}.{payload}"
+    atom sig = cryptx_result(xprt_crypt_hmac_b64url(signing_input, secret))
+    return f"{signing_input}.{sig}"
+}
+pulse jwt_verify_hs256(token: str, secret: str) -> str {
+    atom parts = cryptx_split(token, ".")
+    if parts.len() != 3 { return "" }
+    atom signing_input = f"{parts.get(0)}.{parts.get(1)}"
+    atom expected = cryptx_result(xprt_crypt_hmac_b64url(signing_input, secret))
+    if !crypt_const_time_eq(expected, parts.get(2)) { return "" }
+    return base64_url_decode(parts.get(1))
 }
