@@ -2768,10 +2768,158 @@ which closure a binding, field or call visibly
 holds are inputs from the C++ front half, as direct
 facts and call sites were the summary layer's
 inputs.  Closure parameter and return type
-inference beyond the capture verdicts, the
-`thread_share` class, Send/Sync capture checks
-(XP3016/XP3019), `stores_params_into` region
-targets and place-suffix construction remain
+inference beyond the capture verdicts,
+`stores_params_into` region targets and
+place-suffix construction remain unmechanized
+(the `thread_share` class and Send/Sync capture
+checks are the next section).  The linkage is a corpus differential
+over the fifty-two shapes, not a refinement proof
+over all programs.  Not a whole-language or
+Rust-level claim; the limitations section stays,
+no `sorry`.
+
+## Analyser Send/Sync ∀-theorem: capture judgement
+
+The lambda layer left the Send/Sync capture checks
+(XP3016/XP3019) and the `thread_share` class to
+this layer, because they read the capture
+vocabulary that layer built.  Reading
+`check_echo_ffi_safety` in `capsule.cpp`, the
+judgement is a pure decision over resolved inputs,
+and that is what the new `AnalyserSendSync` layer
+module mechanizes.  A two-bit summary is derived
+per type: qualifiers, closure, raw-pointer and
+`flux` leaves are decided directly, and every
+aggregate shape — forge fields with generic
+arguments substituted, tuple elements, collection
+and unknown-generic arguments — combines its parts
+by conjunction; an unknown, `auto`, opaque or
+generic-parameter type is a trusted leaf, and a
+recursive type revisiting itself is trusted
+coinductively.  Each identifier a child body uses
+is classified by resolution: a local is the child's
+own, an enclosing binding is a capture, a mutable
+global is XP3015, a typed global that is not Sync
+is XP3019, and anything else is not judged.  The
+capture judgement decides in a fixed order — a
+literal closure by its own captures in shared mode,
+a `ref`/`mut_ref` alias, a raw pointer or a
+non-Send type XP3016, a Send-but-not-Sync type
+XP3019, and a capture mutated by a concurrently
+invoked work closure XP3019 — and the Echo result
+type and a generic spawn parameter's concrete
+argument are judged by the same summary.  Beside
+it, `thread_share` is a three-point class joined
+by maximum over escape, capture and mutation
+actions.  Grounding, ideas in XPhage's own form:
+the Rust Reference, "Concurrency" (Send and Sync
+are auto traits; a type composed entirely of
+Send/Sync types is Send/Sync, and `T: Sync` exactly
+when `&T: Send`); the Rustonomicon, "Send and
+Sync" (raw pointers are neither; unsynchronized
+shared mutable state is what the traits exclude);
+Clebsch, Drossopoulou, Blessing & McNeil, "Deny
+Capabilities for Safe, Fast Actors", *AGERE* 2015
+(only sendable references cross an actor boundary,
+because the capability denies the aliases that
+would race — here a snapshot capture is the
+sendable path and an alias into parent storage is
+denied outright); Smith, "Notes on structured
+concurrency", 2018 (the spawned child's lifetime
+is the scope question behind the shared flag).
+
+Proved for every fragment input: an aggregate is
+Send (Sync) exactly when every part is
+(`summarizeParts_fst_iff`, `summarizeParts_snd_iff`),
+agreeing with the Ownership layer's pair summary,
+a raw-pointer or `flux` part poisons both bits,
+and a closure part costs exactly Sync.  A capture
+is XP3016 exactly when it is a top-level alias,
+contains a raw pointer, or is not Send
+(`judgeCaptureSS_notSend_iff` — a `ref` to a Sync
+referent is still XP3016, decided before XP3019),
+XP3019 exactly when it is Send, not an alias, and
+either not Sync or mutated under sharing
+(`judgeCaptureSS_notSync_iff`), and accepted
+exactly otherwise (`judgeCaptureSS_ok_iff`); a
+snapshot one child mutates crosses, the same
+capture mutated by a shared closure does not
+(`judgeCaptureSS_snapshot_vs_shared`), and sharing
+only ever hurts.  The crossing judgement for
+results and generic arguments differs exactly by
+the alias ban (`judgeCrossingSS_ref_scalar`,
+`judgeCrossingSS_notSync_capture`).  A name is
+mutated exactly when a mutating action precedes
+any declaration shadowing it
+(`mutatesNameSS_declare_shadows`,
+`mutatesNameSS_append`, `mutatesNameSS_declared_mono`).
+The shared-closure walk emits each name at most
+once and is silent exactly when every capture is
+accepted and no mutable global is touched
+(`judgeSharedSS_nodup`,
+`judgeSharedSS_eq_nil_of_all_ok`), while the child
+walk preserves duplicate uses
+(`walkCodesSS_dup_raw`) and diagnostic
+de-duplication reconciles the two
+(`dedupDiagsFromSS_spec` family: membership exact,
+duplicate once, another column a second fault,
+idempotent).  The spawn table's shared sites are
+exactly `task_map_int` and
+`http_server_serve_concurrent`
+(`spawnSiteSS_shared_iff`).  `thread_share` is the
+maximum of its actions: class 2 exactly when some
+action touches global storage
+(`foldShare_global_iff`), class 0 exactly when
+none shares (`foldShare_none_iff`), class 1
+exactly snapshot-shared with nothing global, a
+callee's class propagating exactly when a tracked
+source escapes into it
+(`actionShare_escape_iff`), and the auto-capsule
+gate `thread_share < 2` holding exactly when no
+action is global (`foldShare_gate_iff`).
+`tests/formal/check_sendsync_linkage.py` (run by
+`make check-formal`) pins fifty-two generated
+shapes — scalar, `Vec` read and mutated, and `own`
+captures accepted; `ref` and `mut_ref` parameter
+captures (the latter twice, duplicates preserved),
+raw pointers direct, nested and through forge
+fields, closure-typed fields, container elements,
+tuple elements, generic substitution both ways,
+`Option` and `Map` arguments, recursive forges
+with and without a raw field; a mutable global
+touched twice, a const global, a closure-typed
+global; a shared closure mutating by method,
+assignment, `mut_ref` argument and scalar, read
+only, shadowed inside, and judged at two spawn
+sites once; `task_map_int` and concurrent-HTTP
+shared captures, `echo_scope_spawn`; Echo result
+types closure, raw and `Vec`; generic spawn
+arguments raw, closure, `Vec` and through
+`Vec<T>`; nested spawn, local shadowing, a
+let-bound and a reassigned work closure, flux
+reached through a method and a pulse, and a
+raw-field `self` — against the real C++ analyser,
+exact codes in order, with a flipped-expectation
+self-test.  Two shapes pin gaps as they stand: an
+enum variant payload does not reach the summary
+(a raw-pointer or closure payload is accepted into
+a child, where the same forge field is judged),
+and a closure forwarded through a parameter is a
+trusted boundary.
+
+Honest scope: type-string parsing, generic
+substitution into fields, the coinductive visiting
+set and memo, binding and global resolution, type
+inference for bindings, which closure a binding
+visibly holds, and which pulses and methods a
+child follows into are inputs from the C++ front
+half, as symbol resolution was the lambda layer's
+input.  `thread_share` raises no diagnostic and
+is not printed, so it is pinned by its theorems,
+not by the differential.  Closure type inference,
+`stores_params_into` region targets, place-suffix
+construction, declaration collection, module/realm
+paths and method/field/type resolution remain
 unmechanized.  The linkage is a corpus differential
 over the fifty-two shapes, not a refinement proof
 over all programs.  Not a whole-language or
