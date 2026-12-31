@@ -23,6 +23,17 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+### Added
+
+- `wasm64-wasi` (memory64) target support in the compiler:
+  `--backend=llvm --target=wasm64-wasi` codegen/object emission,
+  width-matched runtime-archive lookup (`libxprt-wasm64.a`, never
+  the wasm32 archive), `make xprt-wasm64`, and `wasm64-wasi`
+  release packaging. Known gap: upstream wasi-sdk/wasi-libc ship
+  no wasm64 sysroot yet, so the final link (and the runtime
+  archive build) fail loudly in the SDK driver until they do;
+  wasm32-wasi is unchanged and verified end to end.
+
 ## [0.3.4] - 2026-12-31
 
 ### Added
