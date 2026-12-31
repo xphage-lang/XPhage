@@ -778,6 +778,7 @@ jobs:
 
       - name: Checksums + release notes
         run: |
+          export RELEASE_TAG="${{ needs.preflight.outputs.tag }}"
           cd assets
           ls -lh
           sha256sum xphage-* > SHA256SUMS
@@ -817,6 +818,31 @@ jobs:
             # it from CHANGELOG.md's [Unreleased] section.
             cat ../CHANGELOG_NOTES.md
           } > ../RELEASE_NOTES.md
+          # GitHub rejects a release body over 125,000 characters
+          # (HTTP 422 "body is too long" — this blocked v0.3.4,
+          # whose [Unreleased] notes alone are ~156k). Cap the
+          # published body and point at the full changelog in the
+          # tagged tree instead of failing the whole release.
+          python3 - <<'PYEOF'
+          import os
+          path = "../RELEASE_NOTES.md"
+          body = open(path, encoding="utf-8").read()
+          limit = 120000
+          if len(body) > limit:
+              tag = os.environ.get("RELEASE_TAG", "")
+              footer = (
+                  "\n\n---\n\n"
+                  "Release notes truncated to fit GitHub's "
+                  "125,000-character limit. Full notes: "
+                  "CHANGELOG.md in the tagged tree"
+                  + (f" (https://github.com/xphage-lang/XPhage/blob/{tag}/CHANGELOG.md)" if tag else "")
+                  + ".\n"
+              )
+              cut = body[: limit - len(footer)]
+              cut = cut[: cut.rfind("\n")]
+              open(path, "w", encoding="utf-8").write(cut + footer)
+              print(f"release notes truncated: {len(body)} -> {len(cut + footer)} chars")
+          PYEOF
           cat ../RELEASE_NOTES.md
 
       - name: Create GitHub Release
@@ -855,9 +881,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # Check out the default branch, not the tag: a workflow
+      # fix landed on main after tagging (the v0.3.4 notes-size
+      # repair) must not make this push non-fast-forward.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.event.repository.default_branch }}
       - name: Update CHANGELOG.md for this release
         run: |
           TAG="${{ needs.preflight.outputs.tag }}"
