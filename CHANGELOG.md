@@ -59,6 +59,30 @@ of the release notes, not an afterthought.
   is deferred unless an impl in the checked module satisfies
   it.
 
+- Formal core, analyser Send/Sync layer: new
+  `AnalyserSendSync` Lean module mechanizing the
+  XP3015/XP3016/XP3019 capture judgement and the
+  `thread_share` class — the parts conjunction
+  behind the two-bit summary, the capture judgement
+  in its exact check order (alias/raw/non-Send
+  XP3016 before non-Sync or shared-mutated XP3019),
+  the crossing judgement for Echo results and
+  generic spawn arguments, the mutation scan with
+  shadowing, the shared-closure and child-body
+  walks with diagnostic de-duplication, the
+  spawn-site table, and the three-point
+  `thread_share` lattice with its auto-capsule
+  gate.  Differential linkage
+  `tests/formal/check_sendsync_linkage.py` (in
+  `make check-formal`) pins fifty-two generated
+  shapes against the real C++ analyser, including
+  two gaps as they stand: an enum variant payload
+  does not reach the summary, and a closure
+  forwarded through a parameter is a trusted
+  boundary.  Mechanized fragment only, not a
+  whole-language claim; the limitations section
+  stays.
+
 - xpcompiler ownership checking: new `xpcompiler_borrowck`
   module (place/expr/checker, 867 lines) in the bootstrap
   pipeline after type checking — value copies by default, only
