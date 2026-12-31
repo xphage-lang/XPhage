@@ -14,9 +14,10 @@ source
   -> xpcompiler_resolve      resolved names
   -> xpcompiler_ast_lowering HIR            (xpcompiler_hir)
   -> xpcompiler_hir_typeck   typed HIR      (xpcompiler_middle::ty)
+  -> xpcompiler_borrowck     ownership (XP3001-XP3008)
   -> xpcompiler_lint         warnings
   -> xpcompiler_mir          basic blocks / CFG
-  -> [ownership, codegen]    later phases, added when real
+  -> [codegen]               later phase, added when real
 ```
 
 `xpcompiler_interface` orchestrates the pipeline;
@@ -39,6 +40,7 @@ source
 | `xpcompiler_middle` | `rustc_middle` | types; TyCtxt analogue grows here |
 | `xpcompiler_hir_typeck` | `rustc_hir_typeck` | stage-0 rules |
 | `xpcompiler_lint` | `rustc_lint` | unused-binding lint |
+| `xpcompiler_borrowck` | `rustc_borrowck` | ownership, XP3001-XP3008 |
 | `xpcompiler_mir` | `rustc_middle::mir` | basic blocks |
 | `xpcompiler_const_eval` | `rustc_const_eval` | integer folding |
 | `xpcompiler_query_system` | `rustc_query_system` | dep graph, query cache |
@@ -55,8 +57,7 @@ implementation: `xpcompiler_expand` (macros),
 `xpcompiler_hir_analysis`, `xpcompiler_infer`,
 `xpcompiler_trait_selection`, `xpcompiler_pattern_analysis`,
 `xpcompiler_mir_build`, `xpcompiler_mir_transform`,
-`xpcompiler_mir_dataflow`, `xpcompiler_borrowck` (ownership
-without lifetime syntax), `xpcompiler_monomorphize`,
+`xpcompiler_mir_dataflow`, `xpcompiler_monomorphize`,
 `xpcompiler_codegen_ssa`, `xpcompiler_codegen_llvm`,
 `xpcompiler_codegen_lysogen`, `xpcompiler_query_impl`,
 `xpcompiler_passes`, `xpcompiler_lint_defs`.

@@ -28,6 +28,22 @@ pulse run_front_end(source: str) -> int {
     return summary.diagnostics
 }
 
+pulse count_code(source: str, code: str) -> int {
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow blocks: Vec<MirBlock> = spawn Vec<MirBlock> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    run_compiler(source, toks, nodes, hir, blocks, diags)
+    shadow found: int = 0
+    shadow i: int = 0
+    while i < diags.len() {
+        if diags.get(i).code == code { found += 1 }
+        i += 1
+    }
+    return found
+}
+
 pulse main() -> int {
     atom good: str = "pulse add(a: int, b: int) -> int { return a + b } pulse main() -> int { atom x: int = add(1, 2) if x > 2 { beam x } return 0 }"
     check("valid module has no diagnostics", run_front_end(good) == 0)
@@ -91,6 +107,28 @@ pulse main() -> int {
 
     atom misc: str = "flux counter: int = 0 pulse main() -> int { counter += 1 atom pair = (1, \"two\") atom bits: int = (8 >> 1) & 3 atom ok: bool = bits == 4 && counter < 10 beam pair beam ok return bits }"
     check("flux/tuple/shift/compare-vs-generic", run_front_end(misc) == 0)
+
+
+    // Ownership (xpcompiler_borrowck): the compile-fail corpus
+    // agrees with stage 0, code for code (XP3001-XP3008).
+    atom consume_decl: str = "pulse consume(xs: own Vec<int>) -> int { return xs.len() } "
+    check("XP3001 use after move", count_code(consume_decl + "pulse main() -> int { shadow scores: Vec<int> = spawn Vec<int> {} beam consume(scores) beam scores.len() return 0 }", "XP3001") == 1)
+    check("XP3002 double mutable borrow", count_code("pulse both(a: mut_ref Vec<int>, b: mut_ref Vec<int>) -> int { return a.len() + b.len() } pulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} beam both(xs, xs) return 0 }", "XP3002") == 1)
+    check("XP3003 mutate through ref", count_code("pulse bad(xs: ref Vec<int>) -> int { xs.push(1) return xs.len() } pulse main() -> int { return 0 }", "XP3003") == 1)
+    check("XP3003 assign through ref field", count_code("forge Box { n: int = 0 } pulse bad(b: ref Box) -> int { b.n = 1 return b.n } pulse main() -> int { return 0 }", "XP3003") == 1)
+    check("XP3004 loop move", count_code(consume_decl + "pulse main() -> int { shadow scores: Vec<int> = spawn Vec<int> {} shadow i: int = 0 while i < 2 { beam consume(scores) i += 1 } return 0 }", "XP3004") == 1)
+    check("XP3005 return ref to local", count_code("pulse bad() -> ref Vec<int> { shadow xs: Vec<int> = spawn Vec<int> {} return xs } pulse main() -> int { return 0 }", "XP3005") == 1)
+    check("XP3006 move borrowed into own", count_code("pulse take(v: own Vec<int>) -> int { return v.len() } pulse fwd(v: ref Vec<int>) -> int { return take(v) } pulse main() -> int { return 0 }", "XP3006") == 1)
+    check("XP3007 stored borrow field", count_code("forge Holder { items: ref Vec<int> } pulse main() -> int { return 0 }", "XP3007") == 1)
+    check("XP3007 stored borrow container", count_code("pulse main() -> int { shadow xs: Vec<ref int> = spawn Vec<ref int> {} return xs.len() }", "XP3007") == 1)
+    check("XP3008 mutate while iterating", count_code("pulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} xs.push(1) for x in xs { xs.push(9) beam x } return 0 }", "XP3008") == 1)
+    check("XP3008 borrow invalidated by move", count_code(consume_decl + "pulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} shadow r: ref Vec<int> = xs beam consume(xs) beam r.len() return 0 }", "XP3008") == 1)
+    check("XP3001 partial move", count_code("forge Holder { items: Vec<int> = spawn Vec<int> {} n: int = 0 } " + consume_decl + "pulse main() -> int { shadow h: Holder = spawn Holder {} beam consume(h.items) beam h.n beam h.items.len() return 0 }", "XP3001") == 1)
+    check("XP3001 move in one branch", count_code(consume_decl + "pulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} if xs.len() > 0 { beam consume(xs) } beam xs.len() return 0 }", "XP3001") == 1)
+    atom own_ok: str = "pulse consume(xs: own Vec<int>) -> int { return xs.len() } pulse peek(xs: ref Vec<int>) -> int { return xs.len() } pulse main() -> int { shadow scores: Vec<int> = spawn Vec<int> {} beam peek(scores) beam peek(scores) shadow copy = scores beam consume(copy) beam scores.len() beam consume(scores) scores = spawn Vec<int> {} beam scores.len() if scores.len() > 0 { beam consume(scores) } else { beam scores.len() } return 0 }"
+    check("ownership: copy/ref/reassign/branch ok", run_front_end(own_ok) == 0)
+    atom scalar_ok: str = "pulse take(n: own int) -> int { return n } pulse main() -> int { shadow n: int = 7 beam take(n) beam n return n }"
+    check("ownership: scalars copy, never move", run_front_end(scalar_ok) == 0)
 
     if failures > 0 {
         beam f"{failures} test(s) failed"

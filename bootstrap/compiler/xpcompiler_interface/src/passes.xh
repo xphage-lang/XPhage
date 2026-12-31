@@ -1,7 +1,8 @@
 // xpcompiler_interface -- pipeline orchestration
 // (rustc_interface analogue). The driver is a thin shell;
 // every phase runs through here in dependency order:
-// lex -> parse -> resolve -> lower -> typeck -> lint -> mir.
+// lex -> parse -> resolve -> lower -> typeck -> borrowck
+// -> lint -> mir.
 
 forge CompileSummary {
     module: int = -1
@@ -16,6 +17,7 @@ pulse run_compiler_with_libs(source: str, lib_names: ref Vec<str>, toks: mut_ref
     resolve_module_with_libs(nodes, module, lib_names, diags)
     atom hir_module: int = lower_module(nodes, module, hir)
     typeck_module(nodes, module, diags)
+    borrowck_module(nodes, module, diags)
     lint_module(nodes, module, diags)
     atom mir_blocks: int = mir_build_module(nodes, module, blocks)
     return spawn CompileSummary {

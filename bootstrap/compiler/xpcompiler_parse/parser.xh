@@ -40,12 +40,12 @@ pulse p_expect(p: mut_ref Parser, toks: ref Vec<Token>, diags: mut_ref Vec<Diag>
     return false
 }
 
-// A type: ident with optional generics, ref/mut_ref prefix,
+// A type: ident with optional generics, own/ref/mut_ref prefix,
 // tuple (A, B), or a pulse function type pulse(A) -> B. Consumed
 // exactly -- never past the type into the next declaration.
 pulse p_parse_type(p: mut_ref Parser, toks: ref Vec<Token>) -> str {
     atom tok = p_peek(p, toks)
-    if tok.text == "ref" || tok.text == "mut_ref" {
+    if tok.text == "ref" || tok.text == "mut_ref" || tok.text == "own" {
         p_bump(p, toks)
         return f"{tok.text} {p_parse_type(p, toks)}"
     }
@@ -596,6 +596,11 @@ pulse p_parse_generics(p: mut_ref Parser, toks: ref Vec<Token>) -> str {
         if tok.text == ">" { depth -= 1 }
         if tok.text == ">>" { depth -= 2 }
         out = f"{out}{tok.text}"
+        // Keep the qualifier word separate: Vec<ref int> must
+        // not collapse into Vec<refint> (borrowck XP3007).
+        if tok.text == "ref" || tok.text == "mut_ref" || tok.text == "own" {
+            out = f"{out} "
+        }
         if depth <= 0 { return out }
     }
     return out

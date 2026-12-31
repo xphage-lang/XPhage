@@ -1,0 +1,217 @@
+// xpcompiler_borrowck/expr -- expression and call walking for
+// ownership checking: method receivers, known-signature call
+// sinks (XP3002 double-borrow pre-check), closures, spawn
+// literals and probe arms. Statement flow lives in borrowck.xh;
+// both halves share the BorrowCtx defined there.
+
+pulse bc_walk_call(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    if callee.kind == ND_FIELD {
+        // Method call: receiver place, mutating-method rules.
+        atom place: str = own_place_of(nodes, callee.a)
+        if place != "" {
+            bc_walk_place_reads(ctx, nodes, callee.a, diags)
+            atom recv = nodes.get(callee.a)
+            bc_check_use(ctx, place, recv.lo, recv.hi, diags)
+            atom root: str = own_place_root(place)
+            atom binding: int = bc_lookup(ctx, root)
+            if own_is_mutating_method(callee.text) {
+                if binding >= 0 && ctx.quals.get(binding) == "ref" {
+                    diag_emit(diags, "XP3003", f"cannot call mutating method `{callee.text}` through `{root}`, as it is a read-only `ref`", callee.lo, callee.hi)
+                }
+                if bc_iterated(ctx, place) {
+                    diag_emit(diags, "XP3008", f"cannot mutate `{root}` while iterating `{root}`: changing a container during iteration invalidates the iteration", callee.lo, callee.hi)
+                }
+            }
+        } else {
+            bc_walk_expr(ctx, nodes, callee.a, diags)
+        }
+        shadow arg: int = node.b
+        while arg >= 0 {
+            bc_walk_expr(ctx, nodes, arg, diags)
+            arg = nodes.get(arg).c
+        }
+        return 1
+    }
+    if callee.kind == ND_IDENT {
+        shadow sig: int = -1
+        shadow i: int = 0
+        while i < ctx.sig_names.len() {
+            if ctx.sig_names.get(i) == callee.text { sig = i }
+            i += 1
+        }
+        if sig >= 0 {
+            atom params: str = ctx.sig_params.get(sig)
+            // XP3002: same place borrowed twice in one call with
+            // at least one mutable (mut_ref/own) borrow.
+            shadow outer: int = node.b
+            shadow outer_n: int = 0
+            while outer >= 0 {
+                atom outer_place: str = own_place_of(nodes, outer)
+                atom outer_qual: str = bc_sig_param_qual(params, outer_n)
+                shadow inner: int = nodes.get(outer).c
+                shadow inner_n: int = outer_n + 1
+                while inner >= 0 {
+                    atom inner_place: str = own_place_of(nodes, inner)
+                    atom inner_qual: str = bc_sig_param_qual(params, inner_n)
+                    if own_places_overlap(outer_place, inner_place) {
+                        shadow outer_mut: bool = outer_qual == "mut_ref" || outer_qual == "own"
+                        shadow inner_mut: bool = inner_qual == "mut_ref" || inner_qual == "own"
+                        shadow outer_borrow: bool = outer_qual != "value"
+                        shadow inner_borrow: bool = inner_qual != "value"
+                        if (outer_mut && inner_borrow) || (inner_mut && outer_borrow) {
+                            atom inner_node = nodes.get(inner)
+                            atom root: str = own_place_root(inner_place)
+                            diag_emit(diags, "XP3002", f"cannot borrow `{root}` as `{inner_qual}` because `{root}` is already borrowed as `{outer_qual}` in this call", inner_node.lo, inner_node.hi)
+                        }
+                    }
+                    inner = nodes.get(inner).c
+                    inner_n += 1
+                }
+                outer = nodes.get(outer).c
+                outer_n += 1
+            }
+            shadow arg: int = node.b
+            shadow nth: int = 0
+            while arg >= 0 {
+                bc_sink(ctx, nodes, arg, bc_sig_param_qual(params, nth), "parameter", diags)
+                arg = nodes.get(arg).c
+                nth += 1
+            }
+            return 1
+        }
+        bc_check_use(ctx, callee.text, callee.lo, callee.hi, diags)
+    } else {
+        bc_walk_expr(ctx, nodes, node.a, diags)
+    }
+    shadow arg2: int = node.b
+    while arg2 >= 0 {
+        bc_walk_expr(ctx, nodes, arg2, diags)
+        arg2 = nodes.get(arg2).c
+    }
+    return 1
+}
+
+pulse bc_walk_expr(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT || node.kind == ND_FIELD || node.kind == ND_INDEX {
+        atom place: str = own_place_of(nodes, idx)
+        bc_walk_place_reads(ctx, nodes, idx, diags)
+        bc_check_use(ctx, place, node.lo, node.hi, diags)
+        return 1
+    }
+    if node.kind == ND_CALL { return bc_walk_call(ctx, nodes, idx, diags) }
+    if node.kind == ND_CLOSURE {
+        shadow saved_moved: Vec<bool> = ctx.moved
+        shadow saved_places: Vec<str> = ctx.moved_places
+        atom mark: int = ctx.names.len()
+        shadow param: int = node.a
+        while param >= 0 {
+            atom pnode = nodes.get(param)
+            shadow qual: str = own_qualifier(pnode.aux)
+            if pnode.text == "self" { qual = "mut_ref" }
+            bc_push(ctx, pnode.text, qual, own_strip_qualifier(pnode.aux), "")
+            param = pnode.c
+        }
+        atom saved_return: str = ctx.return_qual
+        ctx.return_qual = own_qualifier(node.aux)
+        if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+            bc_walk_block(ctx, nodes, node.b, diags)
+        } else {
+            bc_walk_expr(ctx, nodes, node.b, diags)
+        }
+        ctx.return_qual = saved_return
+        bc_truncate(ctx, mark)
+        ctx.moved = saved_moved
+        ctx.moved_places = saved_places
+        return 1
+    }
+    if node.kind == ND_SPAWN {
+        shadow elem: int = node.a
+        while elem >= 0 {
+            atom enode = nodes.get(elem)
+            if enode.kind == ND_FIELD_DECL {
+                bc_walk_expr(ctx, nodes, enode.a, diags)
+            } else {
+                bc_walk_expr(ctx, nodes, elem, diags)
+            }
+            elem = enode.c
+        }
+        return 1
+    }
+    if node.kind == ND_BINARY {
+        bc_walk_expr(ctx, nodes, node.a, diags)
+        bc_walk_expr(ctx, nodes, node.b, diags)
+        return 1
+    }
+    if node.kind == ND_UNARY {
+        bc_walk_expr(ctx, nodes, node.a, diags)
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        bc_walk_probe(ctx, nodes, idx, diags)
+        return 1
+    }
+    return 0
+}
+
+pulse bc_walk_block(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom mark: int = ctx.names.len()
+    bc_walk_stmt(ctx, nodes, nodes.get(idx).a, diags)
+    bc_truncate(ctx, mark)
+    return 1
+}
+
+pulse bc_walk_probe(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    bc_walk_expr(ctx, nodes, node.a, diags)
+    shadow pre_moved: Vec<bool> = ctx.moved
+    shadow pre_places: Vec<str> = ctx.moved_places
+    shadow acc_moved: Vec<bool> = ctx.moved
+    shadow acc_places: Vec<str> = ctx.moved_places
+    shadow arm: int = node.b
+    while arm >= 0 {
+        atom anode = nodes.get(arm)
+        ctx.moved = pre_moved
+        shadow fresh_places: Vec<str> = pre_places
+        ctx.moved_places = fresh_places
+        atom mark: int = ctx.names.len()
+        shadow start: int = 0
+        shadow i: int = 0
+        while i <= anode.aux.len() {
+            if i == anode.aux.len() || anode.aux.byte_at(i) == 44u8 {
+                if i > start {
+                    bc_push(ctx, anode.aux.slice(start, i), "value", "", "")
+                }
+                start = i + 1
+            }
+            i += 1
+        }
+        if anode.a >= 0 {
+            atom body_kind: int = nodes.get(anode.a).kind
+            if body_kind == ND_BLOCK {
+                bc_walk_block(ctx, nodes, anode.a, diags)
+            } else { if body_kind == ND_RETURN || body_kind == ND_EXPR_STMT {
+                bc_walk_stmt(ctx, nodes, anode.a, diags)
+            } else {
+                bc_walk_expr(ctx, nodes, anode.a, diags)
+            } }
+        }
+        bc_truncate(ctx, mark)
+        shadow arm_moved: Vec<bool> = ctx.moved
+        shadow arm_places: Vec<str> = ctx.moved_places
+        ctx.moved = acc_moved
+        ctx.moved_places = acc_places
+        bc_merge(ctx, arm_moved, arm_places)
+        acc_moved = ctx.moved
+        acc_places = ctx.moved_places
+        arm = anode.c
+    }
+    ctx.moved = acc_moved
+    ctx.moved_places = acc_places
+    return 1
+}
+

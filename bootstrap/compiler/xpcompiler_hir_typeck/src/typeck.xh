@@ -30,7 +30,7 @@ pulse typeck_expr(nodes: ref Vec<Node>, idx: int, names: ref Vec<str>, types: re
         atom right: int = typeck_expr(nodes, node.b, names, types, diags)
         if node.text == "&&" || node.text == "||" {
             if left != TY_UNKNOWN && left != TY_BOOL {
-                diag_emit(diags, "XP3001", f"logical operator needs bool, found {ty_name(left)}", node.lo, node.hi)
+                diag_emit(diags, "XP2065", f"logical operator needs bool, found {ty_name(left)}", node.lo, node.hi)
             }
             return TY_BOOL
         }
@@ -44,11 +44,11 @@ pulse typeck_expr(nodes: ref Vec<Node>, idx: int, names: ref Vec<str>, types: re
             return TY_STR
         }
         if left != TY_UNKNOWN && right != TY_UNKNOWN && left != right {
-            diag_emit(diags, "XP3002", f"arithmetic on mismatched types {ty_name(left)} and {ty_name(right)}", node.lo, node.hi)
+            diag_emit(diags, "XP2065", f"arithmetic on mismatched types {ty_name(left)} and {ty_name(right)}", node.lo, node.hi)
             return TY_UNKNOWN
         }
         if left != TY_UNKNOWN && !ty_is_numeric(left) {
-            diag_emit(diags, "XP3003", f"arithmetic needs a numeric type, found {ty_name(left)}", node.lo, node.hi)
+            diag_emit(diags, "XP2065", f"arithmetic needs a numeric type, found {ty_name(left)}", node.lo, node.hi)
             return TY_UNKNOWN
         }
         return left
@@ -90,7 +90,7 @@ pulse typeck_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, types
         if node.a >= 0 {
             atom inferred: int = typeck_expr(nodes, node.a, names, types, diags)
             if declared != TY_UNKNOWN && declared != TY_VOID && inferred != TY_UNKNOWN && declared != inferred {
-                diag_emit(diags, "XP3004", f"binding `{node.text}` declared {ty_name(declared)} but initialised with {ty_name(inferred)}", node.lo, node.hi)
+                diag_emit(diags, "XP2065", f"binding `{node.text}` declared {ty_name(declared)} but initialised with {ty_name(inferred)}", node.lo, node.hi)
             }
             if declared == TY_UNKNOWN || declared == TY_VOID { declared = inferred }
         }
@@ -104,7 +104,7 @@ pulse typeck_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, types
         if node.a >= 0 && return_ty != TY_UNKNOWN && return_ty != TY_VOID {
             atom actual: int = typeck_expr(nodes, node.a, names, types, diags)
             if actual != TY_UNKNOWN && actual != return_ty {
-                diag_emit(diags, "XP3005", f"return type mismatch: expected {ty_name(return_ty)}, found {ty_name(actual)}", node.lo, node.hi)
+                diag_emit(diags, "XP2065", f"return type mismatch: expected {ty_name(return_ty)}, found {ty_name(actual)}", node.lo, node.hi)
             }
         }
         typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
@@ -117,7 +117,7 @@ pulse typeck_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, types
             while i >= 0 {
                 if names.get(i) == target.text {
                     if !mutable.get(i) {
-                        diag_emit(diags, "XP3006", f"cannot assign to immutable binding `{target.text}`", target.lo, target.hi)
+                        diag_emit(diags, "XP2030", f"cannot assign to `{target.text}`", target.lo, target.hi)
                     }
                     i = -1
                 } else {

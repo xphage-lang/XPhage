@@ -10,12 +10,13 @@ pipeline, query system and planned phases.
 
 ## Modules
 
-22 modules today: span, errors, data_structures (interner,
+23 modules today: span, errors, data_structures (interner,
 fingerprint), lexer, ast, parse, resolve, hir, ast_lowering,
-middle (types), hir_typeck, lint, mir, const_eval, query_system
+middle (types), hir_typeck, borrowck (ownership),
+lint, mir, const_eval, query_system
 (dep graph, query cache), incremental, metadata, target, abi,
 session, interface, driver. Each maps to its rustc analogue;
-later phases (expand, infer, borrowck/ownership, monomorphize,
+later phases (expand, infer, monomorphize,
 codegen) are added only with real implementations.
 
 ## Bootstrap stages (like rustc)
@@ -49,6 +50,9 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_hir/src/hir.xh \
        bootstrap/compiler/xpcompiler_ast_lowering/src/lowering.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/typeck.xh \
+       bootstrap/compiler/xpcompiler_borrowck/src/place.xh \
+       bootstrap/compiler/xpcompiler_borrowck/src/expr.xh \
+       bootstrap/compiler/xpcompiler_borrowck/src/borrowck.xh \
        bootstrap/compiler/xpcompiler_lint/src/unused.xh \
        bootstrap/compiler/xpcompiler_mir/src/mir.xh \
        bootstrap/compiler/xpcompiler_const_eval/src/eval.xh \
@@ -67,7 +71,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
 
 Flags: `--dump-tokens`, `--dump-ast`, `--check` (default).
 Diagnostics go to stderr; exit code 0 means the full pipeline
-(lex, parse, resolve, lower, typeck, lint, MIR) found no errors.
+(lex, parse, resolve, lower, typeck, borrowck, lint, MIR) found no errors.
 
 Tests use the same file list with `bootstrap/tests/front_end_test.xp0`
 in place of the driver.
@@ -87,6 +91,7 @@ added this way, on top of the existing
 ## Current scope, honestly
 
 Lexer, parser, name resolution, HIR lowering, type checking,
+ownership checking (XP3001-XP3008, stage-0 codes/messages),
 lint and MIR basic blocks for the full surface grammar the
 examples and stdlib use: generic/declared-only/extern pulses,
 forges/enums, nexus/impl, implicit main, `atom`/`shadow`/`flux`,
@@ -97,7 +102,7 @@ stdlib loading and multi-file programs. Verified: the front-end
 tests pass under stage 0, and xpcompiler checks all shipped
 examples, every stdlib module and its own source clean.
 
-There is no ownership checking or code generation yet, so
+There is no code generation yet, so
 xpcompiler cannot yet compile itself to a binary — that is the
 stage-2 goal. [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.

@@ -1,0 +1,106 @@
+// xpcompiler_borrowck/place -- places and ownership qualifiers
+// (the place/loan vocabulary of rustc_borrowck, in XPhage terms).
+// A place is a variable or a field/index path rooted at one
+// (`xs`, `h.items`, `vv[]`); index expressions are walked as
+// reads separately, so the path itself stays a plain string.
+// Qualifiers are the boundary words of a declared type: `own`
+// moves, `ref`/`mut_ref` borrow, anything else is a value copy.
+
+pulse own_qualifier(type_text: str) -> str {
+    if str_starts_with(type_text, "own ") { return "own" }
+    if str_starts_with(type_text, "mut_ref ") { return "mut_ref" }
+    if str_starts_with(type_text, "ref ") { return "ref" }
+    return "value"
+}
+
+pulse own_strip_qualifier(type_text: str) -> str {
+    if str_starts_with(type_text, "own ") { return type_text.slice(4, type_text.len()) }
+    if str_starts_with(type_text, "mut_ref ") { return type_text.slice(8, type_text.len()) }
+    if str_starts_with(type_text, "ref ") { return type_text.slice(4, type_text.len()) }
+    return type_text
+}
+
+// Scalars copy and never move (stage-0 rule): int/float/bool/char
+// and the sized numeric spellings. Everything else -- str, Vec,
+// Map, Set, forge, enum, closure, generic parameter -- is an
+// aggregate for ownership purposes. Unknown (empty) is treated
+// as aggregate so an `own` sink still moves it.
+pulse own_is_scalar(type_text: str) -> bool {
+    atom base: str = own_strip_qualifier(type_text)
+    if base == "int" || base == "float" || base == "bool" || base == "char" { return true }
+    if base == "void" || base == "byte" || base == "double" { return true }
+    if base == "i8" || base == "i16" || base == "i32" || base == "i64" { return true }
+    if base == "u8" || base == "u16" || base == "u32" || base == "u64" { return true }
+    if base == "f32" || base == "f64" || base == "usize" || base == "isize" { return true }
+    return false
+}
+
+// The place path of an expression, or "" when it is not a place
+// (a call, a literal, a spawn, an arithmetic result, ...).
+pulse own_place_of(nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 || idx >= nodes.len() { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT { return node.text }
+    if node.kind == ND_FIELD {
+        atom base: str = own_place_of(nodes, node.a)
+        if base == "" { return "" }
+        return f"{base}.{node.text}"
+    }
+    if node.kind == ND_INDEX {
+        atom base: str = own_place_of(nodes, node.a)
+        if base == "" { return "" }
+        return f"{base}[]"
+    }
+    return ""
+}
+
+pulse own_place_root(place: str) -> str {
+    shadow i: int = 0
+    while i < place.len() {
+        atom byte: int = cast(place.byte_at(i), int)
+        if byte == 46 || byte == 91 { return place.slice(0, i) }
+        i += 1
+    }
+    return place
+}
+
+// Two places alias when one is the other or a prefix path of it:
+// `h` overlaps `h.items`, `h.items` overlaps `h`, but `h.a`
+// does not overlap `h.b`.
+pulse own_places_overlap(a: str, b: str) -> bool {
+    if a == "" || b == "" { return false }
+    if a == b { return true }
+    if b.len() > a.len() && str_starts_with(b, a) {
+        atom next: int = cast(b.byte_at(a.len()), int)
+        if next == 46 || next == 91 { return true }
+    }
+    if a.len() > b.len() && str_starts_with(a, b) {
+        atom next: int = cast(a.byte_at(b.len()), int)
+        if next == 46 || next == 91 { return true }
+    }
+    return false
+}
+
+// XP3007 shape: a borrow stored inside a container/tuple type
+// (`Vec<ref int>`, `Map<str, mut_ref int>`, `(ref int, int)`).
+// A closure type may take and return borrows, so `pulse(...)`
+// is exempt, exactly as in the stage-0 compiler.
+pulse own_type_stores_borrow(type_text: str) -> bool {
+    if str_starts_with(type_text, "pulse(") || str_starts_with(type_text, "pulse (") {
+        return false
+    }
+    if str_contains(type_text, "<ref ") || str_contains(type_text, "<mut_ref ") { return true }
+    if str_contains(type_text, ",ref ") || str_contains(type_text, ", ref ") { return true }
+    if str_contains(type_text, ",mut_ref ") || str_contains(type_text, ", mut_ref ") { return true }
+    if str_contains(type_text, "(ref ") || str_contains(type_text, "(mut_ref ") { return true }
+    return false
+}
+
+// Builtin methods that mutate their receiver (stage-0 list).
+pulse own_is_mutating_method(name: str) -> bool {
+    if name == "push" || name == "pop" || name == "set" { return true }
+    if name == "clear" || name == "remove" || name == "remove_at" { return true }
+    if name == "reserve" || name == "add" || name == "insert" { return true }
+    if name == "sort" || name == "reverse" { return true }
+    return false
+}

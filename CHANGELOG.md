@@ -25,6 +25,27 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler ownership checking: new `xpcompiler_borrowck`
+  module (place/expr/checker, 867 lines) in the bootstrap
+  pipeline after type checking — value copies by default, only
+  `own` sinks move, scalars never move, partial places,
+  branch/loop/probe state merging, reassignment
+  re-initialises. Diagnostics match stage 0 code for code:
+  XP3001 use after move, XP3002 double mutable borrow in one
+  call, XP3003 mutation through a read-only `ref`, XP3004 loop
+  move, XP3005 return `ref` to a local, XP3006 move borrowed
+  into `own`, XP3007 stored borrow, XP3008 invalidated borrow
+  or container iteration; 15 ownership tests in the front-end
+  suite. Parser now keeps the `own` qualifier and
+  `Vec<ref int>`-style generic qualifiers intact, and typeck
+  diagnostics moved to their stage-0 codes (XP2065 type
+  mismatch, XP2030 atom assignment). Known limits: callee
+  signatures come from the module being checked, so an `own`
+  parameter of a `~link`-ed stdlib pulse is not yet a move
+  sink; capsule (XP3009), zone (XP3010–XP3014), task
+  (XP3015–XP3019) and loan-liveness (XP3020/XP3021) checks are
+  not ported yet.
+
 - Bootstrap stdlib, manifest layer: new `toml` module
   (`~link "toml"` — TOML 1.0 parse/serialize with tables, arrays
   of tables, dotted keys, all string forms, validated datetimes
