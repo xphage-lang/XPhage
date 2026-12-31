@@ -1,0 +1,29 @@
+// Sample — parse CSV, summarise it as JSON.
+// Run: xphage samples/csv_report.xp
+
+~link "csv"
+~link "json"
+~link "string"
+
+pulse main() -> int {
+    atom text = "name,score\nAda,36\nAlan,41\nGrace,85\n"
+    probe csv_parse(text) {
+        diverge Result.Ok(rows) -> {
+            beam f"rows={rows.len()}"
+            shadow total: int = 0
+            shadow i: int = 1
+            while i < rows.len() {
+                atom row = rows.get(i)
+                beam f"{row.get(0)} scored {row.get(1)}"
+                total += str_to_int(row.get(1))
+                i += 1
+            }
+            atom fields: Map<str, Json> = spawn Map<str, Json> {}
+            fields.set("people", json_number(3.0))
+            fields.set("total", json_number(cast(total, float)))
+            beam json_stringify(json_object(fields))
+        }
+        diverge Result.Err(e) -> { beam f"csv error: {e}" }
+    }
+    return 0
+}
