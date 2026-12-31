@@ -1,0 +1,57 @@
+// Front-end tests for xpcompiler: lex + parse + resolve on
+// embedded sources, asserting token/node/diagnostic counts.
+// Run with the module files listed in bootstrap/README.md,
+// replacing the driver main.xp0 with this file.
+
+~link "string"
+~link "collections"
+
+shadow failures: int = 0
+
+pulse check(name: str, condition: bool) -> int {
+    if condition {
+        beam f"ok {name}"
+    } else {
+        beam f"FAIL {name}"
+        failures += 1
+    }
+    return failures
+}
+
+pulse run_front_end(source: str) -> int {
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex(source, toks, diags)
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    atom module: int = parse_module(toks, nodes, diags)
+    resolve_module(nodes, module, diags)
+    return diags.len()
+}
+
+pulse main() -> int {
+    atom good: str = "pulse add(a: int, b: int) -> int { return a + b } pulse main() -> int { atom x: int = add(1, 2) if x > 2 { beam x } return 0 }"
+    check("valid module has no diagnostics", run_front_end(good) == 0)
+
+    atom unresolved: str = "pulse main() -> int { return missing_name }"
+    check("unresolved name is diagnosed", run_front_end(unresolved) == 1)
+
+    atom unterminated: str = "pulse main() -> int { beam \"oops }"
+    check("unterminated string is diagnosed", run_front_end(unterminated) >= 1)
+
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex("atom x: int = 42", toks, diags)
+    check("lexer token count", toks.len() == 7)
+    check("lexer first token is keyword", toks.get(0).kind == TK_KEYWORD)
+    check("lexer int token", toks.get(5).kind == TK_INT)
+
+    atom lc = span_line_col("a\nbc", 3)
+    check("span line/col", lc.line == 2 && lc.col == 2)
+
+    if failures > 0 {
+        beam f"{failures} test(s) failed"
+        return 1
+    }
+    beam "all xpcompiler front-end tests passed"
+    return 0
+}
