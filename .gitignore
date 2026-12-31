@@ -26,3 +26,4 @@ stage/
 # Lean/Lake build artefacts (tests/formal/lean)
 .lake/
 *.olean
+.xpcompiler-cache/

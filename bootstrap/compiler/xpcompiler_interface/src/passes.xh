@@ -2,17 +2,20 @@
 // (rustc_interface analogue). The driver is a thin shell;
 // every phase runs through here in dependency order:
 // lex -> parse -> resolve -> lower -> typeck (inference +
-// nexus selection) -> borrowck
-// -> lint -> mir.
+// nexus selection) -> borrowck -> lint -> mir build ->
+// mir dataflow.
 
 forge CompileSummary {
     module: int = -1
     hir_module: int = -1
     mir_blocks: int = 0
+    mir_stmts: int = 0
+    mir_locals: int = 0
+    mir_unreachable: int = 0
     diagnostics: int = 0
 }
 
-pulse run_compiler_with_libs(source: str, lib_names: ref Vec<str>, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, blocks: mut_ref Vec<MirBlock>, diags: mut_ref Vec<Diag>) -> CompileSummary {
+pulse run_compiler_with_libs(source: str, lib_names: ref Vec<str>, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, body: mut_ref MirBody, diags: mut_ref Vec<Diag>) -> CompileSummary {
     lex(source, toks, diags)
     atom module: int = parse_module(toks, nodes, diags)
     resolve_module_with_libs(nodes, module, lib_names, diags)
@@ -20,16 +23,20 @@ pulse run_compiler_with_libs(source: str, lib_names: ref Vec<str>, toks: mut_ref
     typeck_module_with_libs(nodes, module, lib_names, diags)
     borrowck_module(nodes, module, diags)
     lint_module(nodes, module, diags)
-    atom mir_blocks: int = mir_build_module(nodes, module, blocks)
+    atom mir_blocks: int = mir_build_module(nodes, module, body)
+    atom flow: MirDataflow = mir_dataflow(nodes, body)
     return spawn CompileSummary {
         module: module
         hir_module: hir_module
         mir_blocks: mir_blocks
+        mir_stmts: body.stmts.len()
+        mir_locals: body.locals.len()
+        mir_unreachable: flow.unreachable
         diagnostics: diags.len()
     }
 }
 
-pulse run_compiler(source: str, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, blocks: mut_ref Vec<MirBlock>, diags: mut_ref Vec<Diag>) -> CompileSummary {
+pulse run_compiler(source: str, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, body: mut_ref MirBody, diags: mut_ref Vec<Diag>) -> CompileSummary {
     shadow none: Vec<str> = spawn Vec<str> {}
-    return run_compiler_with_libs(source, none, toks, nodes, hir, blocks, diags)
+    return run_compiler_with_libs(source, none, toks, nodes, hir, body, diags)
 }

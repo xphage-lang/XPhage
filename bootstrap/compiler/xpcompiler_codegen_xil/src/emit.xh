@@ -1,0 +1,445 @@
+// xpcompiler_codegen_xil -- MIR -> XIL-style C++
+// (rustc_codegen_* analogue; stage 0's XIL backend is the
+// model: compiler/xphage_codegen_transpiler/src/xil_emitter.cpp
+// walks IR basic blocks and emits goto labels, one terminator
+// per block, no fallthrough guessing). This emitter does the
+// same from xpcompiler's MIR: every reachable block becomes a
+// label, branch terminators become if/goto, return terminators
+// become return, and unreachable blocks (proven by
+// xpcompiler_mir_dataflow) are not emitted at all.
+//
+// Covered today, honestly: scalar/str/bool/float pulses,
+// locals, if/while/for-range, calls, beam, f-strings, field
+// access. Anything else (spawn, probe, closures, containers,
+// methods other than len) fails loudly with the construct
+// named -- never a silent wrong binary. Coverage grows phase
+// by phase toward stage-0 parity; see bootstrap/PARITY.md.
+
+forge XilResult {
+    code: str = ""
+    error: str = ""
+}
+
+forge XilCtx {
+    owner: str = ""
+    error: str = ""
+    sig_names: Vec<str>
+    sig_rets: Vec<str>
+}
+
+pulse xil_cpp_type(ty: str) -> str {
+    if ty == "int" { return "long long" }
+    if ty == "float" || ty == "double" || ty == "f64" { return "double" }
+    if ty == "f32" { return "float" }
+    if ty == "bool" { return "bool" }
+    if ty == "str" { return "std::string" }
+    if ty == "void" || ty == "" { return "void" }
+    if ty == "char" { return "char" }
+    if ty == "u8" { return "unsigned char" }
+    if ty == "i8" { return "signed char" }
+    if ty == "u16" { return "unsigned short" }
+    if ty == "i16" { return "short" }
+    if ty == "u32" { return "unsigned int" }
+    if ty == "i32" { return "int" }
+    if ty == "u64" || ty == "usize" { return "unsigned long long" }
+    if ty == "i64" || ty == "isize" { return "long long" }
+    if str_starts_with(ty, "ref ") {
+        return f"const {xil_cpp_type(ty.slice(4, ty.len()))}&"
+    }
+    if str_starts_with(ty, "mut_ref ") {
+        return f"{xil_cpp_type(ty.slice(8, ty.len()))}&"
+    }
+    if str_starts_with(ty, "own ") {
+        return xil_cpp_type(ty.slice(4, ty.len()))
+    }
+    return ty
+}
+
+pulse xil_default(ty: str) -> str {
+    atom cpp: str = xil_cpp_type(ty)
+    if cpp == "std::string" { return "\"\"" }
+    if cpp == "bool" { return "false" }
+    if cpp == "double" || cpp == "float" { return "0.0" }
+    return "0"
+}
+
+pulse xil_sig_ret(ctx: ref XilCtx, name: str) -> str {
+    shadow i: int = 0
+    while i < ctx.sig_names.len() {
+        if ctx.sig_names.get(i) == name { return ctx.sig_rets.get(i) }
+        i += 1
+    }
+    return ""
+}
+
+pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    if idx < 0 { return "int" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT { return "int" }
+    if node.kind == ND_FLOAT { return "float" }
+    if node.kind == ND_STR || node.kind == ND_CHAR { return "str" }
+    if node.kind == ND_BOOL { return "bool" }
+    if node.kind == ND_IDENT {
+        atom local: str = mir_local_ty(body, ctx.owner, node.text)
+        if local != "" { return local }
+        return mir_local_ty(body, "", node.text)
+    }
+    if node.kind == ND_BINARY {
+        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "&&" || node.text == "||" {
+            return "bool"
+        }
+        atom left: str = xil_expr_type(ctx, nodes, body, node.a)
+        if left == "str" { return "str" }
+        atom right: str = xil_expr_type(ctx, nodes, body, node.b)
+        if right == "float" { return "float" }
+        return left
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "!" { return "bool" }
+        return xil_expr_type(ctx, nodes, body, node.a)
+    }
+    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
+        atom ret: str = xil_sig_ret(ctx, nodes.get(node.a).text)
+        if ret != "" { return ret }
+        return "int"
+    }
+    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
+        if nodes.get(node.a).text == "len" { return "int" }
+    }
+    return "int"
+}
+
+pulse xil_string_literal(ctx: mut_ref XilCtx, text: str) -> str {
+    // Plain "..." stays a C++ string literal verbatim.
+    if !str_starts_with(text, "f\"") {
+        return f"std::string({text})"
+    }
+    // f"...{expr}..." -> concatenation with xp_str(expr). The
+    // interpolated source is an expression in the same surface
+    // syntax C++ shares for idents/calls/arithmetic.
+    atom inner: str = text.slice(2, text.len() - 1)
+    shadow out: str = "std::string(\"\")"
+    shadow i: int = 0
+    shadow lit_start: int = 0
+    while i < inner.len() {
+        if cast(inner.byte_at(i), int) == 123 {
+            if i > lit_start {
+                out = f"{out} + \"{inner.slice(lit_start, i)}\""
+            }
+            shadow depth: int = 1
+            shadow j: int = i + 1
+            while j < inner.len() && depth > 0 {
+                if cast(inner.byte_at(j), int) == 123 { depth += 1 }
+                if cast(inner.byte_at(j), int) == 125 { depth -= 1 }
+                j += 1
+            }
+            atom expr_src: str = inner.slice(i + 1, j - 1)
+            out = f"{out} + xp_str({expr_src})"
+            i = j
+            lit_start = j
+        } else {
+            i += 1
+        }
+    }
+    if lit_start < inner.len() {
+        out = f"{out} + \"{inner.slice(lit_start, inner.len())}\""
+    }
+    return f"({out})"
+}
+
+pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    if idx < 0 { return "0" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT {
+        // Strip a sized suffix (0u8) the way stage 0 casts it.
+        shadow end: int = 0
+        while end < node.text.len() {
+            atom b: int = cast(node.text.byte_at(end), int)
+            if b < 48 || b > 57 { end = node.text.len() } else { end += 1 }
+        }
+        shadow digits: str = ""
+        shadow i: int = 0
+        while i < node.text.len() {
+            atom b: int = cast(node.text.byte_at(i), int)
+            if b >= 48 && b <= 57 { digits = f"{digits}{node.text.slice(i, i + 1)}" }
+            i += 1
+        }
+        if digits == "" { return "0" }
+        return digits
+    }
+    if node.kind == ND_FLOAT || node.kind == ND_BOOL || node.kind == ND_CHAR {
+        return node.text
+    }
+    if node.kind == ND_STR {
+        return xil_string_literal(ctx, node.text)
+    }
+    if node.kind == ND_IDENT {
+        return node.text
+    }
+    if node.kind == ND_BINARY {
+        if node.text == ".." || node.text == "..=" {
+            ctx.error = "range expression outside for"
+            return "0"
+        }
+        atom left: str = xil_expr(ctx, nodes, body, node.a)
+        atom right: str = xil_expr(ctx, nodes, body, node.b)
+        return f"({left} {node.text} {right})"
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "?" {
+            ctx.error = "try operator (?)"
+            return "0"
+        }
+        atom operand: str = xil_expr(ctx, nodes, body, node.a)
+        return f"({node.text}{operand})"
+    }
+    if node.kind == ND_FIELD {
+        atom base: str = xil_expr(ctx, nodes, body, node.a)
+        return f"{base}.{node.text}"
+    }
+    if node.kind == ND_INDEX {
+        atom base: str = xil_expr(ctx, nodes, body, node.a)
+        atom index: str = xil_expr(ctx, nodes, body, node.b)
+        return f"{base}[{index}]"
+    }
+    if node.kind == ND_CALL {
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).text == "len" {
+            atom base: str = xil_expr(ctx, nodes, body, nodes.get(node.a).a)
+            return f"((long long)({base}).size())"
+        }
+        if node.a < 0 || nodes.get(node.a).kind != ND_IDENT {
+            ctx.error = "method call"
+            return "0"
+        }
+        shadow out: str = f"{nodes.get(node.a).text}("
+        shadow arg: int = node.b
+        shadow first: int = 1
+        while arg >= 0 {
+            if first == 0 { out = f"{out}, " }
+            first = 0
+            out = f"{out}{xil_expr(ctx, nodes, body, arg)}"
+            arg = nodes.get(arg).c
+        }
+        return f"{out})"
+    }
+    ctx.error = f"expression kind {ast_kind_name(node.kind)}"
+    return "0"
+}
+
+pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stmt: MirStmt) -> str {
+    if stmt.kind == "let" {
+        if stmt.expr < 0 { return "" }
+        return f"    {stmt.dest} = {xil_expr(ctx, nodes, body, stmt.expr)};\n"
+    }
+    if stmt.kind == "assign" {
+        shadow value: str = "1"
+        if stmt.expr >= 0 { value = xil_expr(ctx, nodes, body, stmt.expr) }
+        shadow dest: str = stmt.dest
+        if dest == "" { dest = xil_expr(ctx, nodes, body, stmt.target) }
+        return f"    {dest} {stmt.op} {value};\n"
+    }
+    if stmt.kind == "beam" {
+        if stmt.expr < 0 { return "    std::cout << \"\\n\";\n" }
+        return f"    std::cout << xp_str({xil_expr(ctx, nodes, body, stmt.expr)}) << \"\\n\";\n"
+    }
+    if stmt.expr >= 0 {
+        return f"    (void)({xil_expr(ctx, nodes, body, stmt.expr)});\n"
+    }
+    return ""
+}
+
+pulse xil_pulse_signature(ctx: ref XilCtx, nodes: ref Vec<Node>, idx: int, name: str) -> str {
+    atom node = nodes.get(idx)
+    shadow ret: str = node.aux
+    if name == "main" { ret = "int" }
+    if ret == "" { ret = "void" }
+    shadow out: str = f"{xil_cpp_type(ret)} {name}("
+    shadow param: int = node.a
+    shadow first: int = 1
+    while param >= 0 {
+        atom p = nodes.get(param)
+        if first == 0 { out = f"{out}, " }
+        first = 0
+        shadow ty: str = p.aux
+        if ty == "" { ty = "int" }
+        out = f"{out}{xil_cpp_type(ty)} {p.text}"
+        param = p.c
+    }
+    return f"{out})"
+}
+
+pulse xil_emit_pulse(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, flow: ref MirDataflow, signature: str, pulse_name: str, ret_ty: str) -> str {
+    ctx.owner = pulse_name
+    shadow out: str = f"{signature} " + "{\n"
+    // Declare locals up front: goto must never jump over an
+    // initialisation in C++.
+    shadow i: int = 0
+    while i < body.locals.len() {
+        atom local = body.locals.get(i)
+        if local.owner == pulse_name && local.is_param == 0 && pulse_name != "" {
+            shadow ty: str = local.ty
+            if ty == "" {
+                // Infer from the let's initialiser.
+                shadow si: int = 0
+                while si < body.stmts.len() {
+                    atom stmt = body.stmts.get(si)
+                    if stmt.kind == "let" && stmt.dest == local.name && stmt.expr >= 0 {
+                        ty = xil_expr_type(ctx, nodes, body, stmt.expr)
+                    }
+                    si += 1
+                }
+            }
+            if ty == "" { ty = "int" }
+            out = f"{out}    {xil_cpp_type(ty)} {local.name} = {xil_default(ty)};\n"
+        }
+        i += 1
+    }
+    i = 0
+    while i < body.blocks.len() {
+        atom b = body.blocks.get(i)
+        if b.owner == pulse_name && flow.reachable.get(i) == 1 {
+            out = f"{out}bb{b.id}:\n"
+            shadow si: int = b.first
+            while si < b.first + b.count {
+                out = f"{out}{xil_stmt(ctx, nodes, body, body.stmts.get(si))}"
+                si += 1
+            }
+            if b.terminator == "goto" {
+                out = f"{out}    goto bb{b.target};\n"
+            } else { if b.terminator == "branch" {
+                shadow cond: str = ""
+                if b.cond >= 0 && nodes.get(b.cond).kind == ND_FOR {
+                    atom loop = nodes.get(b.cond)
+                    shadow op: str = "<"
+                    shadow hi: str = "0"
+                    if loop.a >= 0 && nodes.get(loop.a).kind == ND_BINARY {
+                        if nodes.get(loop.a).text == "..=" { op = "<=" }
+                        hi = xil_expr(ctx, nodes, body, nodes.get(loop.a).b)
+                    }
+                    cond = f"({loop.text} {op} {hi})"
+                } else {
+                    cond = xil_expr(ctx, nodes, body, b.cond)
+                }
+                out = f"{out}    if {cond} goto bb{b.target};\n    goto bb{b.target2};\n"
+            } else { if b.terminator == "return" {
+                if b.cond >= 0 && ret_ty != "void" {
+                    out = f"{out}    return {xil_expr(ctx, nodes, body, b.cond)};\n"
+                } else {
+                    if ret_ty == "void" {
+                        out = f"{out}    return;\n"
+                    } else {
+                        out = f"{out}    return {xil_default(ret_ty)};\n"
+                    }
+                }
+            } } }
+        }
+        i += 1
+    }
+    out = f"{out}" + "}\n\n"
+    return out
+}
+
+// Emit a whole module. Unsupported constructs set error and
+// return no code: a loud failure, never a wrong binary.
+pulse xil_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> XilResult {
+    shadow result: XilResult = spawn XilResult {}
+    shadow ctx: XilCtx = spawn XilCtx {}
+    atom flow: MirDataflow = mir_dataflow(nodes, body)
+    shadow item: int = nodes.get(module).a
+    shadow has_main: int = 0
+    shadow has_implicit: int = 0
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && node.b >= 0 {
+            ctx.sig_names.push(node.text)
+            shadow ret: str = node.aux
+            if ret == "" { ret = "void" }
+            ctx.sig_rets.push(ret)
+            if node.text == "main" { has_main = 1 }
+        } else { if node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS || node.kind == ND_IMPL {
+            result.error = f"{ast_kind_name(node.kind)} declarations"
+            return result
+        } else { if node.kind == ND_IDENT && node.aux == "link" {
+            result.error = "~link stdlib modules"
+            return result
+        } else {
+            has_implicit = 1
+        } } }
+        item = node.c
+    }
+    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <iostream>\n#include <sstream>\n#include <string>\n\n"
+    code = f"{code}static std::string xp_str(const std::string& v) " + "{ return v; }\n"
+    code = f"{code}static std::string xp_str(bool v) " + "{ return v ? \"true\" : \"false\"; }\n"
+    code = f"{code}static std::string xp_str(long long v) " + "{ return std::to_string(v); }\n"
+    code = f"{code}static std::string xp_str(int v) " + "{ return std::to_string(v); }\n"
+    code = f"{code}static std::string xp_str(double v) " + "{ std::ostringstream os; os << v; return os.str(); }\n\n"
+    // Globals: top-level bindings live outside implicit main,
+    // exactly as stage 0 scopes them.
+    shadow i: int = 0
+    while i < body.locals.len() {
+        atom local = body.locals.get(i)
+        if local.owner == "" {
+            shadow ty: str = local.ty
+            if ty == "" {
+                ctx.owner = ""
+                shadow si: int = 0
+                while si < body.stmts.len() {
+                    atom stmt = body.stmts.get(si)
+                    if stmt.kind == "let" && stmt.dest == local.name && stmt.expr >= 0 {
+                        ty = xil_expr_type(ctx, nodes, body, stmt.expr)
+                    }
+                    si += 1
+                }
+            }
+            if ty == "" { ty = "int" }
+            code = f"{code}{xil_cpp_type(ty)} {local.name} = {xil_default(ty)};\n"
+        }
+        i += 1
+    }
+    code = f"{code}\n"
+    // Forward declarations, then bodies in source order.
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && node.b >= 0 {
+            shadow name: str = node.text
+            if name == "main" { name = "xp_main" }
+            code = f"{code}{xil_pulse_signature(ctx, nodes, item, name)};\n"
+        }
+        item = node.c
+    }
+    code = f"{code}\n"
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && node.b >= 0 {
+            shadow name: str = node.text
+            shadow ret: str = node.aux
+            if name == "main" { name = "xp_main" ret = "int" }
+            if ret == "" { ret = "void" }
+            code = f"{code}{xil_emit_pulse(ctx, nodes, body, flow, xil_pulse_signature(ctx, nodes, item, name), node.text, ret)}"
+            if ctx.error != "" {
+                result.error = ctx.error
+                return result
+            }
+        }
+        item = node.c
+    }
+    if has_implicit == 1 {
+        code = f"{code}{xil_emit_pulse(ctx, nodes, body, flow, \"static void xp_implicit_main()\", \"\", \"void\")}"
+        if ctx.error != "" {
+            result.error = ctx.error
+            return result
+        }
+    }
+    code = f"{code}int main() " + "{\n"
+    if has_implicit == 1 { code = f"{code}    xp_implicit_main();\n" }
+    if has_main == 1 {
+        code = f"{code}    return (int)xp_main();\n"
+    } else {
+        code = f"{code}    return 0;\n"
+    }
+    code = f"{code}" + "}\n"
+    result.code = code
+    return result
+}

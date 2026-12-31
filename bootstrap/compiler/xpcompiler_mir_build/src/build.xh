@@ -1,0 +1,268 @@
+// xpcompiler_mir_build -- AST -> MIR CFG (rustc_mir_build).
+// Structured control flow becomes blocks and terminators the
+// same way stage 0 lowers it for XIL: if/elif/else is a branch
+// to then/else blocks joining after, while is header/body/exit
+// with a back edge, for-range adds an increment block, return
+// and break/continue terminate their block, and statements
+// after a terminator land in a fresh unreachable block (the
+// dataflow phase proves them dead, codegen never emits them
+// as reachable).
+
+forge MirBuildCtx {
+    body: MirBody
+    current: int = -1
+    owner: str = ""
+    break_to: Vec<int>
+    continue_to: Vec<int>
+}
+
+pulse mirb_ensure_block(ctx: mut_ref MirBuildCtx) -> int {
+    if ctx.current < 0 {
+        ctx.current = mir_new_block(ctx.body, ctx.owner)
+    }
+    return ctx.current
+}
+
+pulse mirb_goto(ctx: mut_ref MirBuildCtx, target: int) -> int {
+    if ctx.current >= 0 {
+        mir_terminate(ctx.body, ctx.current, "goto", target, -1, -1)
+    }
+    ctx.current = target
+    return target
+}
+
+pulse mirb_stmt_list(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, first: int) -> int {
+    shadow item: int = first
+    while item >= 0 {
+        mirb_stmt(ctx, nodes, item)
+        item = nodes.get(item).c
+    }
+    return ctx.current
+}
+
+pulse mirb_block_stmts(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, block: int) -> int {
+    if block < 0 { return ctx.current }
+    if nodes.get(block).kind == ND_BLOCK {
+        return mirb_stmt_list(ctx, nodes, nodes.get(block).a)
+    }
+    return mirb_stmt(ctx, nodes, block)
+}
+
+pulse mirb_stmt(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return ctx.current }
+    atom node = nodes.get(idx)
+
+    if node.kind == ND_BLOCK {
+        return mirb_stmt_list(ctx, nodes, node.a)
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        mir_add_local(ctx.body, node.text, node.aux, ctx.owner, 0)
+        atom block: int = mirb_ensure_block(ctx)
+        mir_emit(ctx.body, block, "let", node.text, "=", node.a, node.lo)
+        return ctx.current
+    }
+    if node.kind == ND_ASSIGN {
+        atom block: int = mirb_ensure_block(ctx)
+        shadow dest: str = ""
+        shadow target: int = node.a
+        if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
+            dest = nodes.get(node.a).text
+            target = -1
+        }
+        shadow stmt: int = mir_emit(ctx.body, block, "assign", dest, node.text, node.b, node.lo)
+        shadow rec = ctx.body.stmts.get(stmt)
+        rec.target = target
+        ctx.body.stmts.set(stmt, rec)
+        return ctx.current
+    }
+    if node.kind == ND_RETURN {
+        atom block: int = mirb_ensure_block(ctx)
+        mir_terminate(ctx.body, block, "return", -1, -1, node.a)
+        ctx.current = -1
+        return ctx.current
+    }
+    if node.kind == ND_EXPR_STMT {
+        if node.text == "break" || node.text == "continue" {
+            atom block: int = mirb_ensure_block(ctx)
+            shadow target: int = -1
+            if node.text == "break" && ctx.break_to.len() > 0 {
+                target = ctx.break_to.get(ctx.break_to.len() - 1)
+            }
+            if node.text == "continue" && ctx.continue_to.len() > 0 {
+                target = ctx.continue_to.get(ctx.continue_to.len() - 1)
+            }
+            mir_terminate(ctx.body, block, "goto", target, -1, -1)
+            ctx.current = -1
+            return ctx.current
+        }
+        atom block: int = mirb_ensure_block(ctx)
+        shadow kind: str = "expr"
+        if node.text == "beam" { kind = "beam" }
+        mir_emit(ctx.body, block, kind, "", "", node.a, node.lo)
+        return ctx.current
+    }
+    if node.kind == ND_IF {
+        atom cond_block: int = mirb_ensure_block(ctx)
+        atom then_block: int = mir_new_block(ctx.body, ctx.owner)
+        atom else_block: int = mir_new_block(ctx.body, ctx.owner)
+        atom join_block: int = mir_new_block(ctx.body, ctx.owner)
+        mir_terminate(ctx.body, cond_block, "branch", then_block, else_block, node.a)
+        ctx.current = then_block
+        mirb_block_stmts(ctx, nodes, node.b)
+        if ctx.current >= 0 { mirb_goto(ctx, join_block) }
+        ctx.current = else_block
+        if node.aux == "else" && node.b >= 0 {
+            mirb_block_stmts(ctx, nodes, nodes.get(node.b).c)
+        }
+        if ctx.current >= 0 { mirb_goto(ctx, join_block) }
+        ctx.current = join_block
+        return ctx.current
+    }
+    if node.kind == ND_WHILE {
+        mirb_ensure_block(ctx)
+        atom header: int = mir_new_block(ctx.body, ctx.owner)
+        atom body_block: int = mir_new_block(ctx.body, ctx.owner)
+        atom exit_block: int = mir_new_block(ctx.body, ctx.owner)
+        mirb_goto(ctx, header)
+        mir_terminate(ctx.body, header, "branch", body_block, exit_block, node.a)
+        ctx.current = body_block
+        ctx.break_to.push(exit_block)
+        ctx.continue_to.push(header)
+        mirb_block_stmts(ctx, nodes, node.b)
+        ctx.break_to.pop()
+        ctx.continue_to.pop()
+        if ctx.current >= 0 { mirb_goto(ctx, header) }
+        ctx.current = exit_block
+        return ctx.current
+    }
+    if node.kind == ND_FOR {
+        // Range form: for i in lo..hi / lo..=hi. The loop
+        // variable is a local initialised from lo; the header
+        // branch condition is this ND_FOR node (codegen renders
+        // i < hi / i <= hi from it, as stage 0 does).
+        mir_add_local(ctx.body, node.text, "int", ctx.owner, 0)
+        atom init_block: int = mirb_ensure_block(ctx)
+        shadow init_expr: int = -1
+        if node.a >= 0 && nodes.get(node.a).kind == ND_BINARY {
+            init_expr = nodes.get(node.a).a
+        }
+        mir_emit(ctx.body, init_block, "let", node.text, "=", init_expr, node.lo)
+        atom header: int = mir_new_block(ctx.body, ctx.owner)
+        atom body_block: int = mir_new_block(ctx.body, ctx.owner)
+        atom incr_block: int = mir_new_block(ctx.body, ctx.owner)
+        atom exit_block: int = mir_new_block(ctx.body, ctx.owner)
+        mirb_goto(ctx, header)
+        mir_terminate(ctx.body, header, "branch", body_block, exit_block, idx)
+        ctx.current = body_block
+        ctx.break_to.push(exit_block)
+        ctx.continue_to.push(incr_block)
+        mirb_block_stmts(ctx, nodes, node.b)
+        ctx.break_to.pop()
+        ctx.continue_to.pop()
+        if ctx.current >= 0 { mirb_goto(ctx, incr_block) }
+        ctx.current = incr_block
+        mir_emit(ctx.body, incr_block, "assign", node.text, "+=", -1, node.lo)
+        mirb_goto(ctx, header)
+        ctx.current = exit_block
+        return ctx.current
+    }
+    if node.kind == ND_PROBE {
+        atom scrut_block: int = mirb_ensure_block(ctx)
+        mir_emit(ctx.body, scrut_block, "expr", "", "", node.a, node.lo)
+        atom join_block: int = mir_new_block(ctx.body, ctx.owner)
+        shadow arm: int = node.b
+        shadow prev: int = scrut_block
+        while arm >= 0 {
+            atom arm_block: int = mir_new_block(ctx.body, ctx.owner)
+            atom next_block: int = mir_new_block(ctx.body, ctx.owner)
+            mir_terminate(ctx.body, prev, "branch", arm_block, next_block, arm)
+            ctx.current = arm_block
+            mirb_block_stmts(ctx, nodes, nodes.get(arm).a)
+            if ctx.current >= 0 { mirb_goto(ctx, join_block) }
+            prev = next_block
+            arm = nodes.get(arm).c
+        }
+        mir_terminate(ctx.body, prev, "goto", join_block, -1, -1)
+        ctx.current = join_block
+        return ctx.current
+    }
+    // Anything else is an expression statement in MIR terms.
+    atom block: int = mirb_ensure_block(ctx)
+    mir_emit(ctx.body, block, "expr", "", "", idx, node.lo)
+    return ctx.current
+}
+
+pulse mirb_pulse(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, idx: int, name: str) -> int {
+    atom node = nodes.get(idx)
+    ctx.owner = name
+    shadow param: int = node.a
+    while param >= 0 {
+        atom p = nodes.get(param)
+        mir_add_local(ctx.body, p.text, p.aux, name, 1)
+        param = p.c
+    }
+    ctx.current = mir_new_block(ctx.body, name)
+    if node.b >= 0 {
+        mirb_block_stmts(ctx, nodes, node.b)
+    }
+    if ctx.current >= 0 {
+        mir_terminate(ctx.body, ctx.current, "return", -1, -1, -1)
+        ctx.current = -1
+    }
+    return ctx.body.blocks.len()
+}
+
+// Build MIR for every pulse, impl/nexus method and the
+// implicit-main top-level statements, in source order.
+pulse mir_build_module(nodes: ref Vec<Node>, module: int, body: mut_ref MirBody) -> int {
+    if module < 0 { return 0 }
+    shadow ctx: MirBuildCtx = spawn MirBuildCtx {}
+    shadow item: int = nodes.get(module).a
+    shadow implicit_started: int = 0
+    shadow implicit_last: int = -1
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE {
+            if node.b >= 0 { mirb_pulse(ctx, nodes, item, node.text) }
+        } else { if node.kind == ND_IMPL || node.kind == ND_NEXUS {
+            shadow method: int = node.a
+            while method >= 0 {
+                if nodes.get(method).b >= 0 {
+                    mirb_pulse(ctx, nodes, method, nodes.get(method).text)
+                }
+                method = nodes.get(method).c
+            }
+        } else { if node.kind == ND_FORGE || node.kind == ND_ENUM {
+            // Declarations only; no CFG.
+        } else { if node.kind == ND_IDENT && node.aux == "link" {
+            // ~link line; no CFG.
+        } else {
+            ctx.owner = ""
+            if implicit_started == 0 {
+                ctx.current = mir_new_block(ctx.body, "")
+                implicit_started = 1
+            } else {
+                // Resume implicit main after pulse declarations:
+                // chain the previous implicit block to a fresh
+                // one so execution order is preserved in the CFG.
+                atom resume: int = mir_new_block(ctx.body, "")
+                if implicit_last >= 0 && ctx.body.blocks.get(implicit_last).terminator == "unreachable" {
+                    mir_terminate(ctx.body, implicit_last, "goto", resume, -1, -1)
+                }
+                ctx.current = resume
+            }
+            mirb_stmt(ctx, nodes, item)
+            implicit_last = ctx.current
+        } } } }
+        item = node.c
+    }
+    if implicit_started == 1 && implicit_last >= 0 {
+        if ctx.body.blocks.get(implicit_last).terminator == "unreachable" {
+            mir_terminate(ctx.body, implicit_last, "return", -1, -1, -1)
+        }
+    }
+    body.blocks = ctx.body.blocks
+    body.stmts = ctx.body.stmts
+    body.locals = ctx.body.locals
+    return body.blocks.len()
+}

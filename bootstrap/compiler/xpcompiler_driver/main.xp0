@@ -81,12 +81,34 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
             return 2
         }
     }
+    // Incremental check: replay a recorded result when source,
+    // path, linked names and compiler version all match.
+    // Dumps and emission always run the real pipeline.
+    atom use_cache: bool = session.incremental && !session.dump_tokens && !session.dump_ast && !session.dump_mir && !session.emit_xil
+    shadow key: str = ""
+    if use_cache {
+        key = incremental_key(path, source, lib_names)
+        shadow cached_text: str = ""
+        probe io_read(incremental_cache_path(key)) {
+            diverge Result.Ok(t) -> { cached_text = t }
+            diverge Result.Err(e) -> { cached_text = "" }
+        }
+        if cached_text != "" {
+            atom record: IncrementalRecord = incremental_decode(cached_text)
+            if incremental_is_fresh(record, key) {
+                if record.rendered != "" { eprint(record.rendered) }
+                if record.errors > 0 { return 1 }
+                beam f"xpcompiler: {path} ok ({record.nodes} ast nodes, {record.mir_blocks} mir blocks, cached)"
+                return 0
+            }
+        }
+    }
     shadow toks: Vec<Token> = spawn Vec<Token> {}
     shadow nodes: Vec<Node> = spawn Vec<Node> {}
     shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
-    shadow blocks: Vec<MirBlock> = spawn Vec<MirBlock> {}
+    shadow body: MirBody = spawn MirBody {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
-    atom summary: CompileSummary = run_compiler_with_libs(source, lib_names, toks, nodes, hir, blocks, diags)
+    atom summary: CompileSummary = run_compiler_with_libs(source, lib_names, toks, nodes, hir, body, diags)
     if session.dump_tokens {
         shadow i: int = 0
         while i < toks.len() {
@@ -98,16 +120,44 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     if session.dump_ast {
         ast_dump(nodes, summary.module, 0)
     }
+    if session.dump_mir {
+        beam mir_dump(body)
+    }
     shadow errors: int = 0
+    shadow rendered: str = ""
     shadow i: int = 0
     while i < diags.len() {
         atom diag = diags.get(i)
-        eprint(f"{diag_render(source, path, diag)}\n")
+        atom line: str = f"{diag_render(source, path, diag)}\n"
+        rendered = f"{rendered}{line}"
+        eprint(line)
         // XP4xxx are lint warnings; they never fail the build.
         if !str_starts_with(diag.code, "XP4") { errors += 1 }
         i += 1
     }
+    if use_cache {
+        io_mkdir_all(".xpcompiler-cache")
+        shadow record: IncrementalRecord = spawn IncrementalRecord {
+            key: key
+            fingerprint: fingerprint_text(source)
+            diagnostics: diags.len()
+            errors: errors
+            nodes: nodes.len()
+            mir_blocks: summary.mir_blocks
+            rendered: rendered
+        }
+        io_write_atomic(incremental_cache_path(key), incremental_encode(record))
+    }
     if errors > 0 { return 1 }
+    if session.emit_xil {
+        atom emitted: XilResult = xil_emit_module(nodes, summary.module, body)
+        if emitted.error != "" {
+            eprint(f"xpcompiler: --emit=xil does not support {emitted.error} yet\n")
+            return 1
+        }
+        beam emitted.code
+        return 0
+    }
     beam f"xpcompiler: {path} ok ({toks.len()} tokens, {nodes.len()} ast nodes, {hir.len()} hir nodes, {summary.mir_blocks} mir blocks)"
     return 0
 }
@@ -116,7 +166,7 @@ pulse main() -> int {
     atom args: Vec<str> = os_args()
     atom session: Session = session_from_args(args)
     if session.input == "" {
-        beam "usage: xpcompiler [--dump-tokens] [--dump-ast] <file.xp> [more files...]"
+        beam "usage: xpcompiler [--dump-tokens] [--dump-ast] [--dump-mir] [--emit=xil] [--no-incremental] <file.xp> [more files...]"
         return 2
     }
     // Names from every input file are visible to every other input

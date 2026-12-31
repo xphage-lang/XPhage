@@ -18,8 +18,9 @@ source
                                              xpcompiler_trait_selection)
   -> xpcompiler_borrowck     ownership (XP3001-XP3008)
   -> xpcompiler_lint         warnings
-  -> xpcompiler_mir          basic blocks / CFG
-  -> [codegen]               later phase, added when real
+  -> xpcompiler_mir_build    MIR CFG (xpcompiler_mir)
+  -> xpcompiler_mir_dataflow reachability + liveness
+  -> xpcompiler_codegen_xil  MIR -> goto C++ (--emit=xil)
 ```
 
 `xpcompiler_interface` orchestrates the pipeline;
@@ -45,10 +46,13 @@ source
 | `xpcompiler_hir_typeck` | `rustc_hir_typeck` | inference-driving checker |
 | `xpcompiler_lint` | `rustc_lint` | unused-binding lint |
 | `xpcompiler_borrowck` | `rustc_borrowck` | ownership, XP3001-XP3008 |
-| `xpcompiler_mir` | `rustc_middle::mir` | basic blocks |
+| `xpcompiler_mir` | `rustc_middle::mir` | blocks, terminators, locals |
+| `xpcompiler_mir_build` | `rustc_mir_build` | structured flow -> CFG |
+| `xpcompiler_mir_dataflow` | `rustc_mir_dataflow` | reachability, liveness |
+| `xpcompiler_codegen_xil` | `rustc_codegen_*` | MIR -> goto C++, scalar subset |
 | `xpcompiler_const_eval` | `rustc_const_eval` | integer folding |
 | `xpcompiler_query_system` | `rustc_query_system` | dep graph, query cache |
-| `xpcompiler_incremental` | `rustc_incremental` | fingerprint records |
+| `xpcompiler_incremental` | `rustc_incremental` | result cache, replay on hit |
 | `xpcompiler_metadata` | `rustc_metadata` | module summary format |
 | `xpcompiler_target` | `rustc_target` | target specs |
 | `xpcompiler_abi` | `rustc_abi` | type layout |
@@ -59,8 +63,7 @@ source
 Planned, in rustc order, each added only with a real
 implementation: `xpcompiler_expand` (macros),
 `xpcompiler_hir_analysis`, `xpcompiler_pattern_analysis`,
-`xpcompiler_mir_build`, `xpcompiler_mir_transform`,
-`xpcompiler_mir_dataflow`, `xpcompiler_monomorphize`,
+`xpcompiler_mir_transform`, `xpcompiler_monomorphize`,
 `xpcompiler_codegen_ssa`, `xpcompiler_codegen_llvm`,
 `xpcompiler_codegen_lysogen`, `xpcompiler_query_impl`,
 `xpcompiler_passes`, `xpcompiler_lint_defs`.
@@ -70,9 +73,12 @@ implementation: `xpcompiler_expand` (macros),
 Like rustc, compilation is demand-driven: phases ask
 `xpcompiler_query_system` for results by key, dependencies are
 recorded in the dep graph, and `xpcompiler_incremental`
-persists fingerprints so unchanged work is reused (red/green
-marking). Stage-0 implements the graph, cache and fingerprint
-records; providers move behind queries phase by phase.
+persists check results under a fingerprint of source + path +
+linked names + compiler version, replaying diagnostics and
+the summary on a hit (`.xpcompiler-cache/`, `--no-incremental`
+to bypass; measured 0.400s -> 0.009s rechecking
+`library/string/string.xh`). Providers move behind queries
+phase by phase.
 
 ## Bootstrap stages
 

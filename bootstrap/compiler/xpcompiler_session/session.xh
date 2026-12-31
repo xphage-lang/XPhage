@@ -7,6 +7,9 @@ forge Session {
     inputs: Vec<str>
     dump_tokens: bool = false
     dump_ast: bool = false
+    dump_mir: bool = false
+    emit_xil: bool = false
+    incremental: bool = true
     check_only: bool = true
 }
 
@@ -19,12 +22,19 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
             session.dump_tokens = true
         } else { if arg == "--dump-ast" {
             session.dump_ast = true
+        } else { if arg == "--dump-mir" {
+            session.dump_mir = true
+        } else { if arg == "--emit=xil" {
+            session.emit_xil = true
+            session.check_only = false
+        } else { if arg == "--no-incremental" {
+            session.incremental = false
         } else { if arg == "--check" {
             session.check_only = true
         } else {
             if session.input == "" { session.input = arg }
             session.inputs.push(arg)
-        } } }
+        } } } } } }
         i += 1
     }
     return session

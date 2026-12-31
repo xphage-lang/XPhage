@@ -1,26 +1,79 @@
 // xpcompiler_incremental -- on-disk cache (rustc_incremental).
-// A compilation records its source fingerprint; the next run
-// reuses results only when the fingerprint still matches.
-// The dep-graph/query-cache files grow from this record.
+// A check records its result under a fingerprint of everything
+// the result depends on: the source text, the input path
+// (diagnostics render it), the ~link-ed stdlib name set and a
+// cache-format/compiler version. The next run with the same
+// fingerprint replays the recorded diagnostics and summary
+// instead of re-running the pipeline -- the incremental
+// check speed Blood's store-backed design demonstrates, in
+// xpcompiler's own query/cache terms. Any change to source,
+// links or version is a different key and a full recheck;
+// there is no stale-result path.
+
+atom INCREMENTAL_VERSION: int = 2
 
 forge IncrementalRecord {
+    key: str = ""
     fingerprint: int = 0
     diagnostics: int = 0
+    errors: int = 0
     nodes: int = 0
+    mir_blocks: int = 0
+    // Rendered diagnostics, replayed verbatim on a hit.
+    rendered: str = ""
 }
 
-pulse incremental_record(source: str, diagnostics: int, nodes: int) -> IncrementalRecord {
-    return spawn IncrementalRecord {
-        fingerprint: fingerprint_text(source)
-        diagnostics: diagnostics
-        nodes: nodes
+// Second independent hash: a cache key must not collide on
+// one 30-bit fingerprint alone.
+pulse incremental_hash2(text: str) -> int {
+    shadow hash: int = 5381
+    shadow i: int = 0
+    while i < text.len() {
+        hash = (hash * 33 + cast(text.byte_at(i), int)) % 999999937
+        i += 1
     }
+    return hash
+}
+
+pulse incremental_key(path: str, source: str, lib_names: ref Vec<str>) -> str {
+    shadow material: str = f"xpcompiler-incr-v{INCREMENTAL_VERSION}\n{path}\n"
+    shadow i: int = 0
+    while i < lib_names.len() {
+        material = f"{material}{lib_names.get(i)}\n"
+        i += 1
+    }
+    material = f"{material}\n{source}"
+    return f"{fingerprint_text(material)}-{incremental_hash2(material)}"
+}
+
+pulse incremental_cache_path(key: str) -> str {
+    return f".xpcompiler-cache/{key}.txt"
 }
 
 pulse incremental_encode(record: IncrementalRecord) -> str {
-    return f"xpincr 1 {record.fingerprint} {record.diagnostics} {record.nodes}\n"
+    shadow head: str = f"xpincr {INCREMENTAL_VERSION} {record.key} {record.fingerprint} {record.diagnostics} {record.errors} {record.nodes} {record.mir_blocks}\n"
+    return f"{head}{record.rendered}"
 }
 
-pulse incremental_is_fresh(record: IncrementalRecord, source: str) -> bool {
-    return record.fingerprint == fingerprint_text(source)
+// Parse a cache file; key "" in the result means miss/corrupt.
+pulse incremental_decode(text: str) -> IncrementalRecord {
+    shadow record: IncrementalRecord = spawn IncrementalRecord {}
+    atom nl: int = str_find(text, "\n")
+    if nl < 0 { return record }
+    atom head: str = text.slice(0, nl)
+    atom parts: Vec<str> = str_split(head, " ")
+    if parts.len() != 8 || parts.get(0) != "xpincr" { return record }
+    if str_to_int(parts.get(1)) != INCREMENTAL_VERSION { return record }
+    record.key = parts.get(2)
+    record.fingerprint = str_to_int(parts.get(3))
+    record.diagnostics = str_to_int(parts.get(4))
+    record.errors = str_to_int(parts.get(5))
+    record.nodes = str_to_int(parts.get(6))
+    record.mir_blocks = str_to_int(parts.get(7))
+    record.rendered = text.slice(nl + 1, text.len())
+    return record
+}
+
+pulse incremental_is_fresh(record: IncrementalRecord, key: str) -> bool {
+    return record.key != "" && record.key == key
 }

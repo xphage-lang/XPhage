@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler MIR, codegen and incremental check: MIR is now a
+  real CFG (`xpcompiler_mir` blocks/terminators/locals,
+  `xpcompiler_mir_build` structured-flow lowering mirroring
+  stage 0's XIL block shape, `xpcompiler_mir_dataflow`
+  reachability + liveness; dead code after `return` is proven
+  unreachable and never emitted), `xpcompiler_codegen_xil`
+  emits that CFG as goto C++ (`--emit=xil`, `--dump-mir`) for
+  the scalar/str/bool/float subset -- pulses, locals, globals,
+  implicit main, if/while/for-range, calls, beam, f-strings --
+  with unsupported constructs failing loudly by name, and
+  checks are incremental by default (`xpcompiler_incremental`
+  result cache in `.xpcompiler-cache/`, keyed by source +
+  path + linked names + compiler version, `--no-incremental`
+  to bypass; measured 0.400s -> 0.009s rechecking
+  `library/string/string.xh`). Verified: 95 front-end tests
+  pass (14 new MIR/dataflow/codegen/incremental), xpcompiler
+  checks all 9 examples, all 30 stdlib modules and its own
+  source clean, and examples 01/02 emitted through
+  `--emit=xil` compile and run with output byte-identical to
+  stage 0. Known limits: no forge/enum/probe/container/
+  closure/`~link` codegen yet, so stage 2 (self-compile)
+  still waits on codegen coverage and driver parity.
+
 - xpcompiler type inference and nexus selection: new
   `xpcompiler_infer` (unification with occurs check,
   literal-variable defaulting, generic instantiation) and

@@ -22,7 +22,7 @@ pulse run_front_end(source: str) -> int {
     shadow toks: Vec<Token> = spawn Vec<Token> {}
     shadow nodes: Vec<Node> = spawn Vec<Node> {}
     shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
-    shadow blocks: Vec<MirBlock> = spawn Vec<MirBlock> {}
+    shadow blocks: MirBody = spawn MirBody {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
     atom summary: CompileSummary = run_compiler(source, toks, nodes, hir, blocks, diags)
     return summary.diagnostics
@@ -32,7 +32,7 @@ pulse count_code(source: str, code: str) -> int {
     shadow toks: Vec<Token> = spawn Vec<Token> {}
     shadow nodes: Vec<Node> = spawn Vec<Node> {}
     shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
-    shadow blocks: Vec<MirBlock> = spawn Vec<MirBlock> {}
+    shadow blocks: MirBody = spawn MirBody {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
     run_compiler(source, toks, nodes, hir, blocks, diags)
     shadow found: int = 0
@@ -184,6 +184,62 @@ pulse main() -> int {
     atom bind_var: int = infer_fresh(infer_ctx)
     atom int_ty: int = infer_con(infer_ctx, "int")
     check("unification binds and renders", infer_unify(infer_ctx, bind_var, int_ty) && infer_render(infer_ctx, bind_var) == "int")
+
+
+    // MIR CFG + dataflow (xpcompiler_mir_build/dataflow):
+    // structured flow becomes blocks/terminators, dead code
+    // after return is proven unreachable, liveness crosses
+    // the loop back edge.
+    shadow mir_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow mir_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow mir_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow mir_body: MirBody = spawn MirBody {}
+    shadow mir_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom mir_src: str = "pulse main() -> int { shadow x: int = 0 while x < 3 { x += 1 } if x == 3 { beam x } else { beam 0 } return x beam 99 }"
+    atom mir_summary: CompileSummary = run_compiler(mir_src, mir_toks, mir_nodes, mir_hir, mir_body, mir_diags)
+    check("mir: cfg blocks built", mir_summary.mir_blocks >= 7 && mir_summary.mir_stmts >= 5)
+    check("mir: dead code unreachable", mir_summary.mir_unreachable >= 1)
+    atom flow: MirDataflow = mir_dataflow(mir_nodes, mir_body)
+    shadow saw_branch: int = 0
+    shadow saw_return: int = 0
+    shadow live_total: int = 0
+    shadow bi: int = 0
+    while bi < mir_body.blocks.len() {
+        if mir_body.blocks.get(bi).terminator == "branch" { saw_branch += 1 }
+        if mir_body.blocks.get(bi).terminator == "return" { saw_return += 1 }
+        live_total += flow.live_in.get(bi)
+        bi += 1
+    }
+    check("mir: branch+return terminators", saw_branch >= 2 && saw_return >= 1)
+    check("mir: liveness tracks loop variable", live_total >= 2)
+    check("mir: dump renders blocks", str_contains(mir_dump(mir_body), "bb0"))
+
+    // Codegen (xpcompiler_codegen_xil): MIR -> goto C++.
+    atom xil: XilResult = xil_emit_module(mir_nodes, mir_summary.module, mir_body)
+    check("xil: emits goto cfg", xil.error == "" && str_contains(xil.code, "goto bb") && str_contains(xil.code, "int main()"))
+    check("xil: unreachable block not emitted", !str_contains(xil.code, "xp_str(99)"))
+    shadow bad_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow bad_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow bad_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow bad_body: MirBody = spawn MirBody {}
+    shadow bad_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom bad_summary: CompileSummary = run_compiler("forge P { x: int = 0 } pulse main() -> int { return 0 }", bad_toks, bad_nodes, bad_hir, bad_body, bad_diags)
+    check("xil: unsupported fails loudly", xil_emit_module(bad_nodes, bad_summary.module, bad_body).error != "")
+
+    // Incremental cache: key depends on source+path+links,
+    // records round-trip, stale keys never replay.
+    shadow no_libs: Vec<str> = spawn Vec<str> {}
+    atom key_a: str = incremental_key("a.xp", mir_src, no_libs)
+    check("incremental: key stable", key_a == incremental_key("a.xp", mir_src, no_libs))
+    check("incremental: source change rekeys", key_a != incremental_key("a.xp", "pulse main() -> int { return 1 }", no_libs))
+    shadow with_lib: Vec<str> = spawn Vec<str> {}
+    with_lib.push("string")
+    check("incremental: link change rekeys", key_a != incremental_key("a.xp", mir_src, with_lib))
+    shadow rec: IncrementalRecord = spawn IncrementalRecord { key: key_a fingerprint: 7 diagnostics: 1 errors: 0 nodes: 42 mir_blocks: 9 rendered: "warn\n" }
+    atom decoded: IncrementalRecord = incremental_decode(incremental_encode(rec))
+    check("incremental: record round-trips", decoded.key == key_a && decoded.nodes == 42 && decoded.mir_blocks == 9 && decoded.rendered == "warn\n")
+    check("incremental: fresh only on exact key", incremental_is_fresh(decoded, key_a) && !incremental_is_fresh(decoded, "0-0"))
+    check("incremental: corrupt cache is a miss", incremental_decode("garbage").key == "")
 
     if failures > 0 {
         beam f"{failures} test(s) failed"

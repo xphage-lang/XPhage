@@ -1,0 +1,203 @@
+// xpcompiler_mir_dataflow -- CFG analyses (rustc_mir_dataflow).
+// Reachability from each pulse's entry block, and backward
+// liveness over MIR locals: a local is live-in at a block when
+// some path from that block reads it before rewriting it.
+// These are the analyses ownership checking and codegen rely
+// on to skip dead blocks and to know what must stay alive
+// across a branch -- computed on the CFG, never guessed.
+
+forge MirDataflow {
+    // 1 when the block is reachable from its pulse entry.
+    reachable: Vec<int>
+    // Live-in local count per block.
+    live_in: Vec<int>
+    unreachable: int = 0
+}
+
+pulse mirdf_collect_uses(nodes: ref Vec<Node>, idx: int, uses: mut_ref Vec<str>) -> int {
+    if idx < 0 || idx >= nodes.len() { return uses.len() }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        if !vec_contains(uses, node.text) { uses.push(node.text) }
+        return uses.len()
+    }
+    // A closure body runs later; its captures are uses here,
+    // its parameters are not. Parameters sit in `a`, body in
+    // `b`: walk only the body and let name matching sort it
+    // out (a parameter shadowing a local over-approximates,
+    // which is safe for liveness).
+    if node.kind == ND_FOR {
+        // Header condition of a range loop: reads the loop
+        // variable and the range end.
+        if !vec_contains(uses, node.text) { uses.push(node.text) }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_BINARY {
+            mirdf_collect_uses(nodes, nodes.get(node.a).b, uses)
+        }
+        return uses.len()
+    }
+    mirdf_collect_uses(nodes, node.a, uses)
+    mirdf_collect_uses(nodes, node.b, uses)
+    // Argument/element lists chain through `c`.
+    mirdf_collect_uses(nodes, node.c, uses)
+    return uses.len()
+}
+
+pulse mirdf_local_index(body: ref MirBody, pulse_name: str, name: str) -> int {
+    shadow i: int = 0
+    while i < body.locals.len() {
+        atom local = body.locals.get(i)
+        if local.owner == pulse_name && local.name == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+pulse mir_dataflow(nodes: ref Vec<Node>, body: ref MirBody) -> MirDataflow {
+    shadow result: MirDataflow = spawn MirDataflow {}
+    shadow nb: int = body.blocks.len()
+    shadow nl: int = body.locals.len()
+    shadow i: int = 0
+    while i < nb {
+        result.reachable.push(0)
+        result.live_in.push(0)
+        i += 1
+    }
+    // Entry blocks: the first block of each pulse, in order.
+    shadow seen: Vec<str> = spawn Vec<str> {}
+    shadow work: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < nb {
+        atom b = body.blocks.get(i)
+        if !vec_contains(seen, b.owner) {
+            seen.push(b.owner)
+            result.reachable.set(i, 1)
+            work.push(i)
+        }
+        i += 1
+    }
+    while work.len() > 0 {
+        atom cur: int = work.get(work.len() - 1)
+        work.pop()
+        atom b = body.blocks.get(cur)
+        shadow succ: int = 0
+        while succ < 2 {
+            shadow target: int = b.target
+            if succ == 1 { target = b.target2 }
+            if target >= 0 && target < nb && result.reachable.get(target) == 0 {
+                result.reachable.set(target, 1)
+                work.push(target)
+            }
+            succ += 1
+        }
+    }
+    i = 0
+    while i < nb {
+        if result.reachable.get(i) == 0 { result.unreachable += 1 }
+        i += 1
+    }
+    // Liveness: live[block * nl + local], backward fixpoint.
+    shadow live: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < nb * nl {
+        live.push(0)
+        i += 1
+    }
+    shadow changed: int = 1
+    shadow rounds: int = 0
+    while changed == 1 && rounds < nb + 2 {
+        changed = 0
+        rounds += 1
+        shadow bi: int = nb - 1
+        while bi >= 0 {
+            atom b = body.blocks.get(bi)
+            // Start from successors' live-in.
+            shadow next_live: Vec<int> = spawn Vec<int> {}
+            shadow li: int = 0
+            while li < nl {
+                next_live.push(0)
+                li += 1
+            }
+            shadow succ: int = 0
+            while succ < 2 {
+                shadow target: int = b.target
+                if succ == 1 { target = b.target2 }
+                if target >= 0 && target < nb {
+                    li = 0
+                    while li < nl {
+                        if live.get(target * nl + li) == 1 {
+                            next_live.set(li, 1)
+                        }
+                        li += 1
+                    }
+                }
+                succ += 1
+            }
+            // Terminator expression reads.
+            if b.cond >= 0 && b.terminator != "branch" {
+                shadow uses: Vec<str> = spawn Vec<str> {}
+                mirdf_collect_uses(nodes, b.cond, uses)
+                shadow ui: int = 0
+                while ui < uses.len() {
+                    atom li2: int = mirdf_local_index(body, b.owner, uses.get(ui))
+                    if li2 >= 0 { next_live.set(li2, 1) }
+                    ui += 1
+                }
+            }
+            if b.terminator == "branch" && b.cond >= 0 {
+                shadow uses: Vec<str> = spawn Vec<str> {}
+                mirdf_collect_uses(nodes, b.cond, uses)
+                shadow ui: int = 0
+                while ui < uses.len() {
+                    atom li2: int = mirdf_local_index(body, b.owner, uses.get(ui))
+                    if li2 >= 0 { next_live.set(li2, 1) }
+                    ui += 1
+                }
+            }
+            // Statements backward: def kills, uses gen.
+            shadow si: int = b.first + b.count - 1
+            while si >= b.first {
+                atom stmt = body.stmts.get(si)
+                if stmt.dest != "" && stmt.op == "=" {
+                    atom di: int = mirdf_local_index(body, b.owner, stmt.dest)
+                    if di >= 0 { next_live.set(di, 0) }
+                }
+                if stmt.expr >= 0 {
+                    shadow uses: Vec<str> = spawn Vec<str> {}
+                    mirdf_collect_uses(nodes, stmt.expr, uses)
+                    shadow ui: int = 0
+                    while ui < uses.len() {
+                        atom li2: int = mirdf_local_index(body, b.owner, uses.get(ui))
+                        if li2 >= 0 { next_live.set(li2, 1) }
+                        ui += 1
+                    }
+                }
+                if stmt.dest != "" && stmt.op != "=" {
+                    atom di: int = mirdf_local_index(body, b.owner, stmt.dest)
+                    if di >= 0 { next_live.set(di, 1) }
+                }
+                si -= 1
+            }
+            li = 0
+            while li < nl {
+                if live.get(bi * nl + li) != next_live.get(li) {
+                    live.set(bi * nl + li, next_live.get(li))
+                    changed = 1
+                }
+                li += 1
+            }
+            bi -= 1
+        }
+    }
+    i = 0
+    while i < nb {
+        shadow count: int = 0
+        shadow li: int = 0
+        while li < nl {
+            if live.get(i * nl + li) == 1 { count += 1 }
+            li += 1
+        }
+        result.live_in.set(i, count)
+        i += 1
+    }
+    return result
+}

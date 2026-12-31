@@ -10,17 +10,17 @@ pipeline, query system and planned phases.
 
 ## Modules
 
-25 modules today: span, errors, data_structures (interner,
+28 modules today: span, errors, data_structures (interner,
 fingerprint), lexer, ast, parse, resolve, hir, ast_lowering,
 middle (structured types, declaration registry), infer
 (unification, generic instantiation), trait_selection
 (nexus obligations, method selection, impl validation),
 hir_typeck, borrowck (ownership),
-lint, mir, const_eval, query_system
-(dep graph, query cache), incremental, metadata, target, abi,
+lint, mir, mir_build, mir_dataflow, const_eval, query_system
+(dep graph, query cache), incremental, codegen_xil, metadata, target, abi,
 session, interface, driver. Each maps to its rustc analogue;
 later phases (expand, monomorphize,
-codegen) are added only with real implementations.
+codegen_llvm/lysogen) are added only with real implementations.
 [INFERENCE.md](INFERENCE.md) is the design record for the
 inference phase.
 
@@ -67,10 +67,13 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/borrowck.xh \
        bootstrap/compiler/xpcompiler_lint/src/unused.xh \
        bootstrap/compiler/xpcompiler_mir/src/mir.xh \
+       bootstrap/compiler/xpcompiler_mir_build/src/build.xh \
+       bootstrap/compiler/xpcompiler_mir_dataflow/src/dataflow.xh \
        bootstrap/compiler/xpcompiler_const_eval/src/eval.xh \
        bootstrap/compiler/xpcompiler_query_system/src/dep_graph.xh \
        bootstrap/compiler/xpcompiler_query_system/src/query_cache.xh \
        bootstrap/compiler/xpcompiler_incremental/src/cache.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/emit.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
@@ -81,9 +84,16 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
 ./a.out library/string/string.xh
 ```
 
-Flags: `--dump-tokens`, `--dump-ast`, `--check` (default).
+Flags: `--dump-tokens`, `--dump-ast`, `--dump-mir`,
+`--emit=xil` (MIR -> goto C++ on stdout), `--no-incremental`,
+`--check` (default). Checks are incremental by default: an
+unchanged file (source + path + linked names + compiler
+version fingerprint) replays its recorded result from
+`.xpcompiler-cache/` instead of re-running the pipeline --
+measured 0.400s -> 0.009s on `library/string/string.xh`.
 Diagnostics go to stderr; exit code 0 means the full pipeline
-(lex, parse, resolve, lower, typeck, borrowck, lint, MIR) found no errors.
+(lex, parse, resolve, lower, typeck, borrowck, lint, MIR build
++ dataflow) found no errors.
 
 Tests use the same file list with `bootstrap/tests/front_end_test.xp0`
 in place of the driver.
@@ -109,7 +119,11 @@ method and associated-function selection, impl validation,
 coherence and the orphan rule -- stage-0 codes XP2002-XP2019,
 XP2022, XP2023, XP2050, XP2057-XP2060, XP2065, XP2078),
 ownership checking (XP3001-XP3008, stage-0 codes/messages),
-lint and MIR basic blocks for the full surface grammar the
+lint, a real MIR CFG (blocks, terminators, locals;
+reachability + liveness dataflow) and XIL code generation
+for the scalar/str/bool/float subset (pulses, locals,
+if/while/for-range, calls, beam, f-strings; anything else
+fails loudly by name) for the full surface grammar the
 examples and stdlib use: generic/declared-only/extern pulses,
 forges/enums, nexus/impl, implicit main, `atom`/`shadow`/`flux`,
 if/elif/else, while, for/range, probe/diverge, closures, spawn
@@ -123,9 +137,12 @@ Declarations are collected from the module being checked, so a
 return unknown and a bound against a linked nexus is deferred
 unless an impl in the checked module satisfies it.
 
-There is no code generation yet, so
-xpcompiler cannot yet compile itself to a binary — that is the
-stage-2 goal. [PARITY.md](PARITY.md) is the scoreboard and the
+Code generation covers the scalar subset above -- examples
+01/02 compile through `--emit=xil` + a C++ compiler to
+binaries whose output matches stage 0 exactly -- but
+xpcompiler cannot yet compile itself to a binary: that is
+the stage-2 goal, gated on container/forge/enum/closure
+codegen and driver parity. [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 
 ## References

@@ -17,6 +17,25 @@ proves it -- never on a claim.
   modules, driver and tests, as one multi-file program) clean.
   That is front-end self-hosting evidence, not stage 2: it does
   not yet emit code for itself.
+- MIR is a real CFG (`xpcompiler_mir` blocks/terminators/locals,
+  `xpcompiler_mir_build` structured-flow lowering,
+  `xpcompiler_mir_dataflow` reachability + liveness): dead code
+  after `return` is proven unreachable and never emitted.
+- Codegen (`xpcompiler_codegen_xil`, `--emit=xil`): MIR blocks
+  become goto labels exactly as stage 0's XIL emitter walks its
+  IR. Scalar/str/bool/float subset -- pulses, locals, globals,
+  implicit main, if/while/for-range, calls, beam, f-strings,
+  field access, `len()`. Gate met for that subset: examples
+  01/02 emitted, compiled with a C++ compiler and run, output
+  byte-identical to stage 0. Unsupported constructs (forge/
+  enum/nexus/impl declarations, `~link`, spawn, probe,
+  closures, containers, other methods) fail loudly by name.
+- Incremental check is wired in the driver (default on,
+  `--no-incremental` to bypass): results cache under a
+  fingerprint of source + path + linked names + compiler
+  version in `.xpcompiler-cache/` and replay diagnostics +
+  summary on a hit. Measured on `library/string/string.xh`:
+  0.400s cold, 0.009s cached.
 
 Grammar covered: pulses (generic, declared-only, extern),
 forges/enums (generic), nexus/impl, implicit-main top-level
@@ -84,12 +103,15 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 ## Next phases, in order
 
-1. **MIR building + dataflow** (`xpcompiler_mir_build`,
-   `xpcompiler_mir_dataflow`): real CFG per pulse, not counts.
-2. **Codegen** (`xpcompiler_codegen_lysogen` first -- own
-   backend, no LLVM dependency -- then LLVM): emit object code
-   for the checked program. Gate: examples compile to binaries
+1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
+   then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
+   dependency -- then LLVM): forge/enum/probe, containers
+   (Vec/Map/Set), closures, `~link` stdlib bodies, methods.
+   Gate per construct: examples using it compile to binaries
    that run with the same output as stage 0.
+2. **MIR operand lowering + transforms**: expressions to
+   operands/temporaries, move-path dataflow for borrowck
+   XP3009-XP3021.
 3. **Driver parity**: `build`, `--backend=`, `--target=`,
    `--emit=`, `fmt`, `doc`, `lsp`, `repl`, `split`, `--explain`,
    `--libs`, `--version` -- same flags, same output shape.

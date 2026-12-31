@@ -1,50 +1,126 @@
 // xpcompiler_mir -- mid-level IR (rustc_middle::mir analogue).
-// A pulse becomes basic blocks with terminators; ownership
-// checking and optimisation will run on this CFG, not the AST.
+// A pulse becomes a real control-flow graph: basic blocks of
+// statements ending in one terminator (goto / branch / return /
+// unreachable), exactly the shape the stage-0 compiler lowers to
+// before its XIL emitter walks blocks with gotos (see
+// compiler/xphage_codegen_transpiler/include/xil_detail.hpp:
+// no statement follows a terminator inside a block). Ownership
+// dataflow and code generation run on this CFG, not the AST.
+//
+// Statements keep the AST index of their expression: MIR owns
+// control flow and locals, the expression tree stays in the AST
+// arena until a later phase lowers it to operands.
+
+forge MirStmt {
+    // let | assign | expr | beam
+    kind: str = ""
+    // Binding written by let/assign ("" otherwise).
+    dest: str = ""
+    // Assignment operator for assign ("=", "+=", ...).
+    op: str = ""
+    // AST index of the value/operand expression, -1 if none.
+    expr: int = -1
+    // AST index of an assignment target place, -1 if dest names it.
+    target: int = -1
+    lo: int = 0
+}
 
 forge MirBlock {
     id: int = 0
-    statements: int = 0
-    terminator: str = "goto"
+    // Owning pulse ("" for implicit main).
+    owner: str = ""
+    // Statements are MirBody.stmts[first .. first+count).
+    first: int = 0
+    count: int = 0
+    // goto | branch | return | unreachable
+    terminator: str = "unreachable"
+    // goto/branch-true successor block id, -1 if none.
+    target: int = -1
+    // branch-false successor block id, -1 if none.
+    target2: int = -1
+    // AST index of the branch condition / return value.
+    cond: int = -1
 }
 
-pulse mir_new_block(blocks: mut_ref Vec<MirBlock>, terminator: str) -> int {
-    blocks.push(spawn MirBlock { id: blocks.len() statements: 0 terminator: terminator })
-    return blocks.len() - 1
+forge MirLocal {
+    name: str = ""
+    // Declared type text, "" when inferred (codegen infers).
+    ty: str = ""
+    owner: str = ""
+    is_param: int = 0
 }
 
-pulse mir_count_stmts(nodes: ref Vec<Node>, idx: int, blocks: mut_ref Vec<MirBlock>) -> int {
-    if idx < 0 || idx >= nodes.len() { return 0 }
-    atom node = nodes.get(idx)
-    if node.kind == ND_IF || node.kind == ND_WHILE {
-        mir_new_block(blocks, "switch")
-        mir_count_stmts(nodes, node.b, blocks)
-        mir_new_block(blocks, "goto")
-        mir_count_stmts(nodes, node.c, blocks)
-        return 1
-    }
-    if node.kind == ND_RETURN {
-        mir_new_block(blocks, "return")
-        mir_count_stmts(nodes, node.c, blocks)
-        return 1
-    }
-    mir_count_stmts(nodes, node.a, blocks)
-    mir_count_stmts(nodes, node.b, blocks)
-    mir_count_stmts(nodes, node.c, blocks)
-    return 1
+forge MirBody {
+    blocks: Vec<MirBlock>
+    stmts: Vec<MirStmt>
+    locals: Vec<MirLocal>
 }
 
-// Build MIR blocks for every pulse in the module; returns count.
-pulse mir_build_module(nodes: ref Vec<Node>, module: int, blocks: mut_ref Vec<MirBlock>) -> int {
-    if module < 0 { return 0 }
-    shadow item: int = nodes.get(module).a
-    while item >= 0 {
-        atom node = nodes.get(item)
-        if node.kind == ND_PULSE {
-            mir_new_block(blocks, "goto")
-            mir_count_stmts(nodes, node.b, blocks)
-        }
-        item = node.c
+pulse mir_new_block(body: mut_ref MirBody, pulse_name: str) -> int {
+    body.blocks.push(spawn MirBlock {
+        id: body.blocks.len()
+        owner: pulse_name
+        first: body.stmts.len()
+        count: 0
+        terminator: "unreachable"
+        target: -1
+        target2: -1
+        cond: -1
+    })
+    return body.blocks.len() - 1
+}
+
+pulse mir_emit(body: mut_ref MirBody, block: int, kind: str, dest: str, op: str, expr: int, lo: int) -> int {
+    body.stmts.push(spawn MirStmt { kind: kind dest: dest op: op expr: expr lo: lo })
+    shadow b = body.blocks.get(block)
+    if b.count == 0 { b.first = body.stmts.len() - 1 }
+    b.count += 1
+    body.blocks.set(block, b)
+    return body.stmts.len() - 1
+}
+
+pulse mir_terminate(body: mut_ref MirBody, block: int, terminator: str, target: int, target2: int, cond: int) -> int {
+    shadow b = body.blocks.get(block)
+    b.terminator = terminator
+    b.target = target
+    b.target2 = target2
+    b.cond = cond
+    body.blocks.set(block, b)
+    return block
+}
+
+pulse mir_add_local(body: mut_ref MirBody, name: str, ty: str, pulse_name: str, is_param: int) -> int {
+    shadow i: int = 0
+    while i < body.locals.len() {
+        atom local = body.locals.get(i)
+        if local.owner == pulse_name && local.name == name { return i }
+        i += 1
     }
-    return blocks.len()
+    body.locals.push(spawn MirLocal { name: name ty: ty owner: pulse_name is_param: is_param })
+    return body.locals.len() - 1
+}
+
+pulse mir_local_ty(body: ref MirBody, pulse_name: str, name: str) -> str {
+    shadow i: int = 0
+    while i < body.locals.len() {
+        atom local = body.locals.get(i)
+        if local.owner == pulse_name && local.name == name { return local.ty }
+        i += 1
+    }
+    return ""
+}
+
+// Human-readable CFG, one line per block; --dump-mir.
+pulse mir_dump(body: ref MirBody) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < body.blocks.len() {
+        atom b = body.blocks.get(i)
+        out = f"{out}bb{b.id} ({b.owner}) stmts={b.count} -> {b.terminator}"
+        if b.target >= 0 { out = f"{out} bb{b.target}" }
+        if b.target2 >= 0 { out = f"{out} bb{b.target2}" }
+        out = f"{out}\n"
+        i += 1
+    }
+    return out
 }
