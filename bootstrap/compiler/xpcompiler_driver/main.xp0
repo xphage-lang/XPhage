@@ -1,8 +1,7 @@
 // xpcompiler -- the bootstrap compiler binary (rustc_driver analogue).
-// Thin shell: argv -> Session -> lex -> parse -> resolve, with
-// diagnostics rendered at the end. Code generation is a later
-// phase (xpcompiler_codegen_llvm / Lysogen), added only when it
-// really emits code -- never as a placeholder.
+// Thin shell: argv -> Session -> xpcompiler_interface pipeline.
+// Code generation is a later phase (xpcompiler_codegen_llvm /
+// Lysogen), added only when it really emits code.
 
 ~link "io"
 ~link "os"
@@ -25,8 +24,11 @@ pulse main() -> int {
         }
     }
     shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow blocks: Vec<MirBlock> = spawn Vec<MirBlock> {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
-    lex(source, toks, diags)
+    atom summary: CompileSummary = run_compiler(source, toks, nodes, hir, blocks, diags)
     if session.dump_tokens {
         shadow i: int = 0
         while i < toks.len() {
@@ -35,18 +37,15 @@ pulse main() -> int {
             i += 1
         }
     }
-    shadow nodes: Vec<Node> = spawn Vec<Node> {}
-    atom module: int = parse_module(toks, nodes, diags)
-    resolve_module(nodes, module, diags)
     if session.dump_ast {
-        ast_dump(nodes, module, 0)
+        ast_dump(nodes, summary.module, 0)
     }
     shadow i: int = 0
     while i < diags.len() {
-        beam diag_render(source, session.input, diags.get(i))
+        eprint(f"{diag_render(source, session.input, diags.get(i))}\n")
         i += 1
     }
     if diags.len() > 0 { return 1 }
-    beam f"xpcompiler: {session.input} ok ({toks.len()} tokens, {nodes.len()} nodes)"
+    beam f"xpcompiler: {session.input} ok ({toks.len()} tokens, {nodes.len()} ast nodes, {hir.len()} hir nodes, {summary.mir_blocks} mir blocks)"
     return 0
 }
