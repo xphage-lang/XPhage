@@ -1,0 +1,14 @@
+// XPhage example 01 — hello, world
+// Run: xphage examples/01_hello.xp
+//
+// Top-level statements run in an implicit main; pulses
+// (functions) can be declared between them.
+
+beam "Hello, XPhage!"
+shadow name = "AeonCoreX"
+
+pulse greet(who: str) -> str {
+    return "Welcome to " + who + "!"
+}
+
+beam greet(name)
