@@ -1,0 +1,36 @@
+// XPhage example 07 — capability-safe agent primitives
+// Run: xphage examples/07_agent.xp
+//
+// Capabilities are values, never ambient authority: code that
+// was not handed the token cannot perform the effect. Budgets
+// are checked before a step runs, and every run appends to a
+// replayable trace. See docs/agent-language.md.
+
+~link "agent"
+
+pulse main() -> int {
+    atom read_docs = capability_new("fs.read", "docs/")
+    beam capability_allows(read_docs, "fs.read", "docs/guide.md")
+    beam capability_allows(read_docs, "fs.read", "secrets/key.txt")
+    beam capability_allows(read_docs, "net", "docs/guide.md")
+
+    atom tool = tool_new("read_doc", "fs.read",
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}",
+    "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}")
+    beam tool.name
+
+    shadow budget = budget_new(3, 1000)
+    shadow trace = trace_new()
+    shadow step = 0
+    while step < 5 {
+        if budget_can_spend(budget, 100) {
+            budget = budget_spend(budget, 100)
+            trace = trace_record(trace, f"step {step} ok")
+        } else {
+            trace = trace_record(trace, f"step {step} over budget")
+        }
+        step += 1
+    }
+    beam f"trace events={trace_len(trace)}"
+    return 0
+}
