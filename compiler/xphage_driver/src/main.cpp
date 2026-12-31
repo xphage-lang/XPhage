@@ -65,7 +65,9 @@ R"(Usage:
   )" << prog << R"( link -o <out> <objs...>     Lysogen linker: XCU/ELF objects + archives -> ELF executable (x86_64/AArch64 from inputs; --platform=linux-gnu|linux-musl|android|freebsd|netbsd|openbsd, --interp=PATH, --needed=SONAME)
   )" << prog << R"( build --backend=llvm --target=wasm32-wasi <files...>
                          WebAssembly/WASI module (.wasm; needs
-                         XPHAGE_WASI_SDK + wasm32 xprt archive;
+                         XPHAGE_WASI_SDK + matching xprt archive;
+                         wasm64-wasi codegen works, linking waits
+                         on an upstream wasi-sdk wasm64 sysroot;
                          --export=<pulse> exports a pulse to the
                          host, e.g. for a browser shell)
   )" << prog << R"( --explain XP3001             Explain a diagnostic code
