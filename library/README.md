@@ -1,6 +1,6 @@
 # XPhage Standard Library
 
-Thirty canonical modules — the twenty-nine below plus `core` (`library/core/core.xh`,
+Thirty-one canonical modules — the thirty below plus `core` (`library/core/core.xh`,
 covered in its own section at the end) — laid out the way Rust lays out its
 own standard library: one directory per module, one `.xh` per module
 declaring its public signatures:
@@ -34,6 +34,7 @@ library/
 ├── semver/semver.xh
 ├── diagnostics/diagnostics.xh
 ├── glob/glob.xh
+├── proptest/proptest.xh
 ├── agent/agent.xh
 ├── ai/ai.xh
 └── solver/solver.xh
@@ -44,7 +45,7 @@ package, not a built-in stdlib module.
 
 ## How `~link` resolves a module
 
-`~link "math"` (or any of the other twenty-nine names above) is resolved by the
+`~link "math"` (or any of the other thirty names above) is resolved by the
 compiler at compile time:
 
 1. The `.xh` file at `library/<name>/<name>.xh` is located and parsed,
@@ -52,7 +53,7 @@ compiler at compile time:
 2. Its declarations (function signatures, `forge` types, `atom`
    constants) are merged into the program being compiled.
 3. What the declarations DO depends on the module. `core`, `string`,
-   `math`, `io`, `os`, `process`, `clock`, `filelock`, `signal`, `mmap`, `collections`, `algo`, `json`, `csv`, `regex`, `datetime`, `world`, `bytes`, `toml`, `semver`, `diagnostics`, `glob` and `agent` are written in XPhage: the `.xh`
+   `math`, `io`, `os`, `process`, `clock`, `filelock`, `signal`, `mmap`, `collections`, `algo`, `json`, `csv`, `regex`, `datetime`, `world`, `bytes`, `toml`, `semver`, `diagnostics`, `glob`, `proptest` and `agent` are written in XPhage: the `.xh`
    merged in step 2 *is* the implementation (math's elementary functions
    are libm and io/os/process/clock/net's syscalls are xprt primitives, both reached
    through `extern "C"` blocks in the module source). `crypt` is
@@ -104,6 +105,7 @@ error, XP2072, if called — not silently wrong behavior).
 | **semver** | Written in XPhage (`semver/semver.xh`), same source on every backend, no native code: Semantic Versioning 2.0.0 — strict `semver_parse` (no leading zeros, no empty identifiers, a leading `v` is rejected), `semver_format`, precedence `semver_compare`/`semver_equal`/`semver_less` (build metadata ignored), `semver_bump_major`/`_minor`/`_patch`, and `semver_satisfies` constraints (comma-AND of `=`/`!=`/`>`/`>=`/`<`/`<=`/`^`/`~`, bare exact, partial/wildcard ranges; malformed constraints are Err, never silent false). Golden `toml_semver` against an independent Python oracle, including the spec's prerelease ordering chain | Prerelease handling in constraints is precedence only — no npm-style rule hiding prereleases from ranges; core components must fit an `int` |
 | **diagnostics** | Written in XPhage (`diagnostics/diagnostics.xh`), same source on every backend, no native code: source maps and compiler-style diagnostic rendering for xpcompiler and other tools that point at source text — byte-offset `SourceSpan` [lo, hi) with len/empty/contains/merge/slice, `SourceMap` (precomputed line starts, binary-search `source_map_pos`, reverse `source_map_offset_at` returning `Option`, line text/count) plus one-off `source_pos_at`/`source_line_text`/`source_offset_at` forms, `Diagnostic` (code, `Severity` Error/Warning/Note/Help, message, span, optional secondary span+label, suggestion, help) with `diagnostic_emit` in xpcompiler's `diag_emit` shape, and the compiler's own two renderings: `diagnostic_format` (the stage-0 block — `error[XP2001]: message`, `--> file:line:col`, gutter snippet with `^` underline, multi-line first/`...`/last form, `-` secondary, suggestion/help lines) and `diagnostic_format_oneline` (xpcompiler's `file:line:col: error[XP2001]: message`). Columns count bytes, matching xpcompiler's `span_line_col`; out-of-range offsets clamp, a nonexistent line/column is `Option.None`. Golden `diagnostics` against an independent Python oracle (line/column/caret positions computed from the source bytes), identical on transpiler, XIL, LLVM and Lysogen | No ANSI colour (the driver's layer, as in stage-0), no secondary span in a different file than the primary, no JSON/LSP encoding or `--explain` texts, no display-width/Unicode column counting (tabs print as-is and are not expanded, as in stage-0), source text is passed in (no disk reading) |
 | **glob** | Written in XPhage (`glob/glob.xh`), same source on every backend, no native code of its own (directory listing is `io_list_dir`, sorting `algo_sort`): shell-style path patterns for xpcompiler source discovery and build tools — POSIX fnmatch syntax (`*`, `?` as one Unicode codepoint, `[...]` sets/ranges/`[!...]`/`[^...]` negation, POSIX `[[:alpha:]]` classes, `\` escapes) plus whole-segment `**` and nestable brace alternation `{a,b}` (512-alternative cap, an error past it, never a truncation). `glob_match_name` is fnmatch (`*` crosses `/`); `glob_match_path` is segment-wise (`*` never crosses `/`, `**` spans zero or more segments, relative never matches absolute); `glob_validate` reports the first syntax problem with its byte position (unterminated `[`/`{`, unmatched `}`, trailing `\`, empty class, reversed range, unknown POSIX class); `glob_escape`, `glob_expand_braces`, `glob_static_prefix`, `glob_filter`/`glob_filter_names`; `glob_expand`/`glob_expand_in` expand against the filesystem sorted and de-duplicated, with the shell leading-dot rule (a segment not starting with `.` never matches a dot-entry, `**` never descends into dot-directories; `GlobOptions.include_hidden` turns it off), trailing-`/` directories-only, a missing literal root an empty list but an unlistable existing directory an Err (never a silently partial source list). Name matching is iterative star-backtracking and path matching memoises over segment pairs, so `*a*a*a*b` and stacked `**` stay polynomial. Golden `glob` against an independent Python oracle (pattern-to-regex translation, cross-checked against `fnmatch.fnmatchcase` and `glob.glob` where the semantics coincide) | No extglob (`+(a|b)` etc.), no tilde/environment expansion, case-insensitive matching folds ASCII only (no Unicode case table yet), symlinked directories are followed up to the depth-128 cap (no inode cycle detection), filenames containing a newline cannot be represented through `io_list_dir` |
+| **proptest** | Written in XPhage (`proptest/proptest.xh`), same source on every backend, no native code of its own (generation is `math`'s explicit-state splitmix64 `Rng`): property-based testing in the QuickCheck/Hypothesis model — seeded generators (`prop_gen_int`/`_bool`/`_float`/`_vec_int`/`_string`/`_choice`), checkers for int/pair/vec/string properties (`prop_check_int`/`_pair_int`/`_vec_int`/`_string`) that run range edge cases first and then seeded random cases, greedy bounded shrinking to a smaller counterexample that still fails (toward 0 clamped into the range; shorter-then-smaller for vecs/strings), and seed replay (`prop_replay_int`/`_vec_int`/`_string` regenerate case N from the seed alone). A run is a pure function of its `PropConfig` seed — same seed, same cases, same shrunk minimum on every backend; no clock or entropy anywhere. Golden `proptest` against an independent Python oracle (splitmix64 + edge order + shrink recomputed) | Shrinking finds a local minimum under the candidate order, not a proven global one; a panicking property panics the run (return false instead); string generation/shrinking is byte-based over the given alphabet; no stateful/model-based testing or coverage guidance yet |
 | **agent** | Written in XPhage (`agent/agent.xh`), same source on every backend: capability-safe agent primitives — capability tokens, schema-typed tools, budget contract, replayable trace; see `docs/agent-language.md` | — |
 | **ai** | — | Everything — needs a model-runtime integration (GGUF/ONNX or similar). Declared only: calling any pulse is XP2072 at compile time |
 | **solver** | — | Everything — Phase 10 per the language roadmap; this module exists only so `~link "solver"` resolves cleanly, not because an implementation is imminent. Declared only (one data forge, no pulses) |
@@ -265,6 +267,7 @@ XPhage source (with `extern "C"` primitives) rather than prelude code.
 | json | 63 | all | XPhage source; golden suite exercises parse/serialize/builders/accessors and error positions on all three backends |
 | diagnostics | 32 public pulses + 4 forges + Severity enum | all | XPhage source, no native code; golden suite vs Python oracle (positions/carets from source bytes) on transpiler, XIL, LLVM and Lysogen |
 | glob | 16 public pulses + 2 forges | all | XPhage source over `io`/`algo`, no native code; golden suite vs Python oracle (regex translation, fnmatch/glob cross-checks) |
+| proptest | 19 public pulses + 5 forges | all | XPhage source over `math` Rng, no native code; golden suite vs Python oracle (splitmix64 generation, edge order, greedy shrink, seed replay) |
 | ai | 95 | 0 | declared only; calling one is XP2072 (verified in the golden suite) |
 | solver | 0 pulses (one data forge) | 0 | declared only; placeholder so `~link "solver"` resolves |
 
