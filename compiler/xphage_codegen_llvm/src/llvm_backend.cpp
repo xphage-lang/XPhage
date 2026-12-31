@@ -251,8 +251,12 @@ bool link_binary(const std::vector<std::string>& objs,
     // wasi-libc + emulated getpid/signal/process-clocks/pthread
     // stubs xprt is built against). The SDK is located via
     // $XPHAGE_WASI_SDK / $WASI_SDK_PATH; xprt_lib must be the
-    // wasm32 runtime archive (xprt/libxprt-wasm32.a, built by
-    // `make xprt-wasm`), which the interface resolves.
+    // matching runtime archive (xprt/libxprt-wasm32.a or
+    // libxprt-wasm64.a, built by `make xprt-wasm` /
+    // `make xprt-wasm64`), which the interface resolves.
+    // NOTE: upstream wasi-sdk/wasi-libc ship no wasm64 sysroot
+    // yet, so a wasm64-wasi link fails loudly in the SDK driver
+    // until upstream lands one; codegen/object emission works.
     if (target_triple.find("wasm") != std::string::npos) {
         std::string sdk;
         if (const char* e = std::getenv("XPHAGE_WASI_SDK")) sdk = e;
@@ -263,7 +267,7 @@ bool link_binary(const std::vector<std::string>& objs,
                       "install directory\n";
             return false;
         }
-        std::string cmd = "\"" + sdk + "/bin/clang\" --target=wasm32-wasi";
+        std::string cmd = "\"" + sdk + "/bin/clang\" --target=" + target_triple;
         for (auto& o : objs) cmd += " \"" + o + "\"";
         if (!xprt_lib.empty()) cmd += " \"" + xprt_lib + "\"";
         cmd += " -lwasi-emulated-getpid -lwasi-emulated-signal"
