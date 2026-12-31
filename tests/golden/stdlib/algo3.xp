@@ -1,0 +1,210 @@
+~link "algo"
+
+// algo3: undirected structure -- graph_components,
+// graph_bipartite_coloring, graph_cuts (bridges + articulation
+// points), graph_bridges, graph_articulation_points. Expected
+// output from an independent brute-force Python oracle: bridges
+// and articulation points by literally removing each edge/node
+// and recounting components (the definition), not by low-link.
+
+pulse show_case(name: str, adj: ref Vec<Vec<int>>) {
+    atom comps = graph_components(adj)
+    shadow line = f"{name} comps {comps.len()}"
+    for i in 0..comps.len() {
+        atom comp = comps.get(i)
+        line = f"{line} ["
+        for j in 0..comp.len() {
+            if j > 0 { line = f"{line}," }
+            line = f"{line}{comp.get(j)}"
+        }
+        line = f"{line}]"
+    }
+    beam line
+    probe graph_bipartite_coloring(adj) {
+        diverge Option.Some(color) -> {
+            shadow cline = f"{name} bip"
+            for i in 0..color.len() {
+                cline = f"{cline} {color.get(i)}"
+            }
+            beam cline
+        }
+        diverge Option.None -> beam f"{name} bip none"
+    }
+    atom cuts = graph_cuts(adj)
+    shadow bline = f"{name} bridges {cuts.bridges.len()}"
+    for i in 0..cuts.bridges.len() {
+        atom e = cuts.bridges.get(i)
+        bline = f"{bline} {e.0}-{e.1}"
+    }
+    beam bline
+    shadow aline = f"{name} art {cuts.articulation_points.len()}"
+    for i in 0..cuts.articulation_points.len() {
+        aline = f"{aline} {cuts.articulation_points.get(i)}"
+    }
+    beam aline
+    // The single-purpose wrappers agree with graph_cuts.
+    beam f"{name} wrap {graph_bridges(adj).len()} {graph_articulation_points(adj).len()}"
+}
+
+pulse adj_new(n: int) -> Vec<Vec<int>> {
+    shadow adj: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    for i in 0..n {
+        shadow row: Vec<int> = spawn Vec<int> { }
+        adj.push(row)
+    }
+    return adj
+}
+
+pulse adj_add(adj: mut_ref Vec<Vec<int>>, u: int, v: int) {
+    shadow row = adj.get(u)
+    row.push(v)
+    adj.set(u, row)
+}
+
+pulse main() -> int {
+
+    shadow empty = adj_new(0)
+    show_case("empty", empty)
+    shadow selfloop = adj_new(1)
+    adj_add(selfloop, 0, 0)
+    show_case("selfloop", selfloop)
+    shadow path4 = adj_new(4)
+    adj_add(path4, 0, 1)
+    adj_add(path4, 1, 0)
+    adj_add(path4, 1, 2)
+    adj_add(path4, 2, 1)
+    adj_add(path4, 2, 3)
+    adj_add(path4, 3, 2)
+    show_case("path4", path4)
+    shadow square = adj_new(4)
+    adj_add(square, 0, 1)
+    adj_add(square, 1, 0)
+    adj_add(square, 1, 2)
+    adj_add(square, 2, 1)
+    adj_add(square, 2, 3)
+    adj_add(square, 3, 2)
+    adj_add(square, 3, 0)
+    adj_add(square, 0, 3)
+    show_case("square", square)
+    shadow tri_tail = adj_new(5)
+    adj_add(tri_tail, 0, 1)
+    adj_add(tri_tail, 1, 0)
+    adj_add(tri_tail, 1, 2)
+    adj_add(tri_tail, 2, 1)
+    adj_add(tri_tail, 2, 0)
+    adj_add(tri_tail, 0, 2)
+    adj_add(tri_tail, 2, 3)
+    adj_add(tri_tail, 3, 2)
+    adj_add(tri_tail, 3, 4)
+    adj_add(tri_tail, 4, 3)
+    show_case("tri_tail", tri_tail)
+    shadow bowtie = adj_new(5)
+    adj_add(bowtie, 0, 1)
+    adj_add(bowtie, 1, 0)
+    adj_add(bowtie, 1, 2)
+    adj_add(bowtie, 2, 1)
+    adj_add(bowtie, 2, 0)
+    adj_add(bowtie, 0, 2)
+    adj_add(bowtie, 0, 3)
+    adj_add(bowtie, 3, 0)
+    adj_add(bowtie, 3, 4)
+    adj_add(bowtie, 4, 3)
+    adj_add(bowtie, 4, 0)
+    adj_add(bowtie, 0, 4)
+    show_case("bowtie", bowtie)
+    shadow parallel = adj_new(3)
+    adj_add(parallel, 0, 1)
+    adj_add(parallel, 0, 1)
+    adj_add(parallel, 1, 0)
+    adj_add(parallel, 1, 0)
+    adj_add(parallel, 1, 2)
+    adj_add(parallel, 2, 1)
+    show_case("parallel", parallel)
+    shadow disconn = adj_new(7)
+    adj_add(disconn, 0, 1)
+    adj_add(disconn, 1, 0)
+    adj_add(disconn, 1, 2)
+    adj_add(disconn, 2, 1)
+    adj_add(disconn, 3, 4)
+    adj_add(disconn, 4, 3)
+    adj_add(disconn, 4, 5)
+    adj_add(disconn, 5, 4)
+    adj_add(disconn, 5, 3)
+    adj_add(disconn, 3, 5)
+    show_case("disconn", disconn)
+    shadow onesided = adj_new(3)
+    adj_add(onesided, 0, 1)
+    adj_add(onesided, 2, 1)
+    show_case("onesided", onesided)
+    shadow star = adj_new(4)
+    adj_add(star, 0, 1)
+    adj_add(star, 1, 0)
+    adj_add(star, 0, 2)
+    adj_add(star, 2, 0)
+    adj_add(star, 0, 3)
+    adj_add(star, 3, 0)
+    show_case("star", star)
+    shadow k4 = adj_new(4)
+    adj_add(k4, 0, 1)
+    adj_add(k4, 0, 2)
+    adj_add(k4, 0, 3)
+    adj_add(k4, 1, 0)
+    adj_add(k4, 1, 2)
+    adj_add(k4, 1, 3)
+    adj_add(k4, 2, 0)
+    adj_add(k4, 2, 1)
+    adj_add(k4, 2, 3)
+    adj_add(k4, 3, 0)
+    adj_add(k4, 3, 1)
+    adj_add(k4, 3, 2)
+    show_case("k4", k4)
+    shadow joined = adj_new(9)
+    adj_add(joined, 0, 1)
+    adj_add(joined, 1, 0)
+    adj_add(joined, 1, 2)
+    adj_add(joined, 2, 1)
+    adj_add(joined, 2, 0)
+    adj_add(joined, 0, 2)
+    adj_add(joined, 2, 3)
+    adj_add(joined, 3, 2)
+    adj_add(joined, 3, 4)
+    adj_add(joined, 4, 3)
+    adj_add(joined, 4, 5)
+    adj_add(joined, 5, 4)
+    adj_add(joined, 5, 3)
+    adj_add(joined, 3, 5)
+    adj_add(joined, 6, 7)
+    adj_add(joined, 7, 6)
+    adj_add(joined, 7, 8)
+    adj_add(joined, 8, 7)
+    adj_add(joined, 8, 6)
+    adj_add(joined, 6, 8)
+    adj_add(joined, 6, 7)
+    adj_add(joined, 7, 6)
+    show_case("joined", joined)
+    shadow tree9 = adj_new(9)
+    adj_add(tree9, 0, 1)
+    adj_add(tree9, 1, 2)
+    adj_add(tree9, 1, 3)
+    adj_add(tree9, 3, 4)
+    adj_add(tree9, 3, 5)
+    adj_add(tree9, 5, 6)
+    adj_add(tree9, 0, 7)
+    adj_add(tree9, 7, 8)
+    show_case("tree9", tree9)
+    shadow grid3 = adj_new(9)
+    adj_add(grid3, 0, 1)
+    adj_add(grid3, 1, 2)
+    adj_add(grid3, 3, 4)
+    adj_add(grid3, 4, 5)
+    adj_add(grid3, 6, 7)
+    adj_add(grid3, 7, 8)
+    adj_add(grid3, 0, 3)
+    adj_add(grid3, 1, 4)
+    adj_add(grid3, 2, 5)
+    adj_add(grid3, 3, 6)
+    adj_add(grid3, 4, 7)
+    adj_add(grid3, 5, 8)
+    show_case("grid3", grid3)
+    return 0
+}
