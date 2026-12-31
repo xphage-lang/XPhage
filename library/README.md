@@ -1,6 +1,6 @@
 # XPhage Standard Library
 
-Twenty-two canonical modules — the twenty-one below plus `core` (`library/core/core.xh`,
+Twenty-four canonical modules — the twenty-three below plus `core` (`library/core/core.xh`,
 covered in its own section at the end) — laid out the way Rust lays out its
 own standard library: one directory per module, one `.xh` per module
 declaring its public signatures:
@@ -29,6 +29,8 @@ library/
 ├── datetime/datetime.xh
 ├── world/world.xh
 ├── ffi/ffi.xh
+├── bytes/bytes.xh
+├── agent/agent.xh
 ├── ai/ai.xh
 └── solver/solver.xh
 ```
@@ -38,7 +40,7 @@ package, not a built-in stdlib module.
 
 ## How `~link` resolves a module
 
-`~link "math"` (or any of the other twenty-one names above) is resolved by the
+`~link "math"` (or any of the other twenty-three names above) is resolved by the
 compiler at compile time:
 
 1. The `.xh` file at `library/<name>/<name>.xh` is located and parsed,
@@ -46,7 +48,7 @@ compiler at compile time:
 2. Its declarations (function signatures, `forge` types, `atom`
    constants) are merged into the program being compiled.
 3. What the declarations DO depends on the module. `core`, `string`,
-   `math`, `io`, `os`, `process`, `clock`, `filelock`, `signal`, `mmap`, `collections`, `algo`, `json`, `csv`, `regex`, `datetime` and `world` are written in XPhage: the `.xh`
+   `math`, `io`, `os`, `process`, `clock`, `filelock`, `signal`, `mmap`, `collections`, `algo`, `json`, `csv`, `regex`, `datetime`, `world`, `bytes` and `agent` are written in XPhage: the `.xh`
    merged in step 2 *is* the implementation (math's elementary functions
    are libm and io/os/process/clock/net's syscalls are xprt primitives, both reached
    through `extern "C"` blocks in the module source). `crypt` is
