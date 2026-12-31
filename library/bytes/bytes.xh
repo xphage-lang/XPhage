@@ -1,0 +1,345 @@
+// bytes -- binary encoding/decoding for object files and wire formats
+//
+//     ~link "bytes"
+//
+// Written in XPhage over the binary-safe `str` byte primitives
+// (len / byte_at / slice); the same source runs on every backend.
+// This is the bootstrap layer a self-hosted compiler needs first:
+// emitting and reading object/container formats (XCU is little-endian,
+// see docs/xcu-format.md) without hand-rolling shifts at every site.
+//
+// Conventions
+//   * A byte string is a `str`; NUL and non-UTF-8 bytes are data.
+//   * Writers mask values to the field width (push_u16_le(0x1_2345)
+//     writes 0x45 0x23), matching fixed-width field semantics.
+//   * Readers return Option and never advance the cursor on failure:
+//     a truncated or overflowing field leaves `pos` untouched, so the
+//     caller can report the exact offset that failed.
+//   * Varints are unsigned LEB128; signed values go through zigzag
+//     (the protobuf/DWARF convention), so small negatives stay short.
+//   * Checksums: CRC-32 (IEEE, reflected -- the zip/png polynomial)
+//     and FNV-1a 64, both table-free so the module stays small.
+//
+// Names starting `bytesx_` are private helpers.
+
+~link "core"
+~link "string"
+
+// ── Writer ───────────────────────────────────────────────────────
+// Append-only, like StringBuilder: pieces are kept in a Vec and
+// joined once at build, so emitting a large object is linear.
+
+forge ByteBuffer {
+    parts: Vec<str>
+    total: int = 0
+}
+
+pulse bb_new() -> ByteBuffer {
+    shadow parts: Vec<str> = spawn Vec<str> { }
+    return spawn ByteBuffer { parts: parts, total: 0 }
+}
+
+pulse bb_len(b: ref ByteBuffer) -> int { return b.total }
+
+pulse bb_is_empty(b: ref ByteBuffer) -> bool { return b.total == 0 }
+
+pulse bb_clear(b: mut_ref ByteBuffer) {
+    b.parts.clear()
+    b.total = 0
+}
+
+// The accumulated bytes. Does not consume or clear the buffer.
+pulse bb_build(b: ref ByteBuffer) -> str {
+    return str_join(b.parts, "")
+}
+
+pulse bb_push_bytes(b: mut_ref ByteBuffer, data: str) {
+    if data.len() == 0 { return }
+    b.parts.push(data)
+    b.total = b.total + data.len()
+}
+
+pulse bb_push_u8(b: mut_ref ByteBuffer, v: u8) {
+    bb_push_bytes(b, str_from_byte(cast(v, int)))
+}
+
+// Repeat one byte `n` times (padding/alignment in object formats).
+pulse bb_push_repeat(b: mut_ref ByteBuffer, v: u8, n: int) {
+    shadow i = 0
+    while i < n {
+        bb_push_u8(b, v)
+        i = i + 1
+    }
+}
+
+// Pad with zero bytes until the length is a multiple of `align`
+// (align <= 1 is a no-op). Returns the padding byte count.
+pulse bb_align(b: mut_ref ByteBuffer, align: int) -> int {
+    if align <= 1 { return 0 }
+    atom rem = b.total % align
+    if rem == 0 { return 0 }
+    atom pad = align - rem
+    bb_push_repeat(b, 0u8, pad)
+    return pad
+}
+
+pulse bytesx_push_le(b: mut_ref ByteBuffer, v: u64, width: int) {
+    shadow i = 0
+    while i < width {
+        bb_push_u8(b, cast((v >> cast(i * 8, u64)) & 255u64, u8))
+        i = i + 1
+    }
+}
+
+pulse bytesx_push_be(b: mut_ref ByteBuffer, v: u64, width: int) {
+    shadow i = width - 1
+    while i >= 0 {
+        bb_push_u8(b, cast((v >> cast(i * 8, u64)) & 255u64, u8))
+        i = i - 1
+    }
+}
+
+pulse bb_push_u16_le(b: mut_ref ByteBuffer, v: int) { bytesx_push_le(b, cast(v, u64), 2) }
+pulse bb_push_u16_be(b: mut_ref ByteBuffer, v: int) { bytesx_push_be(b, cast(v, u64), 2) }
+pulse bb_push_u32_le(b: mut_ref ByteBuffer, v: int) { bytesx_push_le(b, cast(v, u64), 4) }
+pulse bb_push_u32_be(b: mut_ref ByteBuffer, v: int) { bytesx_push_be(b, cast(v, u64), 4) }
+pulse bb_push_u64_le(b: mut_ref ByteBuffer, v: u64) { bytesx_push_le(b, v, 8) }
+pulse bb_push_u64_be(b: mut_ref ByteBuffer, v: u64) { bytesx_push_be(b, v, 8) }
+
+// Unsigned LEB128: 7 payload bits per byte, low group first.
+pulse bb_push_varint_u64(b: mut_ref ByteBuffer, v: u64) {
+    shadow x = v
+    while true {
+        atom low = cast(x & 127u64, int)
+        x = x >> 7u64
+        if x == 0u64 {
+            bb_push_u8(b, cast(low, u8))
+            return
+        }
+        bb_push_u8(b, cast(low | 128, u8))
+    }
+}
+
+// Zigzag maps signed to unsigned (0,-1,1,-2,2 -> 0,1,2,3,4) so
+// small magnitudes of either sign encode in one byte.
+pulse bytes_zigzag_encode(v: int) -> u64 {
+    if v >= 0 { return cast(v, u64) << 1u64 }
+    return (cast(0 - v - 1, u64) << 1u64) | 1u64
+}
+
+pulse bytes_zigzag_decode(v: u64) -> int {
+    atom mag = cast(v >> 1u64, int)
+    if (v & 1u64) == 1u64 { return 0 - mag - 1 }
+    return mag
+}
+
+pulse bb_push_varint_i64(b: mut_ref ByteBuffer, v: int) {
+    bb_push_varint_u64(b, bytes_zigzag_encode(v))
+}
+
+// Length-prefixed byte string (varint length, then the bytes) --
+// the framing object formats use for names and section payloads.
+pulse bb_push_len_prefixed(b: mut_ref ByteBuffer, data: str) {
+    bb_push_varint_u64(b, cast(data.len(), u64))
+    bb_push_bytes(b, data)
+}
+
+// ── Reader ───────────────────────────────────────────────────────
+// Cursor over a byte string. Every read is bounds-checked and
+// failure-atomic: on None the cursor has not moved.
+
+forge ByteReader {
+    data: str = ""
+    pos: int = 0
+}
+
+pulse br_new(data: str) -> ByteReader {
+    return spawn ByteReader { data: data, pos: 0 }
+}
+
+pulse br_pos(r: ref ByteReader) -> int { return r.pos }
+
+pulse br_remaining(r: ref ByteReader) -> int { return r.data.len() - r.pos }
+
+pulse br_at_end(r: ref ByteReader) -> bool { return r.pos >= r.data.len() }
+
+pulse br_seek(r: mut_ref ByteReader, pos: int) -> bool {
+    if pos < 0 || pos > r.data.len() { return false }
+    r.pos = pos
+    return true
+}
+
+pulse br_skip(r: mut_ref ByteReader, n: int) -> bool {
+    if n < 0 || r.pos + n > r.data.len() { return false }
+    r.pos = r.pos + n
+    return true
+}
+
+pulse br_read_u8(r: mut_ref ByteReader) -> Option<u8> {
+    if r.pos >= r.data.len() { return Option.None }
+    atom v = r.data.byte_at(r.pos)
+    r.pos = r.pos + 1
+    return Option.Some(v)
+}
+
+pulse br_peek_u8(r: ref ByteReader) -> Option<u8> {
+    if r.pos >= r.data.len() { return Option.None }
+    return Option.Some(r.data.byte_at(r.pos))
+}
+
+pulse br_read_bytes(r: mut_ref ByteReader, n: int) -> Option<str> {
+    if n < 0 || r.pos + n > r.data.len() { return Option.None }
+    atom out = r.data.slice(r.pos, r.pos + n)
+    r.pos = r.pos + n
+    return Option.Some(out)
+}
+
+pulse bytesx_read_le(r: mut_ref ByteReader, width: int) -> Option<u64> {
+    if r.pos + width > r.data.len() { return Option.None }
+    shadow v: u64 = 0u64
+    shadow i = width - 1
+    while i >= 0 {
+        v = (v << 8u64) | cast(r.data.byte_at(r.pos + i), u64)
+        i = i - 1
+    }
+    r.pos = r.pos + width
+    return Option.Some(v)
+}
+
+pulse bytesx_read_be(r: mut_ref ByteReader, width: int) -> Option<u64> {
+    if r.pos + width > r.data.len() { return Option.None }
+    shadow v: u64 = 0u64
+    shadow i = 0
+    while i < width {
+        v = (v << 8u64) | cast(r.data.byte_at(r.pos + i), u64)
+        i = i + 1
+    }
+    r.pos = r.pos + width
+    return Option.Some(v)
+}
+
+pulse br_read_u16_le(r: mut_ref ByteReader) -> Option<int> {
+    probe bytesx_read_le(r, 2) {
+        diverge Option.Some(v) -> { return Option.Some(cast(v, int)) }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+pulse br_read_u16_be(r: mut_ref ByteReader) -> Option<int> {
+    probe bytesx_read_be(r, 2) {
+        diverge Option.Some(v) -> { return Option.Some(cast(v, int)) }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+pulse br_read_u32_le(r: mut_ref ByteReader) -> Option<int> {
+    probe bytesx_read_le(r, 4) {
+        diverge Option.Some(v) -> { return Option.Some(cast(v, int)) }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+pulse br_read_u32_be(r: mut_ref ByteReader) -> Option<int> {
+    probe bytesx_read_be(r, 4) {
+        diverge Option.Some(v) -> { return Option.Some(cast(v, int)) }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+pulse br_read_u64_le(r: mut_ref ByteReader) -> Option<u64> {
+    return bytesx_read_le(r, 8)
+}
+
+pulse br_read_u64_be(r: mut_ref ByteReader) -> Option<u64> {
+    return bytesx_read_be(r, 8)
+}
+
+// Unsigned LEB128. None on truncation, on a tenth byte carrying
+// more than the one bit a u64 has left, or on an eleventh byte --
+// a corrupt length field must fail loudly, never wrap.
+pulse br_read_varint_u64(r: mut_ref ByteReader) -> Option<u64> {
+    shadow v: u64 = 0u64
+    shadow shift: u64 = 0u64
+    shadow i = 0
+    while i < 10 {
+        if r.pos + i >= r.data.len() { return Option.None }
+        atom byte = cast(r.data.byte_at(r.pos + i), u64)
+        atom low = byte & 127u64
+        if shift == 63u64 && low > 1u64 { return Option.None }
+        v = v | (low << shift)
+        i = i + 1
+        if (byte & 128u64) == 0u64 {
+            r.pos = r.pos + i
+            return Option.Some(v)
+        }
+        shift = shift + 7u64
+    }
+    return Option.None
+}
+
+pulse br_read_varint_i64(r: mut_ref ByteReader) -> Option<int> {
+    probe br_read_varint_u64(r) {
+        diverge Option.Some(v) -> { return Option.Some(bytes_zigzag_decode(v)) }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+// Inverse of bb_push_len_prefixed. Failure-atomic: a length that
+// overruns the remaining bytes leaves the cursor at the length.
+pulse br_read_len_prefixed(r: mut_ref ByteReader) -> Option<str> {
+    atom start = r.pos
+    probe br_read_varint_u64(r) {
+        diverge Option.Some(n) -> {
+            if n > cast(br_remaining(r), u64) {
+                r.pos = start
+                return Option.None
+            }
+            return br_read_bytes(r, cast(n, int))
+        }
+        diverge Option.None -> { return Option.None }
+    }
+    return Option.None
+}
+
+// ── Checksums ────────────────────────────────────────────────────
+
+// CRC-32 (IEEE 802.3, reflected, init/xorout 0xFFFFFFFF) -- the
+// zip/png/Ethernet checksum. Returned as an unsigned 32-bit value
+// in an int. crc32("123456789") == 0xCBF43926.
+pulse bytes_crc32(data: str) -> int {
+    shadow crc: u64 = 4294967295u64
+    shadow i = 0
+    while i < data.len() {
+        crc = crc ^ cast(data.byte_at(i), u64)
+        shadow bit = 0
+        while bit < 8 {
+            if (crc & 1u64) == 1u64 {
+                crc = (crc >> 1u64) ^ 3988292384u64
+            } else {
+                crc = crc >> 1u64
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    return cast(crc ^ 4294967295u64, int)
+}
+
+// FNV-1a 64-bit: the small, stable hash for symbol tables and
+// content keys where cryptographic strength is not the point
+// (that is `crypt`). fnv1a64("") is the offset basis itself.
+pulse bytes_fnv1a64(data: str) -> u64 {
+    shadow h: u64 = 14695981039346656037u64
+    shadow i = 0
+    while i < data.len() {
+        h = h ^ cast(data.byte_at(i), u64)
+        h = h * 1099511628211u64
+        i = i + 1
+    }
+    return h
+}
