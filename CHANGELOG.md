@@ -155,6 +155,62 @@ of the release notes, not an afterthought.
   stays, no `sorry`.  Sources: Néron, Tolmach,
   Visser & Wachsmuth, ESOP 2015; Levenshtein,
   1966; Wagner & Fischer, JACM 1974.
+- Formal core: analyser summary ∀-theorem — a new
+  `AnalyserSummary` layer module mechanizes the
+  callee summaries the loan and placeholder layers
+  consumed as inputs (chosen over lambda capture
+  regions because those are themselves summaries —
+  `lambda_region_summary`, the closure-return and
+  stores-via-closure fields — built on the pulse
+  summary vocabulary).  The monotone fragment of
+  `PulseSummary` is an equation system: direct body
+  facts, call-site propagation through the argument
+  mapping (return sources applied, not copied, so a
+  swapped call swaps the source; a stored parameter
+  is always also escaped; mutation only through a
+  `mut_ref` argument; allocation propagates, a known
+  callee's `calls_unknown` does not), conservative
+  facts for an unknown callee (it may store its
+  arguments and forward any borrow argument), and
+  grow-only iteration from bottom summaries.  Proved
+  for every program of direct facts and call sites:
+  the derived facts are the least closed set (no
+  fact without a finite derivation), iteration
+  ascends, is sound at every step, finds every
+  derived fact at some finite step, and a stable
+  iteration is exactly the fixpoint; derivation is
+  monotone and declaration-order independent; and
+  with no direct or unknown-call facts nothing is
+  derived however cyclic the call graph — pure
+  recursion summarises to bottom, not unknown.
+  Forty generated shapes are pinned against the real
+  C++ analyser by
+  `tests/formal/check_summary_linkage.py` in
+  `make check-formal`, including a store chain
+  deeper than the summary iteration cap, which
+  found a real gap: the fixed iteration cap
+  truncated propagation along a caller-first chain
+  deeper than the cap, widening covered only the
+  summaries changed in the final iteration, and the
+  widened markers were not the store facts the
+  capsule check reads, so a capsule escape through
+  the chain head was silently accepted — the cap now
+  exceeds the declaration count, widening covers
+  every declaration and marks every parameter stored
+  and mutated, and the shape reports XP3009.
+  Honest scope: direct facts and call sites are
+  inputs from the C++ body walk; the non-monotone
+  closure-return / parameter-field / self-field /
+  returned-receiver summaries, `stores_params_into`,
+  `stores_params_via_closure`, `thread_share` and
+  the aggregate region-source fields are not
+  modelled, and place-suffix construction and lambda
+  capture regions stay unmechanized; corpus
+  differential, not a refinement proof.  Not a
+  whole-language claim, the limitations section
+  stays, no `sorry`.  Sources: Sharir & Pnueli,
+  1981; Cousot & Cousot, POPL 1977; Reps, Horwitz &
+  Sagiv, POPL 1995; Tofte & Talpin, TOPLAS 1998.
 
 ### Removed
 
