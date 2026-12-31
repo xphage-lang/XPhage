@@ -1,0 +1,52 @@
+// xpcompiler -- the bootstrap compiler binary (rustc_driver analogue).
+// Thin shell: argv -> Session -> lex -> parse -> resolve, with
+// diagnostics rendered at the end. Code generation is a later
+// phase (xpcompiler_codegen_llvm / Lysogen), added only when it
+// really emits code -- never as a placeholder.
+
+~link "io"
+~link "os"
+~link "string"
+~link "collections"
+
+pulse main() -> int {
+    atom args: Vec<str> = os_args()
+    atom session: Session = session_from_args(args)
+    if session.input == "" {
+        beam "usage: xpcompiler [--dump-tokens] [--dump-ast] <file.xp>"
+        return 2
+    }
+    shadow source: str = ""
+    probe io_read(session.input) {
+        diverge Result.Ok(text) -> { source = text }
+        diverge Result.Err(e) -> {
+            beam f"xpcompiler: cannot read {session.input}: {e.message}"
+            return 2
+        }
+    }
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex(source, toks, diags)
+    if session.dump_tokens {
+        shadow i: int = 0
+        while i < toks.len() {
+            atom tok = toks.get(i)
+            beam f"{token_kind_name(tok.kind)} {tok.text} @{tok.lo}..{tok.hi}"
+            i += 1
+        }
+    }
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    atom module: int = parse_module(toks, nodes, diags)
+    resolve_module(nodes, module, diags)
+    if session.dump_ast {
+        ast_dump(nodes, module, 0)
+    }
+    shadow i: int = 0
+    while i < diags.len() {
+        beam diag_render(source, session.input, diags.get(i))
+        i += 1
+    }
+    if diags.len() > 0 { return 1 }
+    beam f"xpcompiler: {session.input} ok ({toks.len()} tokens, {nodes.len()} nodes)"
+    return 0
+}
