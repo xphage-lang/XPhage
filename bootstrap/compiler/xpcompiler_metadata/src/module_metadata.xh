@@ -1,0 +1,31 @@
+// xpcompiler_metadata -- module metadata (rustc_metadata).
+// The summary other modules link against: exported pulse and
+// forge names plus a stable fingerprint of the source, in a
+// simple line format until the binary format lands.
+
+pulse metadata_encode(nodes: ref Vec<Node>, module: int, source: str) -> str {
+    shadow out: str = f"xpmeta 1\nfingerprint {fingerprint_text(source)}\n"
+    if module < 0 { return out }
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE {
+            out = f"{out}pulse {node.text} -> {node.aux}\n"
+        }
+        if node.kind == ND_FORGE {
+            out = f"{out}forge {node.text}\n"
+        }
+        item = node.c
+    }
+    return out
+}
+
+pulse metadata_is_current(encoded: str, source: str) -> bool {
+    atom expected: str = f"fingerprint {fingerprint_text(source)}"
+    shadow i: int = 0
+    while i + expected.len() <= encoded.len() {
+        if encoded.slice(i, i + expected.len()) == expected { return true }
+        i += 1
+    }
+    return false
+}
