@@ -31,11 +31,12 @@ codegen) are added only with real implementations.
 ## Build and run (stage 0)
 
 From the repository root, with the current compiler as `xphage`,
-pass every module file in dependency order, then the driver,
-then the program to check:
+build the xpcompiler binary from every module file in dependency
+order, then the driver. The built binary checks programs
+(including multi-file programs and `~link`-ed stdlib modules):
 
 ```sh
-xphage bootstrap/compiler/xpcompiler_span/span.xh \
+xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_errors/diagnostics.xh \
        bootstrap/compiler/xpcompiler_data_structures/src/interner.xh \
        bootstrap/compiler/xpcompiler_data_structures/src/fingerprint.xh \
@@ -59,8 +60,9 @@ xphage bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
        bootstrap/compiler/xpcompiler_session/session.xh \
        bootstrap/compiler/xpcompiler_interface/src/passes.xh \
-       bootstrap/compiler/xpcompiler_driver/main.xp0 \
-       examples/02_basics.xp
+       bootstrap/compiler/xpcompiler_driver/main.xp0
+./a.out examples/02_basics.xp
+./a.out library/string/string.xh
 ```
 
 Flags: `--dump-tokens`, `--dump-ast`, `--check` (default).
@@ -76,20 +78,29 @@ Building xpcompiler exercises the standard library the way a
 real compiler does. Gaps found are fixed in the stdlib itself,
 not worked around here: source-position helpers
 (`str_line_at`/`str_col_at`/`str_line_text`), stable hash
-combining (`hash_combine`/`int_hash`) and scope-stack helpers
-(`vec_truncate_to`/`vec_fill_to`) were added this way, on top of
-the existing `Interner`/`Arena`/`BitSet`/`StringBuilder`.
+combining (`hash_combine`/`int_hash`), scope-stack helpers
+(`vec_truncate_to`/`vec_fill_to`) and identifier scanning
+(`str_take_ident`/`str_ident_end`) for the `~link` loader were
+added this way, on top of the existing
+`Interner`/`Arena`/`BitSet`/`StringBuilder`.
 
 ## Current scope, honestly
 
-Lexer, parser, name resolution, HIR lowering, stage-0 type
-checking, lint and MIR basic blocks for the core grammar
-(pulses, forges, blocks, `atom`/`shadow`, `return`/`if`/`while`,
-calls, field access, binary expressions). Constructs outside
-that grammar produce diagnostics, never silent guesses. There is
-no ownership checking or code generation yet, so xpcompiler
-cannot yet compile itself — that is the stage-2 goal, reached
-phase by phase alongside whole-language proof and stdlib maturity.
+Lexer, parser, name resolution, HIR lowering, type checking,
+lint and MIR basic blocks for the full surface grammar the
+examples and stdlib use: generic/declared-only/extern pulses,
+forges/enums, nexus/impl, implicit main, `atom`/`shadow`/`flux`,
+if/elif/else, while, for/range, probe/diverge, closures, spawn
+literals, tuples, index, `::` paths, generic calls, `?`,
+bitwise/shift, numeric suffixes, f-strings, transitive `~link`
+stdlib loading and multi-file programs. Verified: the front-end
+tests pass under stage 0, and xpcompiler checks all shipped
+examples, every stdlib module and its own source clean.
+
+There is no ownership checking or code generation yet, so
+xpcompiler cannot yet compile itself to a binary — that is the
+stage-2 goal. [PARITY.md](PARITY.md) is the scoreboard and the
+phase order to full production parity with the current compiler.
 
 ## References
 
