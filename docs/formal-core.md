@@ -2466,12 +2466,159 @@ are not a language guarantee; here ties keep the
 earlier list entry, the same strict-`<` rule.
 Edit distance is over characters, the C++ table
 over bytes; they agree on ASCII identifiers.
-Callee summaries, place-suffix construction and
-lambda capture regions remain unmechanized.  The
+Place-suffix construction and lambda capture
+regions remain unmechanized (callee summaries are
+the next section).  The
 linkage is a corpus differential over the
 thirty-six shapes, not a refinement proof over all
 programs.  Not a whole-language or Rust-level
 claim; the limitations section stays, no `sorry`.
+
+## Analyser summary ∀-theorem: callee summaries and their fixpoint
+
+The scope layer left callee summaries, place-suffix
+construction and lambda capture regions
+unmechanized.  Of those, summaries are the next
+foundation: the loan and placeholder layers consume
+`return_param_sources` and the storing-callee facts
+as inputs, and lambda capture regions are
+themselves summaries (`lambda_region_summary`, the
+closure-return and stores-via-closure fields) built
+on the pulse summary vocabulary, so mechanizing
+lambda capture first would mechanize a client
+before its interface.  Reading `summaries.cpp`, the
+monotone fragment of `PulseSummary` — the
+parameter-indexed sets and the boolean flags — is a
+pure equation system: each body contributes direct
+facts, each call site propagates callee facts to
+caller facts through the argument mapping, an
+unknown callee contributes conservative facts
+directly, and `compute_summaries` iterates from
+bottom summaries to a fixpoint, widening to unknown
+if its iteration cap is hit while summaries are
+still changing.  That is what the new
+`AnalyserSummary` layer module mechanizes.
+Grounding, ideas in XPhage's own form: Sharir &
+Pnueli, "Two Approaches to Interprocedural Data
+Flow Analysis", in Muchnick & Jones (eds.),
+*Program Flow Analysis: Theory and Applications*,
+Prentice-Hall, 1981 (the functional approach: a
+procedure summarised once as entry-to-exit facts,
+applied at every call site); Cousot & Cousot,
+"Abstract Interpretation: A Unified Lattice Model
+for Static Analysis of Programs by Construction or
+Approximation of Fixpoints", *POPL* 1977 (grow-only
+iteration from bottom reaches the least fixpoint);
+Reps, Horwitz & Sagiv, "Precise Interprocedural
+Dataflow Analysis via Graph Reachability", *POPL*
+1995 (finite distributive subset problems as
+reachability; here each derived fact is witnessed
+by a finite derivation through call sites); Tofte
+& Talpin, "Region Inference in Polymorphic
+Languages", *TOPLAS* 1998, for the region reading
+of the store/return facts, as already cited in
+`summaries.cpp`.
+
+Proved for every program of direct facts and call
+sites: the derived facts are the least closed set
+containing the direct and unknown-call facts and
+closed under propagation (`sumDerives_least`), with
+the fixpoint equation as an exact characterization
+(`sumDerives_iff`), so nothing is derived without a
+finite derivation.  Iteration from the seed facts
+ascends (`mem_sumIter_mono`), is sound at every
+step (`derives_of_mem_sumIter`), finds every
+derived fact at some finite iteration
+(`mem_sumIter_of_derives`), and a stable iteration
+is exactly the fixpoint
+(`sumDerives_iff_mem_of_stable`) — the C++ loop's
+convergence test in equation form.  Derivation is
+monotone in the program (`sumDerives_mono`) and
+independent of declaration order
+(`sumDerives_perm`), which is why a caller may
+precede its callee.  With no direct or unknown-call
+facts nothing is derived however cyclic the call
+graph (`not_derives_of_no_seed`): pure recursion
+summarises to the bottom summary, not to unknown,
+the bottom-start discipline `summaries.cpp`
+comments on.  The propagation rules are read back
+exactly: return sources through the argument
+mapping, applied not copied, so a swapped call
+swaps the source (`propagate_retParam_param`,
+`derives_retParam_chain`), a supplied local is a
+local return source (`propagate_retParam_local`,
+the XP3005 fact), `self` sources through the
+receiver (`propagate_retSelf_receiver`), global and
+unknown sources crossing unchanged, store
+propagation with its escaped companion
+(`propagate_storesParam_param`,
+`escapes_of_stores_propagate`), mutation only
+through a `mut_ref` argument
+(`propagate_mutatesParam_borrow`), allocation
+propagating to the caller, and a known callee's
+`calls_unknown` not propagating because the store
+facts already crossed (`propagate_callsUnknown`).
+An unknown call stores its parameter arguments and
+may forward any borrow argument as its result
+(`derives_stores_of_unknown`,
+`derives_retLocal_of_unknown`), and widening only
+adds the unknown markers (`mem_widenFacts_of_mem`).
+`tests/formal/check_summary_linkage.py` (run by
+`make check-formal`) pins forty generated shapes —
+return sources through one, two and swapped hops,
+conditional either-parameter sources, recursion
+and mutual recursion with and without a base fact,
+a global source, a signature-only callee, a caller
+before its callee, method `self` sources, store
+propagation through chains, a diamond, one branch,
+recursion and mutual recursion, a read-only callee,
+the stored parameter's index, stores into a
+parameter container inside and outside a capsule,
+an unknown closure callee in a capsule, a store
+chain deeper than the iteration cap, mutation
+through a call while a loan is live, placeholder
+flow through a storing callee and a chain of them,
+a moved parameter through a chain, and a double
+borrow through a forwarding pulse — against the
+real C++ analyser, exact codes in order, with a
+flipped-expectation self-test.  The beyond-cap
+shape found a real gap: the fixed iteration cap
+truncated propagation along a caller-first chain
+deeper than the cap, widening covered only the
+summaries changed in the final iteration, and the
+widened markers were not the store facts the
+capsule check reads for a known callee, so a capsule
+escape through the chain head was silently
+accepted.  The cap now exceeds the declaration
+count (the longest possible call chain), widening
+covers every declaration and marks every parameter
+stored and mutated, and the shape is pinned at
+XP3009.
+
+Honest scope: the direct facts of each body and
+the call-site list are inputs — the body walk that
+classifies expressions, type and qualifier
+inference, method/realm/alias resolution of
+callees, and which calls are unknown are the C++
+front half's.  The non-monotone summary fields are
+not modelled: the closure-return, parameter-field,
+self-field and returned-receiver summaries and
+`stores_params_into` / `stores_params_via_closure`
+can replace rather than grow a value during
+iteration and belong with the lambda capture layer;
+`thread_share` and the aggregate region-source
+fields (`return_region_*`) are likewise left out.
+The C++ loop is Gauss-Seidel with an iteration cap
+above the declaration count; the iteration here is
+Jacobi-style and
+uncapped, and the two agree on the least fixpoint
+whenever the C++ loop converges, the cap modelled
+only as widening.  Place-suffix construction and
+lambda capture regions remain unmechanized.  The
+linkage is a corpus differential over the forty
+shapes, not a refinement proof over all programs.
+Not a whole-language or Rust-level claim; the
+limitations section stays, no `sorry`.
 
 ## Parser progress ∀-theorem
 
@@ -3400,6 +3547,14 @@ limitations stays, no `sorry`.
   analyser-join core mechanizes that merge for
   moved/invalidated/places facts in its own form, no
   code copied.
+- Sharir & Pnueli, "Two Approaches to Interprocedural
+  Data Flow Analysis", in Muchnick & Jones (eds.),
+  *Program Flow Analysis: Theory and Applications*,
+  Prentice-Hall, 1981 — the functional approach: a
+  procedure summarised once as entry-to-exit facts and
+  applied at every call site; the analyser-summary core
+  mechanizes that summary vocabulary and its least
+  fixpoint in its own form, no code copied.
 - Sagiv, Reps & Horwitz, "Precise Interprocedural Dataflow
   Analysis via Graph Reachability", *POPL* 1995 —
   copy-constant propagation interpreting `x := y` (and
