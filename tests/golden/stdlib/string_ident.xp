@@ -1,0 +1,14 @@
+~link "string"
+
+// Bootstrap stdlib: identifier scanning for xpcompiler's ~link loader.
+pulse main() -> int {
+    beam str_take_ident("pulse main() -> int", 6)
+    beam str_take_ident("_private9 rest", 0)
+    beam str_take_ident("9lives", 0) == ""
+    beam str_take_ident("abc", 3) == ""
+    beam str_ident_end("forge Todo {", 6)
+    beam str_is_ident_start_byte(95)
+    beam str_is_ident_byte(57)
+    beam str_is_ident_byte(45)
+    return 0
+}
