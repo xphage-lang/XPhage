@@ -2,70 +2,92 @@
 
 `xpcompiler` is XPhage's self-hosted compiler, written in XPhage
 itself. It lives in its own `bootstrap/` folder, separate from the
-current C++ compiler, and follows the structure of `rustc`:
-small single-purpose compiler modules under `compiler/`, a thin
-driver binary, and staged bootstrapping.
+current C++ compiler, and follows the file structure of `rustc`:
+small single-purpose modules under `compiler/xpcompiler_*`, a thin
+driver binary, and staged bootstrapping. See
+[ARCHITECTURE.md](ARCHITECTURE.md) for the full module map,
+pipeline, query system and planned phases.
 
-## Layout (rustc analogue)
+## Modules
 
-| xpcompiler module | rustc analogue | Responsibility |
-| --- | --- | --- |
-| `compiler/xpcompiler_span/` | `rustc_span` | Source spans, line/column |
-| `compiler/xpcompiler_errors/` | `rustc_errors` | Diagnostics as data |
-| `compiler/xpcompiler_lexer/` | `rustc_lexer` | Tokens, hand-written scanner |
-| `compiler/xpcompiler_ast/` | `rustc_ast` | Arena AST |
-| `compiler/xpcompiler_parse/` | `rustc_parse` | Recursive-descent parser |
-| `compiler/xpcompiler_resolve/` | `rustc_resolve` | Name resolution, scopes |
-| `compiler/xpcompiler_session/` | `rustc_session` | Compilation configuration |
-| `compiler/xpcompiler_driver/` | `rustc_driver` | `xpcompiler` binary entry point |
-| `tests/` | `tests/` | Front-end tests |
-
-Planned modules, added only when each phase really works (no
-placeholder modules): `xpcompiler_hir` + `xpcompiler_ast_lowering`,
-`xpcompiler_typeck`, `xpcompiler_ownership` (the borrow-checker
-analogue), `xpcompiler_mir` + transforms, `xpcompiler_metadata`,
-and code generation (`xpcompiler_codegen_llvm`, Lysogen).
+22 modules today: span, errors, data_structures (interner,
+fingerprint), lexer, ast, parse, resolve, hir, ast_lowering,
+middle (types), hir_typeck, lint, mir, const_eval, query_system
+(dep graph, query cache), incremental, metadata, target, abi,
+session, interface, driver. Each maps to its rustc analogue;
+later phases (expand, infer, borrowck/ownership, monomorphize,
+codegen) are added only with real implementations.
 
 ## Bootstrap stages (like rustc)
 
 - **Stage 0** — the current released XPhage compiler (C++). It
   builds xpcompiler from this folder.
-- **Stage 1** — xpcompiler built by stage 0. This is where
-  development and tests run.
+- **Stage 1** — xpcompiler built by stage 0; development and
+  tests run here.
 - **Stage 2** — xpcompiler built by stage 1: the self-hosting
   proof. Stage 2 must compile this same source and pass the same
   tests before xpcompiler can replace the C++ compiler.
 
 ## Build and run (stage 0)
 
-From the repository root, with the current compiler as `xphage`:
+From the repository root, with the current compiler as `xphage`,
+pass every module file in dependency order, then the driver,
+then the program to check:
 
 ```sh
 xphage bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_errors/diagnostics.xh \
+       bootstrap/compiler/xpcompiler_data_structures/src/interner.xh \
+       bootstrap/compiler/xpcompiler_data_structures/src/fingerprint.xh \
        bootstrap/compiler/xpcompiler_lexer/token.xh \
        bootstrap/compiler/xpcompiler_lexer/lexer.xh \
        bootstrap/compiler/xpcompiler_ast/ast.xh \
        bootstrap/compiler/xpcompiler_parse/parser.xh \
        bootstrap/compiler/xpcompiler_resolve/resolve.xh \
+       bootstrap/compiler/xpcompiler_middle/src/ty.xh \
+       bootstrap/compiler/xpcompiler_hir/src/hir.xh \
+       bootstrap/compiler/xpcompiler_ast_lowering/src/lowering.xh \
+       bootstrap/compiler/xpcompiler_hir_typeck/src/typeck.xh \
+       bootstrap/compiler/xpcompiler_lint/src/unused.xh \
+       bootstrap/compiler/xpcompiler_mir/src/mir.xh \
+       bootstrap/compiler/xpcompiler_const_eval/src/eval.xh \
+       bootstrap/compiler/xpcompiler_query_system/src/dep_graph.xh \
+       bootstrap/compiler/xpcompiler_query_system/src/query_cache.xh \
+       bootstrap/compiler/xpcompiler_incremental/src/cache.xh \
+       bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
+       bootstrap/compiler/xpcompiler_target/src/spec.xh \
+       bootstrap/compiler/xpcompiler_abi/src/layout.xh \
        bootstrap/compiler/xpcompiler_session/session.xh \
+       bootstrap/compiler/xpcompiler_interface/src/passes.xh \
        bootstrap/compiler/xpcompiler_driver/main.xp0 \
        examples/02_basics.xp
 ```
 
 Flags: `--dump-tokens`, `--dump-ast`, `--check` (default).
-Exit code 0 means lex + parse + resolve found no diagnostics.
+Diagnostics go to stderr; exit code 0 means the full pipeline
+(lex, parse, resolve, lower, typeck, lint, MIR) found no errors.
 
 Tests use the same file list with `bootstrap/tests/front_end_test.xp0`
 in place of the driver.
 
+## Stdlib feedback loop
+
+Building xpcompiler exercises the standard library the way a
+real compiler does. Gaps found are fixed in the stdlib itself,
+not worked around here: source-position helpers
+(`str_line_at`/`str_col_at`/`str_line_text`), stable hash
+combining (`hash_combine`/`int_hash`) and scope-stack helpers
+(`vec_truncate_to`/`vec_fill_to`) were added this way, on top of
+the existing `Interner`/`Arena`/`BitSet`/`StringBuilder`.
+
 ## Current scope, honestly
 
-Stage-0 seed: lexer, parser and name resolution for the core
-grammar (pulses, forges, blocks, `atom`/`shadow`, `return`/`if`/
-`while`, calls, field access, binary expressions). Constructs
-outside that grammar produce diagnostics, never silent guesses.
-There is no type checking or code generation yet, so xpcompiler
+Lexer, parser, name resolution, HIR lowering, stage-0 type
+checking, lint and MIR basic blocks for the core grammar
+(pulses, forges, blocks, `atom`/`shadow`, `return`/`if`/`while`,
+calls, field access, binary expressions). Constructs outside
+that grammar produce diagnostics, never silent guesses. There is
+no ownership checking or code generation yet, so xpcompiler
 cannot yet compile itself — that is the stage-2 goal, reached
 phase by phase alongside whole-language proof and stdlib maturity.
 
@@ -73,7 +95,5 @@ phase by phase alongside whole-language proof and stdlib maturity.
 
 - Rust Compiler Development Guide, compiler overview:
   https://rustc-dev-guide.rust-lang.org/overview.html
-- rustc bootstrap stages (stage0 builds stage1, stage1 builds
-  stage2) and the `compiler/rustc_*` crate layout, as documented
-  in the rustc-dev-guide. Ideas are implemented in XPhage's own
-  modular style; no Rust code is copied.
+- nightly-rustc crate index (crate names/layout):
+  https://doc.rust-lang.org/1.101.0/nightly-rustc/index.html
