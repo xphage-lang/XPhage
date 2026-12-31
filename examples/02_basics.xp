@@ -1,0 +1,37 @@
+// XPhage example 02 — variables, pulses, control flow
+// Run: xphage examples/02_basics.xp
+//
+// atom   = immutable binding
+// shadow = mutable binding
+// Semicolons are optional.
+
+atom pi: float = 3.14159
+shadow counter: int = 0
+
+pulse factorial(n: int) -> int {
+    if n <= 1 { return 1 }
+    return n * factorial(n - 1)
+}
+
+pulse fibonacci(n: int) -> int {
+    if n <= 1 { return n }
+    shadow a: int = 0
+    shadow b: int = 1
+    for i in 2..n {
+        shadow t: int = a + b
+        a = b
+        b = t
+    }
+    return b
+}
+
+pulse main() -> int {
+    beam f"pi={pi}"
+    beam f"factorial(5)={factorial(5)}"
+    beam f"fibonacci(10)={fibonacci(10)}"
+    while counter < 3 {
+        counter += 1
+    }
+    beam f"counter={counter}"
+    return 0
+}
