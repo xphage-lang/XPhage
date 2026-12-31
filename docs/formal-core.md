@@ -2926,6 +2926,112 @@ over all programs.  Not a whole-language or
 Rust-level claim; the limitations section stays,
 no `sorry`.
 
+## Finally ∀-theorem: vortex/catch/finally completions and XP2079
+
+The `finally` keyword landed after the parser
+statement-form layer, which models the try/catch
+parse shape only.  The new `Finally` layer module
+mechanizes what the compiler does with the clause.
+A block completes in one of eight ways in the model:
+fallthrough, `return`, `break`, `continue`, `?`
+propagation, `yield`, the thrown completion a
+`catch` block handles, and `panic`.  The finally
+block runs on every completion except `panic`,
+which exits the process and does not unwind; a
+catch block (transpiler-only today) runs only on
+the thrown completion and before the finally block,
+and its own completion then goes through the
+finally block.  When the finally block completes
+normally the pending exit is preserved exactly,
+including the return and propagated-error values
+computed before it ran, so mutating the returned
+variable inside it cannot change the result
+(`vortexFinally_preserves`, `vortexFinally_ret_value`).
+An abrupt finally block replaces the pending exit in
+the raw semantics — the Java Language Specification
+§14.20.2 / ECMA-262 §14.15 rule — and XP2079 is the
+scan that makes that case unreachable for every
+transfer except panic inside the finally block
+itself, removing the masking hazard SEI CERT
+ERR04-J warns about by construction instead of by
+style rule.
+
+Names in the finally block resolve in the enclosing
+scope: the model projects the store onto the
+enclosing names at vortex entry, so a try-local
+shadow is invisible, an enclosing mutation made in
+the try block is visible, a finally mutation of an
+enclosing binding persists after the statement, and
+try/finally-local bindings never leak
+(`lookupFin_projectFin_of_not_mem`,
+`vortexFinally_mutation_persists`,
+`vortexFinally_store_names`).  Nested finally blocks
+run innermost first (`vortexFinally_nested_order`).
+The exit-crossing stack is mechanized beside the
+semantics: `return`/`?`/`yield` cross every entered
+finally block, `break`/`continue` only those entered
+inside the target loop, each crossed block exactly
+once, a deeper loop target crossing no more than a
+shallower one, and panic crossing none
+(`mem_crossedFin`, `crossedFin_brk_subset_ret`,
+`crossedFinPanicSafe_panic`).  The capsule
+interleaving of the XIL/Lysogen lowering is the
+event walk: capsules entered inside a vortex exit
+before its finally copy, capsules outside after,
+the finally events are exactly the crossed blocks
+in order, and the capsule exits number exactly the
+depths crossed under the entered-stack nesting
+invariant (`exitEventsFin_finally_ids`,
+`exitEventsFin_capsule_count`).
+
+The XP2079 scan is a first-match tree walk mirroring
+`finally_escaping_transfer`: `return`, `?` and
+`yield` always escape a finally block, `break` and
+`continue` escape only outside a loop nested in the
+finally block itself, a nested pulse/lambda/absorb
+is a boundary, and a nested finally block is left
+to its own check so one bad transfer is reported
+once — while a transfer in a nested vortex try or
+catch block inside the finally block still escapes
+it (`escapingFin_loop_brk`,
+`escapingFin_vortex_finally_shielded`,
+`escapingFin_vortex_try_ret`, `finallyCodesFin`).
+Silence is exact: the scan reports nothing on a
+block exactly when no unshielded transfer occurs in
+it, and deeper loop nesting never creates an escape
+(`finallyCodeFin_silent_iff`,
+`escapingFin_none_mono_depth`).
+
+Honest scope: a block is an abstract store-and-trace
+computation, not the surface statement semantics;
+the thrown completion is the abstract catch-entry
+shape (catch is lowered to a C++ `std::exception`
+handler on the transpiler, XIL/Lysogen do not lower
+it and LLVM rejects it), `yield` is a completion
+kind only (generators are roadmap), and panic is
+process exit with no unwinding.  The token-level
+parse of the `finally` clause is not modelled, and
+neither are the backends' guard/copy lowerings
+beyond the crossing order and interleaving above.
+The layer is tied to the compiler by
+`tests/formal/check_finally_linkage.py` (run by
+`make check-formal`): 28 generated shapes against
+the real C++ analyser's diagnostic codes and 11
+generated programs built and run with the real
+compiler against their exact stdout, with flipped-
+expectation self-tests — a corpus differential in
+the translation-validation spirit (Pnueli, Siegel
+& Singerman, TACAS 1998), not a refinement proof
+over all programs.  Sources: Java Language
+Specification, §14.20.2, "Execution of
+`try-finally` and `try-catch-finally`"; ECMA-262,
+§14.15, "The `try` Statement", and §6.2.4, the
+Completion Record; SEI CERT ERR04-J, "Do not
+complete abruptly from a finally block".  The model
+and proofs are this project's own, no code copied.
+Not a whole-language or Rust-level claim; the
+limitations section stays, no `sorry`.
+
 ## Parser progress ∀-theorem
 
 `parser_progress` states the no-stuck-parser property for
@@ -3302,8 +3408,10 @@ Rust Reference, "Patterns" and "`match` expressions"
 wildcard `_`, enum-variant patterns binding payload
 fields); ECMA-262, §14.15 "The `try` Statement" (a try
 block with an optional catch clause carrying an
-optional binding identifier — `vortex` has no
-`finally`). Not a whole-language claim; the limitations
+optional binding identifier; the `finally` cleanup
+block after it is mechanized semantically in the
+Finally layer, while this layer's fragment is the
+try/catch parse shape). Not a whole-language claim; the limitations
 section stays, no `sorry`.
 
 ## Algo stdlib: KMP failure function and search
@@ -4035,3 +4143,15 @@ limitations stays, no `sorry`.
   generated axis follows that shape with its own
   seeded generator and oracles, no shrinking, no code
   copied.
+- Java Language Specification, §14.20.2, "Execution
+  of `try-finally` and `try-catch-finally`", and
+  ECMA-262, §14.15, "The `try` Statement", with
+  §6.2.4, the Completion Record — abrupt completion
+  and the finally replacement rule; the Finally
+  layer mechanizes the completion semantics with
+  XP2079 removing the replacement case, in its own
+  form, no code copied.
+- SEI CERT ERR04-J, "Do not complete abruptly from
+  a finally block" — the masking hazard an abrupt
+  finally creates; XP2079 rejects it instead of
+  relying on a style rule.
