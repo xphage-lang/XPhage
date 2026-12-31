@@ -1,0 +1,38 @@
+~link "crypt"
+// Next-level crypt: published known-answer vectors (FIPS 202
+// SHA3, RFC 7693 BLAKE2, RFC 5869 HKDF shape, RFC 8018 PBKDF2,
+// RFC 7914 scrypt, RFC 4226 HOTP, RFC 7519 JWT HS256), checked
+// against Python hashlib/hmac as the independent oracle.
+pulse main() {
+    beam hash_sha3_256("abc")
+    beam hash_blake2b512("abc")
+    beam hkdf_sha256("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "000102030405060708090a0b0c", "xphage", 42)
+    beam pbkdf2_sha256("password", "73616c74", 1, 32)
+    beam scrypt_derive("password", "4e61436c", 1024, 8, 16, 64)
+    beam hotp("3132333435363738393031323334353637383930", 0, 6)
+    beam hotp("3132333435363738393031323334353637383930", 1, 6)
+    beam totp("3132333435363738393031323334353637383930", 59, 30, 6)
+    beam totp_verify("3132333435363738393031323334353637383930", "287082", 59, 30, 6, 0)
+    beam totp_verify("3132333435363738393031323334353637383930", "000000", 59, 30, 6, 0)
+    atom key = aes_generate_key()
+    atom iv = aes_generate_iv()
+    atom ct = aes_encrypt_aad("hello aad", key, iv, "ctx-1")
+    beam aes_decrypt_aad(ct, key, iv, "ctx-1")
+    beam aes_decrypt_aad(ct, key, iv, "ctx-2") == ""
+    atom ck = chacha_generate_key()
+    atom cn = chacha_generate_nonce()
+    atom cct = chacha_encrypt("hello chacha", ck, cn, "ctx-1")
+    beam chacha_decrypt(cct, ck, cn, "ctx-1")
+    beam chacha_decrypt(cct, ck, cn, "ctx-2") == ""
+    beam crypt_const_time_eq("abc", "abc")
+    beam crypt_const_time_eq("abc", "abd")
+    beam crypt_const_time_eq("abc", "abcd")
+    atom token = jwt_sign_hs256("{\"sub\":\"123\"}", "secret")
+    beam token
+    beam jwt_verify_hs256(token, "secret")
+    beam jwt_verify_hs256(token, "wrong") == ""
+    atom record = password_hash("correct horse")
+    beam password_verify("correct horse", record)
+    beam password_verify("wrong horse", record)
+    beam password_verify("correct horse", "garbage")
+}
