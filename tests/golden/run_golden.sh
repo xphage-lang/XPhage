@@ -717,6 +717,7 @@ stdin_line [gamma]
 stdin_again 0"
 check_file "algo: merge sort/bounds/quickselect/prefix/heap/union-find/graph/KMP (Python oracle)" "$DIR/stdlib/algo.xp" "$DIR/stdlib/algo.expected"
 check_file "algo2: max-heap/Bellman-Ford/Floyd-Warshall/A*/Kruskal/Prim/SCC (Python oracle)" "$DIR/stdlib/algo2.xp" "$DIR/stdlib/algo2.expected"
+check_file "algo3: components/bipartite/bridges/articulation (brute-force oracle)" "$DIR/stdlib/algo3.xp" "$DIR/stdlib/algo3.expected"
 check_file "csv: RFC 4180 parse/stringify/records + strict errors (Python csv oracle)" "$DIR/stdlib/csv_basic.xp" "$DIR/stdlib/csv_basic.expected"
 check_file "regex Unicode: codepoint matching, \d\w\s tables, \u, \b, byte offsets" "$DIR/stdlib/regex_unicode.xp" "$DIR/stdlib/regex_unicode.expected"
 check_file "regex: NFA matching/captures/classes/flags/replace/split + compile errors (Python re oracle)" "$DIR/stdlib/regex_basic.xp" "$DIR/stdlib/regex_basic.expected"
