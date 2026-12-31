@@ -6,7 +6,9 @@
 // heaps / priority queues, union-find, graph traversal, shortest
 // paths (Dijkstra, Bellman-Ford, Floyd-Warshall, A*), minimum
 // spanning trees (Kruskal, Prim), strongly connected components,
-// and Knuth-Morris-Pratt string search -- ordinary XPhage over the
+// undirected structure (connected components, bipartite
+// colouring, bridges / articulation points), and
+// Knuth-Morris-Pratt string search -- ordinary XPhage over the
 // builtin Vec type, identical on every backend. Design notes and
 // sources: docs/algo-design.md.
 //
@@ -1092,6 +1094,296 @@ pulse graph_scc(adj: ref Vec<Vec<int>>) -> Vec<Vec<int>> {
         comps.push(algo_sort(comp))
     }
     return comps
+}
+
+// ── Undirected structure: components, bipartition, cuts ─────────
+// The functions below read `adj` as an UNDIRECTED graph: an entry
+// w in adj[u] is the edge {u, w} whether or not adj[w] lists u
+// back (listing both directions, the convention elsewhere in this
+// module, is the same single edge). Parallel edges are real: if
+// adj[u] lists w k times and adj[w] lists u k times, that is k
+// parallel edges between u and w (multiplicity is the larger of
+// the two directed counts, so a one-sided listing is one edge).
+// Self-loops never affect components or cuts; they make a graph
+// non-bipartite. Out-of-range neighbours panic by name, as above.
+
+// Edge list of the undirected reading of `adj`: one (u, v) pair
+// per edge, u < v, parallel edges repeated, self-loops dropped.
+// Sorted, so every consumer sees a deterministic edge order and
+// edge ids are stable for a given adjacency list. O(E log E).
+pulse graphx_undirected_edges(adj: ref Vec<Vec<int>>) -> Vec<(int, int)> {
+    // Directed entries normalised to (lo, hi, direction), where
+    // direction 0 means lo listed hi and 1 means hi listed lo.
+    shadow entries: Vec<(int, int, int)> = spawn Vec<(int, int, int)> { }
+    for u in 0..adj.len() {
+        atom nbrs = adj.get(u)
+        for i in 0..nbrs.len() {
+            atom w = nbrs.get(i)
+            graph_check_node(adj.len(), w)
+            if w == u { continue }
+            if u < w {
+                entries.push((u, w, 0))
+            } else {
+                entries.push((w, u, 1))
+            }
+        }
+    }
+    shadow sorted = algo_sort(entries)
+    shadow edges: Vec<(int, int)> = spawn Vec<(int, int)> { }
+    shadow i = 0
+    while i < sorted.len() {
+        atom lo = sorted.get(i).0
+        atom hi = sorted.get(i).1
+        shadow fwd = 0
+        shadow back = 0
+        while i < sorted.len() && sorted.get(i).0 == lo && sorted.get(i).1 == hi {
+            if sorted.get(i).2 == 0 {
+                fwd += 1
+            } else {
+                back += 1
+            }
+            i += 1
+        }
+        shadow mult = fwd
+        if back > mult { mult = back }
+        for k in 0..mult {
+            edges.push((lo, hi))
+        }
+    }
+    return edges
+}
+
+// Undirected adjacency with edge ids: rows[u] holds (neighbour,
+// edge id) for every incident edge, parallel edges as separate
+// entries with distinct ids. The id is what lets the cut analysis
+// tell "the edge I arrived on" from a parallel copy of it, which
+// is exactly the case a naive parent-node check gets wrong.
+pulse graphx_undirected_adj(adj: ref Vec<Vec<int>>) -> Vec<Vec<(int, int)>> {
+    atom edges = graphx_undirected_edges(adj)
+    shadow rows: Vec<Vec<(int, int)>> = spawn Vec<Vec<(int, int)>> { }
+    for i in 0..adj.len() {
+        shadow row: Vec<(int, int)> = spawn Vec<(int, int)> { }
+        rows.push(row)
+    }
+    for eid in 0..edges.len() {
+        atom u = edges.get(eid).0
+        atom v = edges.get(eid).1
+        shadow urow = rows.get(u)
+        urow.push((v, eid))
+        rows.set(u, urow)
+        shadow vrow = rows.get(v)
+        vrow.push((u, eid))
+        rows.set(v, vrow)
+    }
+    return rows
+}
+
+// Connected components of the undirected reading of `adj`. Every
+// node appears in exactly one component (isolated nodes as
+// singletons); members are sorted ascending and components are
+// ordered by their smallest member, so the result is fully
+// deterministic for a given graph. O(V + E log E).
+pulse graph_components(adj: ref Vec<Vec<int>>) -> Vec<Vec<int>> {
+    atom rows = graphx_undirected_adj(adj)
+    shadow seen: Vec<bool> = spawn Vec<bool> { }
+    for i in 0..adj.len() { seen.push(false) }
+    shadow comps: Vec<Vec<int>> = spawn Vec<Vec<int>> { }
+    for s in 0..adj.len() {
+        if seen.get(s) { continue }
+        shadow comp: Vec<int> = spawn Vec<int> { }
+        shadow stack: Vec<int> = spawn Vec<int> { }
+        seen.set(s, true)
+        stack.push(s)
+        while stack.len() > 0 {
+            atom u = stack.pop()
+            comp.push(u)
+            atom nbrs = rows.get(u)
+            for i in 0..nbrs.len() {
+                atom w = nbrs.get(i).0
+                if !seen.get(w) {
+                    seen.set(w, true)
+                    stack.push(w)
+                }
+            }
+        }
+        comps.push(algo_sort(comp))
+    }
+    return comps
+}
+
+// A 2-colouring of the undirected reading of `adj` (one 0/1 per
+// node, adjacent nodes always different), or None iff the graph
+// is not bipartite -- an odd cycle or a self-loop. Each component
+// is coloured from its smallest node with colour 0, so the
+// colouring is deterministic, not just valid. O(V + E log E).
+pulse graph_bipartite_coloring(adj: ref Vec<Vec<int>>) -> Option<Vec<int>> {
+    for u in 0..adj.len() {
+        atom nbrs = adj.get(u)
+        for i in 0..nbrs.len() {
+            if nbrs.get(i) == u { return Option.None }
+        }
+    }
+    atom rows = graphx_undirected_adj(adj)
+    shadow color: Vec<int> = spawn Vec<int> { }
+    for i in 0..adj.len() { color.push(-1) }
+    for s in 0..adj.len() {
+        if color.get(s) != -1 { continue }
+        shadow queue: Vec<int> = spawn Vec<int> { }
+        color.set(s, 0)
+        queue.push(s)
+        shadow head = 0
+        while head < queue.len() {
+            atom u = queue.get(head)
+            head += 1
+            atom nbrs = rows.get(u)
+            for i in 0..nbrs.len() {
+                atom w = nbrs.get(i).0
+                if color.get(w) == -1 {
+                    color.set(w, 1 - color.get(u))
+                    queue.push(w)
+                } else {
+                    if color.get(w) == color.get(u) {
+                        return Option.None
+                    }
+                }
+            }
+        }
+    }
+    return Option.Some(color)
+}
+
+// Bridges and articulation points of the undirected reading of
+// `adj`, found together in one depth-first pass (Tarjan's
+// low-link method; see docs/algo-design.md for sources):
+//   * a bridge is an edge whose removal increases the number of
+//     connected components -- equivalently, an edge on no cycle.
+//     A parallel copy of an edge means neither copy is a bridge.
+//   * an articulation point is a node whose removal (with its
+//     incident edges) increases the component count of what
+//     remains.
+// Bridges come back normalised (u < v) and sorted; articulation
+// points ascending. Disconnected graphs are handled component by
+// component. O(V + E log E).
+forge GraphCuts {
+    bridges: Vec<(int, int)>
+    articulation_points: Vec<int>
+}
+
+pulse graph_cuts(adj: ref Vec<Vec<int>>) -> GraphCuts {
+    atom rows = graphx_undirected_adj(adj)
+    shadow disc: Vec<int> = spawn Vec<int> { }
+    shadow low: Vec<int> = spawn Vec<int> { }
+    shadow is_art: Vec<bool> = spawn Vec<bool> { }
+    for i in 0..adj.len() {
+        disc.push(0)
+        low.push(0)
+        is_art.push(false)
+    }
+    shadow bridges: Vec<(int, int)> = spawn Vec<(int, int)> { }
+    shadow timer = 0
+    for s in 0..adj.len() {
+        if disc.get(s) != 0 { continue }
+        // Explicit DFS stack of frames, parallel arrays:
+        // node, edge arrived on (-1 at a root), next neighbour
+        // index, DFS-tree child count (the root articulation
+        // rule needs it).
+        shadow st_node: Vec<int> = spawn Vec<int> { }
+        shadow st_edge: Vec<int> = spawn Vec<int> { }
+        shadow st_idx: Vec<int> = spawn Vec<int> { }
+        shadow st_children: Vec<int> = spawn Vec<int> { }
+        timer += 1
+        disc.set(s, timer)
+        low.set(s, timer)
+        st_node.push(s)
+        st_edge.push(-1)
+        st_idx.push(0)
+        st_children.push(0)
+        while st_node.len() > 0 {
+            atom top = st_node.len() - 1
+            atom u = st_node.get(top)
+            atom idx = st_idx.get(top)
+            atom nbrs = rows.get(u)
+            if idx < nbrs.len() {
+                st_idx.set(top, idx + 1)
+                atom w = nbrs.get(idx).0
+                atom eid = nbrs.get(idx).1
+                if eid == st_edge.get(top) { continue }
+                if disc.get(w) != 0 {
+                    // Back edge to an ancestor (a parallel copy
+                    // of the arrival edge lands here too, since
+                    // only the arrival edge id was skipped):
+                    // u's subtree can climb to disc[w]. Meeting
+                    // an already-discovered descendant instead
+                    // is harmless -- disc[w] > disc[u] >= low[u],
+                    // so the min does not move.
+                    if disc.get(w) < low.get(u) {
+                        low.set(u, disc.get(w))
+                    }
+                } else {
+                    st_children.set(top, st_children.get(top) + 1)
+                    timer += 1
+                    disc.set(w, timer)
+                    low.set(w, timer)
+                    st_node.push(w)
+                    st_edge.push(eid)
+                    st_idx.push(0)
+                    st_children.push(0)
+                }
+            } else {
+                // Frame finished: propagate low-link to the
+                // parent frame and apply the two cut tests for
+                // the tree edge (parent, u).
+                atom done_edge = st_edge.get(top)
+                atom done_children = st_children.get(top)
+                st_node.pop()
+                st_edge.pop()
+                st_idx.pop()
+                st_children.pop()
+                if done_edge == -1 {
+                    // A DFS root separates its child subtrees
+                    // from each other iff it has at least two.
+                    if done_children >= 2 {
+                        is_art.set(u, true)
+                    }
+                } else {
+                    atom p = st_node.get(st_node.len() - 1)
+                    if low.get(u) < low.get(p) {
+                        low.set(p, low.get(u))
+                    }
+                    if low.get(u) > disc.get(p) {
+                        if p < u {
+                            bridges.push((p, u))
+                        } else {
+                            bridges.push((u, p))
+                        }
+                    }
+                    // The parent is a non-root articulation
+                    // point iff this child's subtree cannot
+                    // reach above it. (A root parent is judged
+                    // by its child count instead.)
+                    if st_edge.get(st_node.len() - 1) != -1 && low.get(u) >= disc.get(p) {
+                        is_art.set(p, true)
+                    }
+                }
+            }
+        }
+    }
+    shadow arts: Vec<int> = spawn Vec<int> { }
+    for u in 0..adj.len() {
+        if is_art.get(u) { arts.push(u) }
+    }
+    shadow out = spawn GraphCuts { bridges: algo_sort(bridges), articulation_points: arts }
+    return out
+}
+
+// Just the bridges of `adj` (see graph_cuts for the contract).
+pulse graph_bridges(adj: ref Vec<Vec<int>>) -> Vec<(int, int)> {
+    return graph_cuts(adj).bridges
+}
+
+// Just the articulation points of `adj` (see graph_cuts).
+pulse graph_articulation_points(adj: ref Vec<Vec<int>>) -> Vec<int> {
+    return graph_cuts(adj).articulation_points
 }
 
 // ── String search (Knuth-Morris-Pratt) ───────────────────────────
