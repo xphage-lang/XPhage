@@ -1,0 +1,23 @@
+// XPhage example 06 — hashing, AEAD, password hashing
+// Run: xphage examples/06_crypt.xp
+//
+// crypt is written in XPhage over OpenSSL's EVP layer, loaded
+// at runtime. Nothing here is hand-rolled cryptography.
+
+~link "crypt"
+
+pulse main() -> int {
+    beam hash_sha256("abc")
+    beam hash_sha3_256("abc")
+
+    atom key = aes_generate_key()
+    atom iv = aes_generate_iv()
+    atom sealed = aes_encrypt_aad("hello aad", key, iv, "ctx-1")
+    beam aes_decrypt_aad(sealed, key, iv, "ctx-1")
+    beam aes_decrypt_aad(sealed, key, iv, "ctx-2") == ""
+
+    atom record = password_hash("correct horse")
+    beam password_verify("correct horse", record)
+    beam password_verify("wrong horse", record)
+    return 0
+}
