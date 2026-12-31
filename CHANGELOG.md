@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Fresh `examples/` (hello, basics, forge/enums, collections,
+  tasks, crypt, agent, JSON) and `samples/` (tri-modular todo,
+  CSV report, bounded agent tool run), all verified against the
+  current compiler by the new `scripts/check_examples.sh`. The
+  `agent` stdlib module is now registered for `~link "agent"`
+  resolution (it shipped unregistered, so no program could link
+  it).
+
+### Removed
+
+- The pre-v0.1.0 stub files in `examples/` and `samples/`
+  (`phase*_*.xp0`, `streamx_core.xp0`, `titan_os_core.xp0`,
+  `ai_core.xp0`, the fantasy `.xui` dashboards, and friends):
+  they used syntax the compiler never accepted and described
+  features that do not exist.
+
 - `algo` undirected graph structure: `graph_components`
   (deterministic component order), `graph_bipartite_coloring`
   (`Option.None` on an odd cycle or self-loop), and
