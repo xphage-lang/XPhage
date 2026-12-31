@@ -467,7 +467,7 @@ jobs:
           arch: x86_64
           usesh: true
           prepare: |
-            pkg install -y gmake bash
+            for i in 1 2 3; do pkg install -y gmake bash && break || sleep 20; done
           run: |
             sh scripts/bsd-smoke.sh
             sh scripts/package_release.sh \
@@ -499,7 +499,7 @@ jobs:
           arch: x86_64
           usesh: true
           prepare: |
-            pkg_add gmake bash 'openssl--%3.5'
+            for i in 1 2 3; do pkg_add gmake bash 'openssl--%3.5' && break || sleep 20; done
           run: |
             sh scripts/bsd-smoke.sh
             sh scripts/package_release.sh \
@@ -531,7 +531,7 @@ jobs:
           arch: x86_64
           usesh: true
           prepare: |
-            /usr/sbin/pkg_add gmake bash
+            for i in 1 2 3; do /usr/sbin/pkg_add gmake bash && break || sleep 20; done
           run: |
             sh scripts/bsd-smoke.sh
             sh scripts/package_release.sh \
@@ -605,7 +605,7 @@ jobs:
           arch: aarch64
           usesh: true
           prepare: |
-            pkg install -y gmake bash
+            for i in 1 2 3; do pkg install -y gmake bash && break || sleep 20; done
           run: |
             sh scripts/bsd-smoke.sh
             sh scripts/package_release.sh \
@@ -637,7 +637,7 @@ jobs:
           arch: aarch64
           usesh: true
           prepare: |
-            pkg_add gmake bash 'openssl--%3.5'
+            for i in 1 2 3; do pkg_add gmake bash 'openssl--%3.5' && break || sleep 20; done
           run: |
             sh scripts/bsd-smoke.sh
             sh scripts/package_release.sh \
@@ -669,7 +669,7 @@ jobs:
           arch: aarch64
           usesh: true
           prepare: |
-            /usr/sbin/pkg_add gmake bash
+            for i in 1 2 3; do /usr/sbin/pkg_add gmake bash && break || sleep 20; done
           run: |
             sh scripts/bsd-smoke.sh
             sh scripts/package_release.sh \
