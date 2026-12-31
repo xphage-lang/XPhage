@@ -1,0 +1,20 @@
+// Todo execution layer (.xp0) — drives the logic in todo.xh.
+// Run: xphage samples/todo/todo.xh samples/todo/main.xp0
+
+pulse main() -> int {
+    shadow items: Vec<TodoItem> = spawn Vec<TodoItem> {}
+    items.push(make_todo("Buy milk", 1))
+    items.push(make_todo("Write code", 2))
+    items.push(make_todo("Ship release", 3))
+
+    shadow i: int = 0
+    while i < items.len() {
+        beam f"added: {items.get(i).title}"
+        i += 1
+    }
+
+    items.set(0, mark_done(items.get(0)))
+    beam f"done: {items.get(0).title}"
+    beam f"open={count_open(items)}"
+    return 0
+}
