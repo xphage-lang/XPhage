@@ -2163,10 +2163,14 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
         }
     }
     bool converged = false;
-    std::set<std::string> last_changed;
-    for (int iter = 0; iter < 100; iter++) {
+    // The cap must exceed the longest call chain: in
+    // caller-first declaration order propagation advances
+    // one hop per iteration, so a fixed cap silently
+    // truncated summaries of chains deeper than it.
+    const int iter_cap =
+        std::max(100, (int)decls.size() + 2);
+    for (int iter = 0; iter < iter_cap; iter++) {
         bool changed = false;
-        last_changed.clear();
         for (size_t di = 0; di < decls.size(); di++) {
             auto& decl = decls[di];
             PulseSummary next = compute_one(decl);
@@ -2175,7 +2179,6 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
                 !lys_summary_equal(it->second, next)) {
                 pulse_summaries_[decl.key] = next;
                 changed = true;
-                last_changed.insert(decl.key);
             }
             if (!decl.alias_key.empty() &&
                 decl.alias_key != decl.key &&
@@ -2211,13 +2214,32 @@ void SemanticAnalyzer::compute_summaries(const Program& prog) {
     }
     if (!converged) {
         // Widening: a signature still growing at the bound is
-        // not trusted as precise; name it unknown.
+        // not trusted as precise; name it unknown.  Every
+        // declaration is widened, not only those changed in
+        // the final iteration: a caller of a still-growing
+        // callee may itself be several hops from the change
+        // (a caller-first chain deeper than the cap), and
+        // widening only the last-changed summaries left such
+        // a caller precise-looking and silently trusted.
         for (auto& decl : decls) {
-            if (!last_changed.count(decl.key)) continue;
             auto widen = [](PulseSummary& sum) {
                 sum.return_region_unknown = true;
                 sum.calls_unknown = true;
                 if (sum.returns_borrow) sum.return_unknown = true;
+                // The capsule and loan checks read the store
+                // and mutate sets, not calls_unknown, for a
+                // known callee: a widened summary must say
+                // it may store and mutate every parameter
+                // (and self), or the escape it was widened
+                // for is still silently trusted.
+                for (size_t pi = 0;
+                     pi < sum.param_types.size(); pi++) {
+                    sum.stores_params.insert((int)pi);
+                    sum.escapes_params.insert((int)pi);
+                    sum.mutates_params.insert((int)pi);
+                }
+                sum.stores_self = true;
+                sum.mutates_self = true;
             };
             auto it = pulse_summaries_.find(decl.key);
             if (it != pulse_summaries_.end()) widen(it->second);
