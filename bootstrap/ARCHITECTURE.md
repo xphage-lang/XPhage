@@ -49,7 +49,7 @@ source
 | `xpcompiler_mir` | `rustc_middle::mir` | blocks, terminators, locals |
 | `xpcompiler_mir_build` | `rustc_mir_build` | structured flow -> CFG |
 | `xpcompiler_mir_dataflow` | `rustc_mir_dataflow` | reachability, liveness |
-| `xpcompiler_codegen_xil` | `rustc_codegen_*` | MIR -> goto C++, scalar subset |
+| `xpcompiler_codegen_xil` | `rustc_codegen_*` | MIR -> goto C++, scalar + forge/enum/probe subset |
 | `xpcompiler_const_eval` | `rustc_const_eval` | integer folding |
 | `xpcompiler_query_system` | `rustc_query_system` | dep graph, query cache |
 | `xpcompiler_incremental` | `rustc_incremental` | result cache, replay on hit |
