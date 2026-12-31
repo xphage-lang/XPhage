@@ -1,0 +1,35 @@
+// xpcompiler_middle/ty -- type representation (rustc_middle::ty).
+// Stage-0 types are small codes; composite types (Vec<T>, forge,
+// generics) join as arena entries when type checking grows.
+
+atom TY_UNKNOWN: int = 0
+atom TY_INT: int = 1
+atom TY_FLOAT: int = 2
+atom TY_STR: int = 3
+atom TY_BOOL: int = 4
+atom TY_VOID: int = 5
+atom TY_CHAR: int = 6
+
+pulse ty_from_name(name: str) -> int {
+    if name == "int" || name == "i64" || name == "i32" || name == "u64" || name == "u32" { return TY_INT }
+    if name == "float" || name == "f64" || name == "f32" { return TY_FLOAT }
+    if name == "str" { return TY_STR }
+    if name == "bool" { return TY_BOOL }
+    if name == "char" { return TY_CHAR }
+    if name == "" || name == "void" { return TY_VOID }
+    return TY_UNKNOWN
+}
+
+pulse ty_name(ty: int) -> str {
+    if ty == 1 { return "int" }
+    if ty == 2 { return "float" }
+    if ty == 3 { return "str" }
+    if ty == 4 { return "bool" }
+    if ty == 5 { return "void" }
+    if ty == 6 { return "char" }
+    return "unknown"
+}
+
+pulse ty_is_numeric(ty: int) -> bool {
+    return ty == TY_INT || ty == TY_FLOAT
+}
