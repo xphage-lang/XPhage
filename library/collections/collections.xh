@@ -772,3 +772,178 @@ pulse set_each<T>(s: ref Set<T>, f: pulse(T) -> void) {
         f(xs.get(i))
     }
 }
+
+// ── Bootstrap structures ─────────────────────────────────────────
+// The three shapes a self-hosted compiler reaches for constantly:
+// a dense bitset (liveness/reachability), a string interner
+// (symbols as small ints), and an index arena (AST/IR nodes owned
+// by one Vec, referenced by index instead of by pointer).
+
+// Dense bitset over [0, bits). Words are u64; out-of-range writes
+// report false and change nothing, reads report false.
+forge BitSet {
+    words: Vec<u64>
+    bits: int = 0
+}
+
+pulse bs_new(bits: int) -> BitSet {
+    shadow words: Vec<u64> = spawn Vec<u64> { }
+    shadow n = 0
+    if bits > 0 { n = (bits + 63) / 64 }
+    shadow i = 0
+    while i < n {
+        words.push(0u64)
+        i = i + 1
+    }
+    shadow size = bits
+    if size < 0 { size = 0 }
+    return spawn BitSet { words: words, bits: size }
+}
+
+pulse bs_len(s: ref BitSet) -> int { return s.bits }
+
+pulse bs_set(s: mut_ref BitSet, i: int) -> bool {
+    if i < 0 || i >= s.bits { return false }
+    atom w = i / 64
+    s.words.set(w, s.words.get(w) | (1u64 << cast(i % 64, u64)))
+    return true
+}
+
+pulse bs_clear(s: mut_ref BitSet, i: int) -> bool {
+    if i < 0 || i >= s.bits { return false }
+    atom w = i / 64
+    s.words.set(w, s.words.get(w) & ~(1u64 << cast(i % 64, u64)))
+    return true
+}
+
+pulse bs_test(s: ref BitSet, i: int) -> bool {
+    if i < 0 || i >= s.bits { return false }
+    return (s.words.get(i / 64) & (1u64 << cast(i % 64, u64))) != 0u64
+}
+
+pulse bs_count(s: ref BitSet) -> int {
+    shadow total = 0
+    shadow i = 0
+    while i < s.bits {
+        if bs_test(s, i) { total = total + 1 }
+        i = i + 1
+    }
+    return total
+}
+
+pulse bs_is_empty(s: ref BitSet) -> bool { return bs_count(s) == 0 }
+
+// Set algebra. The result spans the wider input; bits beyond the
+// narrower input count as clear there.
+pulse bs_union(a: ref BitSet, b: ref BitSet) -> BitSet {
+    shadow size = a.bits
+    if b.bits > size { size = b.bits }
+    shadow out = bs_new(size)
+    shadow i = 0
+    while i < size {
+        if bs_test(a, i) || bs_test(b, i) { bs_set(out, i) }
+        i = i + 1
+    }
+    return out
+}
+
+pulse bs_intersect(a: ref BitSet, b: ref BitSet) -> BitSet {
+    shadow size = a.bits
+    if b.bits > size { size = b.bits }
+    shadow out = bs_new(size)
+    shadow i = 0
+    while i < size {
+        if bs_test(a, i) && bs_test(b, i) { bs_set(out, i) }
+        i = i + 1
+    }
+    return out
+}
+
+pulse bs_diff(a: ref BitSet, b: ref BitSet) -> BitSet {
+    shadow out = bs_new(a.bits)
+    shadow i = 0
+    while i < a.bits {
+        if bs_test(a, i) && bs_test(b, i) == false { bs_set(out, i) }
+        i = i + 1
+    }
+    return out
+}
+
+// Every set index, ascending -- the iteration form analyses print
+// and diff.
+pulse bs_indices(s: ref BitSet) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> { }
+    shadow i = 0
+    while i < s.bits {
+        if bs_test(s, i) { out.push(i) }
+        i = i + 1
+    }
+    return out
+}
+
+// String interner: each distinct string gets a dense id in first-
+// seen order; id -> string is the names Vec. Symbol tables compare
+// ints, never strings, after this point.
+forge Interner {
+    ids: Map<str, int>
+    names: Vec<str>
+}
+
+pulse intern_new() -> Interner {
+    shadow ids: Map<str, int> = spawn Map<str, int> { }
+    shadow names: Vec<str> = spawn Vec<str> { }
+    return spawn Interner { ids: ids, names: names }
+}
+
+// The id for `name`, interning it first when unseen.
+pulse intern_id(t: mut_ref Interner, name: str) -> int {
+    if t.ids.has(name) { return t.ids.get(name) }
+    atom id = t.names.len()
+    t.ids.set(name, id)
+    t.names.push(name)
+    return id
+}
+
+// The id for `name` without interning: None when unseen.
+pulse intern_lookup(t: ref Interner, name: str) -> Option<int> {
+    if t.ids.has(name) { return Option.Some(t.ids.get(name)) }
+    return Option.None
+}
+
+pulse intern_name(t: ref Interner, id: int) -> Option<str> {
+    if id < 0 || id >= t.names.len() { return Option.None }
+    return Option.Some(t.names.get(id))
+}
+
+pulse intern_len(t: ref Interner) -> int { return t.names.len() }
+
+// Index arena: one Vec owns every node; handles are plain indices,
+// so a node can reference siblings/children without ownership
+// cycles. Construct with spawn Arena<T> { items: spawn Vec<T> { } }.
+forge Arena<T> {
+    items: Vec<T>
+}
+
+// Append `item`; returns its index (stable for the arena's life --
+// items are never removed or moved).
+pulse arena_push<T>(a: mut_ref Arena<T>, item: T) -> int {
+    atom id = a.items.len()
+    a.items.push(item)
+    return id
+}
+
+pulse arena_get<T>(a: ref Arena<T>, id: int) -> Option<T> {
+    if id < 0 || id >= a.items.len() { return Option.None }
+    return Option.Some(a.items.get(id))
+}
+
+// Replace the item at `id`; false (and no change) out of range.
+pulse arena_set<T>(a: mut_ref Arena<T>, id: int, item: T) -> bool {
+    if id < 0 || id >= a.items.len() { return false }
+    a.items.set(id, item)
+    return true
+}
+
+pulse arena_len<T>(a: ref Arena<T>) -> int { return a.items.len() }
+
+pulse arena_is_empty<T>(a: ref Arena<T>) -> bool { return a.items.len() == 0 }
