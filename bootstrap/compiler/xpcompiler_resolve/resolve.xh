@@ -1,0 +1,73 @@
+// xpcompiler_resolve -- name resolution (rustc_resolve analogue).
+// Stage-0 scope: pulse/forge names at module level, params and
+// atom/shadow locals in nested blocks. An unresolved identifier
+// is XP2001, matching the current compiler's diagnostic code.
+
+pulse resolve_is_builtin(name: str) -> bool {
+    if name == "beam" || name == "panic" || name == "cast" { return true }
+    if name == "Vec" || name == "Map" || name == "Set" { return true }
+    if name == "Option" || name == "Result" || name == "spawn" { return true }
+    return false
+}
+
+pulse resolve_known(names: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return true }
+        i += 1
+    }
+    return resolve_is_builtin(name)
+}
+
+pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE {
+        atom mark: int = names.len()
+        resolve_walk(nodes, node.a, names, diags)
+        resolve_walk(nodes, node.b, names, diags)
+        while names.len() > mark { names.pop() }
+        resolve_walk(nodes, node.c, names, diags)
+        return 1
+    }
+    if node.kind == ND_PARAM || node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        resolve_walk(nodes, node.a, names, diags)
+        names.push(node.text)
+        resolve_walk(nodes, node.c, names, diags)
+        return 1
+    }
+    if node.kind == ND_BLOCK {
+        atom mark: int = names.len()
+        resolve_walk(nodes, node.a, names, diags)
+        while names.len() > mark { names.pop() }
+        resolve_walk(nodes, node.c, names, diags)
+        return 1
+    }
+    if node.kind == ND_IDENT && node.aux != "link" {
+        if !resolve_known(names, node.text) {
+            diag_emit(diags, "XP2001", f"unresolved name `{node.text}`", node.lo, node.hi)
+        }
+    }
+    resolve_walk(nodes, node.a, names, diags)
+    resolve_walk(nodes, node.b, names, diags)
+    resolve_walk(nodes, node.c, names, diags)
+    return 1
+}
+
+// Resolve a parsed module; returns diagnostics added.
+pulse resolve_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    shadow names: Vec<str> = spawn Vec<str> {}
+    atom before: int = diags.len()
+    if module >= 0 {
+        shadow item: int = nodes.get(module).a
+        while item >= 0 {
+            atom node = nodes.get(item)
+            if node.kind == ND_PULSE || node.kind == ND_FORGE {
+                names.push(node.text)
+            }
+            item = node.c
+        }
+        resolve_walk(nodes, nodes.get(module).a, names, diags)
+    }
+    return diags.len() - before
+}
