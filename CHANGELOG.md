@@ -23,6 +23,8 @@ of the release notes, not an afterthought.
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-31
+
 ### Added
 
 - Formal core: analyser placeholder ∀-theorem — a
