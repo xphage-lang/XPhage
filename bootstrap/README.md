@@ -121,9 +121,11 @@ XP2022, XP2023, XP2050, XP2057-XP2060, XP2065, XP2078),
 ownership checking (XP3001-XP3008, stage-0 codes/messages),
 lint, a real MIR CFG (blocks, terminators, locals;
 reachability + liveness dataflow) and XIL code generation
-for the scalar/str/bool/float subset (pulses, locals,
-if/while/for-range, calls, beam, f-strings; anything else
-fails loudly by name) for the full surface grammar the
+for the scalar/str/bool/float subset plus non-generic
+forge/enum/probe (pulses, locals, if/while/for-range, calls,
+beam, f-strings, spawn literals, variant construction,
+probe/diverge bindings; anything else fails loudly by
+name) for the full surface grammar the
 examples and stdlib use: generic/declared-only/extern pulses,
 forges/enums, nexus/impl, implicit main, `atom`/`shadow`/`flux`,
 if/elif/else, while, for/range, probe/diverge, closures, spawn
@@ -137,12 +139,13 @@ Declarations are collected from the module being checked, so a
 return unknown and a bound against a linked nexus is deferred
 unless an impl in the checked module satisfies it.
 
-Code generation covers the scalar subset above -- examples
-01/02 compile through `--emit=xil` + a C++ compiler to
-binaries whose output matches stage 0 exactly -- but
-xpcompiler cannot yet compile itself to a binary: that is
-the stage-2 goal, gated on container/forge/enum/closure
-codegen and driver parity. [PARITY.md](PARITY.md) is the scoreboard and the
+Code generation covers the subset above -- examples 01/02
+and forge/enum/probe programs compile through `--emit=xil` +
+a C++ compiler to binaries whose output matches stage 0
+exactly -- but xpcompiler cannot yet compile itself to a
+binary: that is the stage-2 goal, gated on container/
+generic/closure/`~link` codegen and driver parity.
+[PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 
 ## References
