@@ -8,18 +8,76 @@
 ~link "string"
 ~link "collections"
 
-pulse main() -> int {
-    atom args: Vec<str> = os_args()
-    atom session: Session = session_from_args(args)
-    if session.input == "" {
-        beam "usage: xpcompiler [--dump-tokens] [--dump-ast] <file.xp>"
-        return 2
+// ---- ~link loading -------------------------------------------------
+// A linked stdlib module exports its top-level pulse/forge/enum/
+// nexus names. The driver reads library/<name>/<name>.xh (and the
+// ../library form, for running inside a subfolder), collects those
+// names, and follows nested ~link lines transitively -- the same
+// modules the stage-0 compiler would link, never a hardcoded list.
+
+pulse driver_collect_names(source: str, names: mut_ref Vec<str>, links: mut_ref Vec<str>) -> int {
+    atom lines: Vec<str> = str_split_lines(source)
+    shadow i: int = 0
+    while i < lines.len() {
+        atom line: str = str_trim(lines.get(i))
+        if str_starts_with(line, "~link") {
+            atom open: int = str_find(line, "\"")
+            if open >= 0 {
+                atom close: int = str_find_from(line, "\"", open + 1)
+                if close > open { links.push(line.slice(open + 1, close)) }
+            }
+        }
+        shadow kw_len: int = 0
+        if str_starts_with(line, "pulse ") { kw_len = 6 }
+        if str_starts_with(line, "forge ") { kw_len = 6 }
+        if str_starts_with(line, "enum ") { kw_len = 5 }
+        if str_starts_with(line, "nexus ") { kw_len = 6 }
+        if str_starts_with(line, "atom ") { kw_len = 5 }
+        if str_starts_with(line, "shadow ") { kw_len = 7 }
+        if str_starts_with(line, "flux ") { kw_len = 5 }
+        if kw_len > 0 {
+            atom name: str = str_take_ident(line, kw_len)
+            if name != "" { names.push(name) }
+        }
+        i += 1
     }
+    return names.len()
+}
+
+pulse driver_load_links(source: str, names: mut_ref Vec<str>) -> int {
+    shadow queue: Vec<str> = spawn Vec<str> {}
+    shadow seen: Vec<str> = spawn Vec<str> {}
+    driver_collect_names(source, names, queue)
+    shadow qi: int = 0
+    while qi < queue.len() {
+        atom lib: str = queue.get(qi)
+        qi += 1
+        if vec_contains(seen, lib) { continue }
+        seen.push(lib)
+        shadow text: str = ""
+        probe io_read(f"library/{lib}/{lib}.xh") {
+            diverge Result.Ok(t) -> { text = t }
+            diverge Result.Err(e) -> { text = "" }
+        }
+        if text == "" {
+            probe io_read(f"../library/{lib}/{lib}.xh") {
+                diverge Result.Ok(t) -> { text = t }
+                diverge Result.Err(e) -> { text = "" }
+            }
+        }
+        if text != "" {
+            driver_collect_names(text, names, queue)
+        }
+    }
+    return names.len()
+}
+
+pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) -> int {
     shadow source: str = ""
-    probe io_read(session.input) {
+    probe io_read(path) {
         diverge Result.Ok(text) -> { source = text }
         diverge Result.Err(e) -> {
-            beam f"xpcompiler: cannot read {session.input}: {e.message}"
+            beam f"xpcompiler: cannot read {path}: {e.message}"
             return 2
         }
     }
@@ -28,7 +86,7 @@ pulse main() -> int {
     shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
     shadow blocks: Vec<MirBlock> = spawn Vec<MirBlock> {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
-    atom summary: CompileSummary = run_compiler(source, toks, nodes, hir, blocks, diags)
+    atom summary: CompileSummary = run_compiler_with_libs(source, lib_names, toks, nodes, hir, blocks, diags)
     if session.dump_tokens {
         shadow i: int = 0
         while i < toks.len() {
@@ -40,12 +98,47 @@ pulse main() -> int {
     if session.dump_ast {
         ast_dump(nodes, summary.module, 0)
     }
+    shadow errors: int = 0
     shadow i: int = 0
     while i < diags.len() {
-        eprint(f"{diag_render(source, session.input, diags.get(i))}\n")
+        atom diag = diags.get(i)
+        eprint(f"{diag_render(source, path, diag)}\n")
+        // XP4xxx are lint warnings; they never fail the build.
+        if !str_starts_with(diag.code, "XP4") { errors += 1 }
         i += 1
     }
-    if diags.len() > 0 { return 1 }
-    beam f"xpcompiler: {session.input} ok ({toks.len()} tokens, {nodes.len()} ast nodes, {hir.len()} hir nodes, {summary.mir_blocks} mir blocks)"
+    if errors > 0 { return 1 }
+    beam f"xpcompiler: {path} ok ({toks.len()} tokens, {nodes.len()} ast nodes, {hir.len()} hir nodes, {summary.mir_blocks} mir blocks)"
     return 0
+}
+
+pulse main() -> int {
+    atom args: Vec<str> = os_args()
+    atom session: Session = session_from_args(args)
+    if session.input == "" {
+        beam "usage: xpcompiler [--dump-tokens] [--dump-ast] <file.xp> [more files...]"
+        return 2
+    }
+    // Names from every input file are visible to every other input
+    // file (one program, several files -- as stage-0 compiles it),
+    // plus the ~link-ed stdlib names.
+    shadow lib_names: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < session.inputs.len() {
+        shadow text: str = ""
+        probe io_read(session.inputs.get(i)) {
+            diverge Result.Ok(t) -> { text = t }
+            diverge Result.Err(e) -> { text = "" }
+        }
+        if text != "" { driver_load_links(text, lib_names) }
+        i += 1
+    }
+    shadow worst: int = 0
+    i = 0
+    while i < session.inputs.len() {
+        atom code: int = driver_check_file(session.inputs.get(i), lib_names, session)
+        if code > worst { worst = code }
+        i += 1
+    }
+    return worst
 }
