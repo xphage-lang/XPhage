@@ -35,6 +35,16 @@ of the release notes, not an afterthought.
   checks all of it against a brute-force Python oracle
   (edge/node removal) on transpiler, XIL and LLVM.
 
+- Networking + crypto next level (docs/net-crypt-next-level.md):
+  crypt gains SHA3/BLAKE2 digests, HMAC-SHA512, AES-256-GCM and
+  ChaCha20-Poly1305 AEAD with AAD, HKDF-SHA256, PBKDF2, scrypt
+  password records (`password_hash`/`password_verify`),
+  constant-time compare, HOTP/TOTP and JWT HS256; net gains
+  TCP_NODELAY/keepalive options, URL/form/multipart encoding,
+  auth header builders, exponential-backoff GET retry honouring
+  Retry-After, token-bucket rate limiter, circuit breaker and
+  Server-Sent Events parse/format/send. Golden tests use
+  published known-answer vectors.
 - `wasm64-wasi` (memory64) target support in the compiler:
   `--backend=llvm --target=wasm64-wasi` codegen/object emission,
   width-matched runtime-archive lookup (`libxprt-wasm64.a`, never
