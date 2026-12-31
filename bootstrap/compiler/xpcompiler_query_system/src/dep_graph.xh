@@ -1,0 +1,36 @@
+// xpcompiler_query_system/dep_graph -- dependency graph.
+// Each query invocation is a node; edges record what it read.
+// Red/green marking (rustc's incremental algorithm) starts here:
+// a node is green when every dependency is unchanged.
+
+forge DepGraph {
+    names: Vec<str> = spawn Vec<str> {}
+    edge_from: Vec<int> = spawn Vec<int> {}
+    edge_to: Vec<int> = spawn Vec<int> {}
+}
+
+pulse dep_node(graph: mut_ref DepGraph, name: str) -> int {
+    shadow i: int = 0
+    while i < graph.names.len() {
+        if graph.names.get(i) == name { return i }
+        i += 1
+    }
+    graph.names.push(name)
+    return graph.names.len() - 1
+}
+
+pulse dep_edge(graph: mut_ref DepGraph, from_node: int, to_node: int) -> int {
+    graph.edge_from.push(from_node)
+    graph.edge_to.push(to_node)
+    return graph.edge_from.len()
+}
+
+pulse dep_count(graph: ref DepGraph, node: int) -> int {
+    shadow count: int = 0
+    shadow i: int = 0
+    while i < graph.edge_from.len() {
+        if graph.edge_from.get(i) == node { count += 1 }
+        i += 1
+    }
+    return count
+}
