@@ -1,0 +1,156 @@
+~link "bytes"
+~link "collections"
+~link "agent"
+
+// Bootstrap stdlib: binary encoding (bytes), BitSet/Interner/Arena
+// (collections), and the agent module resolving through ~link.
+// Expected output computed by a Python oracle (binascii.crc32,
+// FNV-1a, LEB128) -- see bytes_bootstrap.expected.
+
+pulse opt_int(o: Option<int>) -> int {
+    probe o {
+        diverge Option.Some(v) -> { return v }
+        diverge Option.None -> { return -999 }
+    }
+    return -999
+}
+
+pulse opt_byte(o: Option<u8>) -> int {
+    probe o {
+        diverge Option.Some(v) -> { return cast(v, int) }
+        diverge Option.None -> { return -999 }
+    }
+    return -999
+}
+
+pulse opt_u64(o: Option<u64>) -> u64 {
+    probe o {
+        diverge Option.Some(v) -> { return v }
+        diverge Option.None -> { return 999999u64 }
+    }
+    return 999999u64
+}
+
+pulse opt_str(o: Option<str>) -> str {
+    probe o {
+        diverge Option.Some(v) -> { return v }
+        diverge Option.None -> { return "<none>" }
+    }
+    return "<none>"
+}
+
+pulse hex_of(data: str) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < data.len() {
+        atom b = cast(data.byte_at(i), int)
+        out = out + str_slice("0123456789abcdef", b / 16, b / 16 + 1)
+        out = out + str_slice("0123456789abcdef", b % 16, b % 16 + 1)
+        i = i + 1
+    }
+    return out
+}
+
+pulse main() -> int {
+    // Writer: endian fields, masking, alignment.
+    shadow b = bb_new()
+    bb_push_u8(b, 65u8)
+    bb_push_u16_le(b, 4660)
+    bb_push_u16_be(b, 4660)
+    bb_push_u32_le(b, 305419896)
+    bb_push_u64_be(b, 72623859790382856u64)
+    bb_push_u16_le(b, 74565)
+    beam f"w1 len={bb_len(b)} hex={hex_of(bb_build(b))}"
+    shadow b2 = bb_new()
+    bb_push_bytes(b2, "abc")
+    atom pad = bb_align(b2, 8)
+    beam f"w2 pad={pad} len={bb_len(b2)} align0={bb_align(b2, 1)}"
+
+    // Varints + zigzag + length-prefixed framing, round-tripped.
+    shadow b3 = bb_new()
+    bb_push_varint_u64(b3, 0u64)
+    bb_push_varint_u64(b3, 300u64)
+    bb_push_varint_u64(b3, 18446744073709551615u64)
+    bb_push_varint_i64(b3, -1)
+    bb_push_varint_i64(b3, -64)
+    bb_push_varint_i64(b3, 63)
+    bb_push_len_prefixed(b3, "main")
+    bb_push_len_prefixed(b3, "")
+    beam f"w3 hex={hex_of(bb_build(b3))}"
+    shadow r = br_new(bb_build(b3))
+    beam f"r3 {opt_u64(br_read_varint_u64(r))} {opt_u64(br_read_varint_u64(r))} {opt_u64(br_read_varint_u64(r))}"
+    beam f"r3i {opt_int(br_read_varint_i64(r))} {opt_int(br_read_varint_i64(r))} {opt_int(br_read_varint_i64(r))}"
+    beam f"r3s {opt_str(br_read_len_prefixed(r))} [{opt_str(br_read_len_prefixed(r))}] end={br_at_end(r)} rem={br_remaining(r)}"
+
+    // Reader: endian fields back out, failure atomicity.
+    shadow r2 = br_new(bb_build(b))
+    beam f"r1 {opt_byte(br_read_u8(r2))} {opt_int(br_read_u16_le(r2))} {opt_int(br_read_u16_be(r2))} {opt_int(br_read_u32_le(r2))} {opt_u64(br_read_u64_be(r2))} {opt_int(br_read_u16_le(r2))}"
+    shadow r3 = br_new("ab")
+    atom before = br_pos(r3)
+    beam f"r-short none={opt_int(br_read_u32_le(r3))} pos={br_pos(r3) - before} peek={opt_byte(br_read_u8(r3))}"
+    shadow r4 = br_new(str_from_byte(255) + str_from_byte(255) + str_from_byte(255) + str_from_byte(255) + str_from_byte(255) + str_from_byte(255) + str_from_byte(255) + str_from_byte(255) + str_from_byte(255) + str_from_byte(127))
+    beam f"r-overflow none={opt_u64(br_read_varint_u64(r4))} pos={br_pos(r4)}"
+    shadow r5 = br_new(str_from_byte(5) + "ab")
+    beam f"r-frame none={opt_str(br_read_len_prefixed(r5))} pos={br_pos(r5)}"
+
+    // Checksums (Python oracle values).
+    atom crc1 = bytes_crc32("123456789")
+    atom crc2 = bytes_crc32("")
+    atom crc3 = bytes_crc32("XPhage")
+    beam f"crc {crc1} {crc2} {crc3}"
+    atom fnv1 = bytes_fnv1a64("")
+    atom fnv2 = bytes_fnv1a64("hello")
+    atom fnv3 = bytes_fnv1a64("XPhage")
+    beam f"fnv {fnv1} {fnv2} {fnv3}"
+    beam f"zig {bytes_zigzag_encode(0)} {bytes_zigzag_encode(-1)} {bytes_zigzag_encode(1)} {bytes_zigzag_decode(3u64)} {bytes_zigzag_decode(4u64)}"
+
+    // BitSet: set/clear/test/count/algebra/indices, out-of-range.
+    shadow s = bs_new(130)
+    bs_set(s, 0)
+    bs_set(s, 63)
+    bs_set(s, 64)
+    bs_set(s, 129)
+    bs_set(s, 5)
+    bs_clear(s, 5)
+    beam f"bs count={bs_count(s)} t63={bs_test(s, 63)} t5={bs_test(s, 5)} oob={bs_set(s, 130)}"
+    shadow t = bs_new(70)
+    bs_set(t, 64)
+    bs_set(t, 69)
+    atom u = bs_union(s, t)
+    atom inter = bs_intersect(s, t)
+    atom diff = bs_diff(s, t)
+    beam f"bs u={bs_count(u)} i={bs_count(inter)} d={bs_count(diff)} idx={bs_indices(inter).get(0)}"
+
+    // Interner: dense ids, lookup without interning, reverse map.
+    shadow tab = intern_new()
+    atom a1 = intern_id(tab, "main")
+    atom a2 = intern_id(tab, "beam")
+    atom a3 = intern_id(tab, "main")
+    atom look = opt_int(intern_lookup(tab, "beam"))
+    atom miss = opt_int(intern_lookup(tab, "nope"))
+    atom nm = opt_str(intern_name(tab, 1))
+    atom badnm = opt_str(intern_name(tab, 9))
+    beam f"intern {a1} {a2} {a3} len={intern_len(tab)} look={look} miss={miss} name={nm} bad={badnm}"
+
+    // Arena: index handles, replace, bounds.
+    shadow arena: Arena<str> = spawn Arena<str> { items: spawn Vec<str> { } }
+    atom n0 = arena_push(arena, "expr")
+    atom n1 = arena_push(arena, "stmt")
+    arena_set(arena, n1, "block")
+    atom aget = opt_str(arena_get(arena, 1))
+    atom abad = opt_str(arena_get(arena, 7))
+    atom asetbad = arena_set(arena, 7, "x")
+    beam f"arena {n0} {n1} len={arena_len(arena)} get={aget} bad={abad} setbad={asetbad}"
+
+    // Agent module resolves through ~link and its string dependency.
+    atom cap = capability_new("fs.read", "/tmp")
+    atom allow = capability_allows(cap, "fs.read", "/tmp/x.xp")
+    atom deny = capability_allows(cap, "fs.write", "/tmp/x.xp")
+    atom scope = capability_allows(cap, "fs.read", "/etc/passwd")
+    beam f"agent allow={allow} deny={deny} scope={scope}"
+    shadow budget = budget_new(2, 100)
+    beam f"agent budget={budget_can_spend(budget, 50)}"
+    budget = budget_spend(budget, 60)
+    beam f"agent budget2={budget_can_spend(budget, 50)}"
+    return 0
+}
