@@ -143,7 +143,12 @@ pulse mir_dataflow(nodes: ref Vec<Node>, body: ref MirBody) -> MirDataflow {
                     ui += 1
                 }
             }
-            if b.terminator == "branch" && b.cond >= 0 {
+            if b.terminator == "branch" && b.cond >= 0 && nodes.get(b.cond).kind == ND_DIVERGE {
+                // A probe arm test reads only the scrutinee temp.
+                atom ti: int = mirdf_local_index(body, b.owner, b.aux)
+                if ti >= 0 { next_live.set(ti, 1) }
+            }
+            if b.terminator == "branch" && b.cond >= 0 && nodes.get(b.cond).kind != ND_DIVERGE {
                 shadow uses: Vec<str> = spawn Vec<str> {}
                 mirdf_collect_uses(nodes, b.cond, uses)
                 shadow ui: int = 0
@@ -157,11 +162,20 @@ pulse mir_dataflow(nodes: ref Vec<Node>, body: ref MirBody) -> MirDataflow {
             shadow si: int = b.first + b.count - 1
             while si >= b.first {
                 atom stmt = body.stmts.get(si)
+                if stmt.kind == "bind" {
+                    // bind defines its payload binding and reads
+                    // the probe scrutinee temp named in op; its
+                    // expr is the diverge arm, not a value read.
+                    atom di: int = mirdf_local_index(body, b.owner, stmt.dest)
+                    if di >= 0 { next_live.set(di, 0) }
+                    atom ti: int = mirdf_local_index(body, b.owner, stmt.op)
+                    if ti >= 0 { next_live.set(ti, 1) }
+                }
                 if stmt.dest != "" && stmt.op == "=" {
                     atom di: int = mirdf_local_index(body, b.owner, stmt.dest)
                     if di >= 0 { next_live.set(di, 0) }
                 }
-                if stmt.expr >= 0 {
+                if stmt.expr >= 0 && stmt.kind != "bind" {
                     shadow uses: Vec<str> = spawn Vec<str> {}
                     mirdf_collect_uses(nodes, stmt.expr, uses)
                     shadow ui: int = 0
