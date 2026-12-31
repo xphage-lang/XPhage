@@ -1,27 +1,25 @@
 // xpcompiler_data_structures/interner -- symbol interning.
 // Names become small integer ids (rustc_span::Symbol analogue),
-// so later phases compare ids, not strings.
+// so later phases compare ids, not strings. Built on the stdlib
+// Interner (library/collections) instead of a second hand-rolled
+// table: bootstrap gaps are fixed in the stdlib, not duplicated
+// here.
 
-pulse intern(symbols: mut_ref Vec<str>, name: str) -> int {
-    shadow i: int = 0
-    while i < symbols.len() {
-        if symbols.get(i) == name { return i }
-        i += 1
-    }
-    symbols.push(name)
-    return symbols.len() - 1
+~link "collections"
+
+pulse sym_intern(symbols: mut_ref Interner, name: str) -> int {
+    return intern_id(symbols, name)
 }
 
-pulse intern_lookup(symbols: ref Vec<str>, name: str) -> int {
-    shadow i: int = 0
-    while i < symbols.len() {
-        if symbols.get(i) == name { return i }
-        i += 1
-    }
-    return -1
+// Id for `name` without interning it; -1 when unseen.
+pulse sym_lookup(symbols: ref Interner, name: str) -> int {
+    return option_unwrap_or(intern_lookup(symbols, name), -1)
 }
 
-pulse intern_name(symbols: ref Vec<str>, id: int) -> str {
-    if id < 0 || id >= symbols.len() { return "" }
-    return symbols.get(id)
+pulse sym_name(symbols: ref Interner, id: int) -> str {
+    return option_unwrap_or(intern_name(symbols, id), "")
+}
+
+pulse sym_count(symbols: ref Interner) -> int {
+    return intern_len(symbols)
 }
