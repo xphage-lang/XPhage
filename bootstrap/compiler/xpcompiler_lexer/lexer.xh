@@ -1,0 +1,120 @@
+// xpcompiler_lexer/lexer -- hand-written scanner over UTF-8 bytes.
+// No diagnostics infrastructure is assumed: problems are Diag
+// values appended for the driver, mirroring rustc_lexer's split
+// between low-level lexing and diagnostic emission.
+
+pulse lex_is_space(b: int) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+pulse lex_is_alpha(b: int) -> bool {
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    return b == 95 || b >= 128
+}
+
+pulse lex_is_digit(b: int) -> bool {
+    return b >= 48 && b <= 57
+}
+
+pulse lex_byte(source: str, i: int) -> int {
+    if i < 0 || i >= source.len() { return 0 }
+    return cast(source.byte_at(i), int)
+}
+
+pulse lex_push(toks: mut_ref Vec<Token>, kind: int, source: str, lo: int, hi: int) -> int {
+    toks.push(spawn Token { kind: kind text: source.slice(lo, hi) lo: lo hi: hi })
+    return toks.len()
+}
+
+// Scan the whole source. Returns the number of diagnostics added.
+pulse lex(source: str, toks: mut_ref Vec<Token>, diags: mut_ref Vec<Diag>) -> int {
+    shadow i: int = 0
+    atom n: int = source.len()
+    shadow errors: int = 0
+    while i < n {
+        atom b: int = lex_byte(source, i)
+        if lex_is_space(b) {
+            i += 1
+        } else if b == 47 && lex_byte(source, i + 1) == 47 {
+            while i < n && lex_byte(source, i) != 10 { i += 1 }
+        } else if lex_is_alpha(b) {
+            atom lo: int = i
+            // f-string: f"..." lexes as one string token.
+            if b == 102 && lex_byte(source, i + 1) == 34 {
+                i += 2
+                while i < n && lex_byte(source, i) != 34 {
+                    if lex_byte(source, i) == 92 { i += 1 }
+                    i += 1
+                }
+                if i < n { i += 1 }
+                lex_push(toks, TK_STR, source, lo, i)
+            } else {
+                while i < n && (lex_is_alpha(lex_byte(source, i)) || lex_is_digit(lex_byte(source, i))) {
+                    i += 1
+                }
+                atom word: str = source.slice(lo, i)
+                if is_keyword(word) {
+                    lex_push(toks, TK_KEYWORD, source, lo, i)
+                } else {
+                    lex_push(toks, TK_IDENT, source, lo, i)
+                }
+            }
+        } else if lex_is_digit(b) {
+            atom lo: int = i
+            shadow is_float: bool = false
+            while i < n && lex_is_digit(lex_byte(source, i)) { i += 1 }
+            if lex_byte(source, i) == 46 && lex_is_digit(lex_byte(source, i + 1)) {
+                is_float = true
+                i += 1
+                while i < n && lex_is_digit(lex_byte(source, i)) { i += 1 }
+            }
+            if is_float {
+                lex_push(toks, TK_FLOAT, source, lo, i)
+            } else {
+                lex_push(toks, TK_INT, source, lo, i)
+            }
+        } else if b == 34 {
+            atom lo: int = i
+            i += 1
+            while i < n && lex_byte(source, i) != 34 && lex_byte(source, i) != 10 {
+                if lex_byte(source, i) == 92 { i += 1 }
+                i += 1
+            }
+            if i < n && lex_byte(source, i) == 34 {
+                i += 1
+                lex_push(toks, TK_STR, source, lo, i)
+            } else {
+                diag_emit(diags, "XP1001", "unterminated string literal", lo, i)
+                errors += 1
+                lex_push(toks, TK_STR, source, lo, i)
+            }
+        } else if b == 39 {
+            atom lo: int = i
+            i += 1
+            while i < n && lex_byte(source, i) != 39 && lex_byte(source, i) != 10 {
+                if lex_byte(source, i) == 92 { i += 1 }
+                i += 1
+            }
+            if i < n && lex_byte(source, i) == 39 { i += 1 }
+            lex_push(toks, TK_CHAR, source, lo, i)
+        } else {
+            atom lo: int = i
+            atom c2: int = lex_byte(source, i + 1)
+            if (b == 45 && c2 == 62) || (b == 61 && c2 == 61) || (b == 33 && c2 == 61) {
+                i += 2
+            } else if (b == 60 && c2 == 61) || (b == 62 && c2 == 61) || (b == 38 && c2 == 38) {
+                i += 2
+            } else if (b == 124 && c2 == 124) || (b == 43 && c2 == 61) || (b == 45 && c2 == 61) {
+                i += 2
+            } else if (b == 42 && c2 == 61) || (b == 47 && c2 == 61) || (b == 46 && c2 == 46) {
+                i += 2
+            } else {
+                i += 1
+            }
+            lex_push(toks, TK_PUNCT, source, lo, i)
+        }
+    }
+    toks.push(spawn Token { kind: TK_EOF text: "" lo: n hi: n })
+    return errors
+}
