@@ -1,0 +1,29 @@
+// XPhage example 04 — Vec, Map, Set from the standard library
+// Run: xphage examples/04_collections.xp
+
+~link "collections"
+~link "algo"
+
+pulse main() -> int {
+    shadow scores: Vec<int> = spawn Vec<int> {}
+    scores.push(30)
+    scores.push(10)
+    scores.push(20)
+    atom sorted = algo_sort(scores)
+    beam f"sorted: {sorted.get(0)} {sorted.get(1)} {sorted.get(2)}"
+
+    atom ages: Map<str, int> = spawn Map<str, int> {}
+    ages.set("Ada", 36)
+    ages.set("Alan", 41)
+    atom ada = ages.get("Ada")
+    atom has_alan = ages.has("Alan")
+    atom missing = ages.get_or("Grace", 0)
+    beam f"Ada={ada} has_Alan={has_alan}"
+    beam f"missing={missing}"
+
+    atom tags: Set<str> = spawn Set<str> {}
+    atom first = tags.add("compiler")
+    atom again = tags.add("compiler")
+    beam f"add={first} again={again} len={tags.len()}"
+    return 0
+}
