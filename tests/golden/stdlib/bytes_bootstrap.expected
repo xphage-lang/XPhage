@@ -1,0 +1,20 @@
+w1 len=19 hex=41341212347856341201020304050607084523
+w2 pad=5 len=8 align0=0
+w3 hex=00ac02ffffffffffffffffff01017f7e046d61696e00
+r3 0 300 18446744073709551615
+r3i -1 -64 63
+r3s main [] end=true rem=0
+r1 65 4660 4660 305419896 72623859790382856 9029
+r-short none=-999 pos=0 peek=97
+r-overflow none=999999 pos=0
+r-frame none=<none> pos=0
+crc 3421780262 0 3387945662
+fnv 14695981039346656037 11831194018420276491 3465842783981573726
+zig 0 1 2 -2 2
+bs count=4 t63=true t5=false oob=false
+bs u=5 i=1 d=3 idx=64
+intern 0 1 0 len=2 look=1 miss=-999 name=beam bad=<none>
+arena 0 1 len=2 get=block bad=<none> setbad=false
+agent allow=true deny=false scope=false
+agent budget=true
+agent budget2=false
