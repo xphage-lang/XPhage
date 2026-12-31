@@ -12,15 +12,20 @@
 // arena until a later phase lowers it to operands.
 
 forge MirStmt {
-    // let | assign | expr | beam
+    // let | assign | expr | beam | probe | bind
     kind: str = ""
-    // Binding written by let/assign ("" otherwise).
+    // Binding written by let/assign/probe/bind ("" otherwise).
+    // probe writes the scrutinee temp, bind writes one payload
+    // binding of a diverge arm.
     dest: str = ""
-    // Assignment operator for assign ("=", "+=", ...).
+    // Assignment operator for assign ("=", "+=", ...). For bind,
+    // the probe scrutinee temp the payload is read from.
     op: str = ""
     // AST index of the value/operand expression, -1 if none.
+    // For bind, the ND_DIVERGE arm whose payload is bound.
     expr: int = -1
     // AST index of an assignment target place, -1 if dest names it.
+    // For bind, the payload field index within the variant.
     target: int = -1
     lo: int = 0
 }
@@ -38,8 +43,12 @@ forge MirBlock {
     target: int = -1
     // branch-false successor block id, -1 if none.
     target2: int = -1
-    // AST index of the branch condition / return value.
+    // AST index of the branch condition / return value. A probe
+    // arm test branches on its ND_DIVERGE node.
     cond: int = -1
+    // Probe arm test: the scrutinee temp local the pattern is
+    // tested against ("" for every other terminator).
+    aux: str = ""
 }
 
 forge MirLocal {
