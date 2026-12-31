@@ -110,11 +110,12 @@ trap 'rm -rf "$STAGE_PARENT"' EXIT INT TERM
 STAGE="$STAGE_PARENT/$NAME"
 mkdir -p "$STAGE"
 
-if [ "$TRIPLE" = "wasm32-wasi" ]; then
-    [ -f xprt/libxprt-wasm32.a ] || { echo "error: xprt/libxprt-wasm32.a missing (run: make xprt-wasm WASI_SDK=<wasi-sdk dir>)" >&2; exit 1; }
+case "$TRIPLE" in wasm32-wasi|wasm64-wasi) WASM_WIDTH=${TRIPLE#wasm}; WASM_WIDTH=${WASM_WIDTH%-wasi} ;; *) WASM_WIDTH="" ;; esac
+if [ -n "$WASM_WIDTH" ]; then
+    [ -f "xprt/libxprt-wasm$WASM_WIDTH.a" ] || { echo "error: xprt/libxprt-wasm$WASM_WIDTH.a missing (run: make xprt-wasm$([ "$WASM_WIDTH" = 64 ] && echo 64) WASI_SDK=<wasi-sdk dir>)" >&2; exit 1; }
     mkdir -p "$STAGE/xprt"
     cp -R library "$STAGE/library"
-    cp xprt/libxprt-wasm32.a "$STAGE/xprt/libxprt-wasm32.a"
+    cp "xprt/libxprt-wasm$WASM_WIDTH.a" "$STAGE/xprt/libxprt-wasm$WASM_WIDTH.a"
     cp xprt/xprt.h "$STAGE/xprt/xprt.h"
     cp -R include "$STAGE/include"
     cp LICENSE README.md VERSION "$STAGE"/
@@ -177,8 +178,8 @@ fi
         *-linux-android)
             echo "note = \"Android (bionic, API 24+) compiler archive: transpiler+XIL+Lysogen codegen, no LLVM backend in this build; compiling programs needs a C++ compiler on device (Termux clang++) for the final link; execution proof on a real device is stated in the release notes, never implied\"" ;;
     esac
-    if [ "$TRIPLE" = "wasm32-wasi" ]; then
-        echo "note = \"cross-target runtime + stdlib only; no compiler binary in this archive — build with a host xphage: xphage build --backend=llvm --target=wasm32-wasi (needs wasi-sdk, XPHAGE_WASI_SDK)\""
+    if [ -n "$WASM_WIDTH" ]; then
+        echo "note = \"cross-target runtime + stdlib only; no compiler binary in this archive — build with a host xphage: xphage build --backend=llvm --target=$TRIPLE (needs wasi-sdk, XPHAGE_WASI_SDK)\""
     fi
     if git rev-parse --short HEAD >/dev/null 2>&1; then
         echo "commit = \"$(git rev-parse HEAD)\""
