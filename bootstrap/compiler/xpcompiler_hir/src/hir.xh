@@ -21,6 +21,16 @@ atom HIR_LITERAL: int = 15
 atom HIR_FIELD: int = 16
 atom HIR_FORGE: int = 17
 atom HIR_FIELD_DECL: int = 18
+atom HIR_ENUM: int = 19
+atom HIR_VARIANT: int = 20
+atom HIR_SPAWN: int = 21
+atom HIR_PROBE: int = 22
+atom HIR_DIVERGE: int = 23
+atom HIR_FOR: int = 24
+atom HIR_CLOSURE: int = 25
+atom HIR_INDEX: int = 26
+atom HIR_NEXUS: int = 27
+atom HIR_IMPL: int = 28
 
 forge HirNode {
     kind: int = 0
