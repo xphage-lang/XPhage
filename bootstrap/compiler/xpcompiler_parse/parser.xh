@@ -1,0 +1,360 @@
+// xpcompiler_parse -- recursive-descent parser (rustc_parse analogue).
+// Stage-0 grammar: modules of pulses/forges, blocks, atom/shadow,
+// return/if/while, assignment, calls, field access and binary
+// expressions with precedence. Unsupported constructs produce a
+// diagnostic and the parser synchronises at the next item instead
+// of guessing -- the grammar grows phase by phase toward the
+// full language, it is never faked.
+
+forge Parser { pos: int = 0 }
+
+pulse p_peek(p: ref Parser, toks: ref Vec<Token>) -> Token {
+    if p.pos >= toks.len() { return toks.get(toks.len() - 1) }
+    return toks.get(p.pos)
+}
+
+pulse p_bump(p: mut_ref Parser, toks: ref Vec<Token>) -> Token {
+    atom tok = p_peek(p, toks)
+    if p.pos < toks.len() - 1 { p.pos += 1 }
+    return tok
+}
+
+pulse p_at(p: ref Parser, toks: ref Vec<Token>, text: str) -> bool {
+    return p_peek(p, toks).text == text
+}
+
+pulse p_eat(p: mut_ref Parser, toks: ref Vec<Token>, text: str) -> bool {
+    if p_at(p, toks, text) {
+        p_bump(p, toks)
+        return true
+    }
+    return false
+}
+
+pulse p_expect(p: mut_ref Parser, toks: ref Vec<Token>, diags: mut_ref Vec<Diag>, text: str) -> bool {
+    if p_eat(p, toks, text) { return true }
+    atom tok = p_peek(p, toks)
+    diag_emit(diags, "XP1002", f"expected `{text}`, found `{tok.text}`", tok.lo, tok.hi)
+    return false
+}
+
+// A type is consumed as text (ident, Vec<int>, ref T, ...) until a
+// delimiter; real type representation arrives with xpcompiler_hir.
+pulse p_parse_type(p: mut_ref Parser, toks: ref Vec<Token>) -> str {
+    shadow out: str = ""
+    shadow depth: int = 0
+    while true {
+        atom tok = p_peek(p, toks)
+        if tok.kind == TK_EOF { return out }
+        if depth == 0 && (tok.text == "," || tok.text == ")" || tok.text == "=" || tok.text == "{" || tok.text == "}") {
+            return out
+        }
+        if tok.text == "<" { depth += 1 }
+        if tok.text == ">" { depth -= 1 }
+        out = f"{out}{tok.text}"
+        p_bump(p, toks)
+    }
+    return out
+}
+
+pulse p_parse_expr(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>, min_prec: int) -> int {
+    shadow left: int = p_parse_unary(p, toks, nodes, diags)
+    while true {
+        atom tok = p_peek(p, toks)
+        atom prec: int = p_binary_prec(tok.text)
+        if prec < min_prec || prec == 0 { return left }
+        p_bump(p, toks)
+        atom right: int = p_parse_expr(p, toks, nodes, diags, prec + 1)
+        atom node: int = ast_new(nodes, ND_BINARY, tok.text, tok.lo, tok.hi)
+        ast_set_a(nodes, node, left)
+        ast_set_b(nodes, node, right)
+        left = node
+    }
+    return left
+}
+
+pulse p_binary_prec(op: str) -> int {
+    if op == "||" { return 1 }
+    if op == "&&" { return 2 }
+    if op == "==" || op == "!=" { return 3 }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" { return 4 }
+    if op == "+" || op == "-" { return 5 }
+    if op == "*" || op == "/" || op == "%" { return 6 }
+    return 0
+}
+
+pulse p_parse_unary(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom tok = p_peek(p, toks)
+    if tok.text == "-" || tok.text == "!" {
+        p_bump(p, toks)
+        atom operand: int = p_parse_unary(p, toks, nodes, diags)
+        atom node: int = ast_new(nodes, ND_UNARY, tok.text, tok.lo, tok.hi)
+        ast_set_a(nodes, node, operand)
+        return node
+    }
+    return p_parse_postfix(p, toks, nodes, diags)
+}
+
+pulse p_parse_postfix(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    shadow expr: int = p_parse_primary(p, toks, nodes, diags)
+    while true {
+        atom tok = p_peek(p, toks)
+        if tok.text == "." {
+            p_bump(p, toks)
+            atom name = p_bump(p, toks)
+            atom node: int = ast_new(nodes, ND_FIELD, name.text, tok.lo, name.hi)
+            ast_set_a(nodes, node, expr)
+            expr = node
+        } else if tok.text == "(" {
+            p_bump(p, toks)
+            shadow first_arg: int = -1
+            shadow last_arg: int = -1
+            while !p_at(p, toks, ")") && p_peek(p, toks).kind != TK_EOF {
+                atom arg: int = p_parse_expr(p, toks, nodes, diags, 1)
+                if first_arg < 0 {
+                    first_arg = arg
+                } else {
+                    ast_set_c(nodes, last_arg, arg)
+                }
+                last_arg = arg
+                if !p_eat(p, toks, ",") { break }
+            }
+            p_expect(p, toks, diags, ")")
+            atom node: int = ast_new(nodes, ND_CALL, "", tok.lo, tok.hi)
+            ast_set_a(nodes, node, expr)
+            ast_set_b(nodes, node, first_arg)
+            expr = node
+        } else {
+            return expr
+        }
+    }
+    return expr
+}
+
+pulse p_parse_primary(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom tok = p_bump(p, toks)
+    if tok.kind == TK_INT { return ast_new(nodes, ND_INT, tok.text, tok.lo, tok.hi) }
+    if tok.kind == TK_FLOAT { return ast_new(nodes, ND_FLOAT, tok.text, tok.lo, tok.hi) }
+    if tok.kind == TK_STR || tok.kind == TK_CHAR { return ast_new(nodes, ND_STR, tok.text, tok.lo, tok.hi) }
+    if tok.text == "true" || tok.text == "false" {
+        return ast_new(nodes, ND_BOOL, tok.text, tok.lo, tok.hi)
+    }
+    if tok.text == "(" {
+        atom inner: int = p_parse_expr(p, toks, nodes, diags, 1)
+        p_expect(p, toks, diags, ")")
+        return inner
+    }
+    if tok.kind == TK_IDENT || tok.kind == TK_KEYWORD {
+        return ast_new(nodes, ND_IDENT, tok.text, tok.lo, tok.hi)
+    }
+    diag_emit(diags, "XP1003", f"expected expression, found `{tok.text}`", tok.lo, tok.hi)
+    return ast_new(nodes, ND_IDENT, "", tok.lo, tok.hi)
+}
+
+pulse p_parse_block(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom open = p_bump(p, toks)
+    atom block: int = ast_new(nodes, ND_BLOCK, "", open.lo, open.hi)
+    shadow first: int = -1
+    shadow last: int = -1
+    while !p_at(p, toks, "}") && p_peek(p, toks).kind != TK_EOF {
+        atom stmt: int = p_parse_stmt(p, toks, nodes, diags)
+        if stmt >= 0 {
+            if first < 0 {
+                first = stmt
+            } else {
+                ast_set_c(nodes, last, stmt)
+            }
+            last = stmt
+        }
+    }
+    p_expect(p, toks, diags, "}")
+    ast_set_a(nodes, block, first)
+    return block
+}
+
+pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom tok = p_peek(p, toks)
+    if tok.text == "atom" || tok.text == "shadow" {
+        p_bump(p, toks)
+        atom name = p_bump(p, toks)
+        shadow kind: int = ND_ATOM
+        if tok.text == "shadow" { kind = ND_SHADOW }
+        atom node: int = ast_new(nodes, kind, name.text, tok.lo, name.hi)
+        if p_eat(p, toks, ":") {
+            shadow decl = nodes.get(node)
+            decl.aux = p_parse_type(p, toks)
+            nodes.set(node, decl)
+        }
+        if p_eat(p, toks, "=") {
+            ast_set_a(nodes, node, p_parse_expr(p, toks, nodes, diags, 1))
+        }
+        p_eat(p, toks, ";")
+        return node
+    }
+    if tok.text == "return" {
+        p_bump(p, toks)
+        atom node: int = ast_new(nodes, ND_RETURN, "", tok.lo, tok.hi)
+        if !p_at(p, toks, "}") && !p_at(p, toks, ";") {
+            ast_set_a(nodes, node, p_parse_expr(p, toks, nodes, diags, 1))
+        }
+        p_eat(p, toks, ";")
+        return node
+    }
+    if tok.text == "if" {
+        p_bump(p, toks)
+        atom node: int = ast_new(nodes, ND_IF, "", tok.lo, tok.hi)
+        ast_set_a(nodes, node, p_parse_expr(p, toks, nodes, diags, 1))
+        if p_at(p, toks, "{") {
+            ast_set_b(nodes, node, p_parse_block(p, toks, nodes, diags))
+        }
+        if p_eat(p, toks, "else") {
+            if p_at(p, toks, "{") {
+                shadow with_else = nodes.get(node)
+                with_else.aux = "else"
+                nodes.set(node, with_else)
+                // else-block hangs off the then-block's next link is
+                // taken by statements, so store it as a child block
+                // appended after the then block via a wrapper expr.
+                atom else_block: int = p_parse_block(p, toks, nodes, diags)
+                atom then_block: int = nodes.get(node).b
+                if then_block >= 0 { ast_set_c(nodes, then_block, else_block) }
+            }
+        }
+        return node
+    }
+    if tok.text == "while" {
+        p_bump(p, toks)
+        atom node: int = ast_new(nodes, ND_WHILE, "", tok.lo, tok.hi)
+        ast_set_a(nodes, node, p_parse_expr(p, toks, nodes, diags, 1))
+        if p_at(p, toks, "{") {
+            ast_set_b(nodes, node, p_parse_block(p, toks, nodes, diags))
+        }
+        return node
+    }
+    if tok.text == "{" {
+        return p_parse_block(p, toks, nodes, diags)
+    }
+    atom expr: int = p_parse_expr(p, toks, nodes, diags, 1)
+    atom next = p_peek(p, toks)
+    if next.text == "=" || next.text == "+=" || next.text == "-=" {
+        p_bump(p, toks)
+        atom node: int = ast_new(nodes, ND_ASSIGN, next.text, next.lo, next.hi)
+        ast_set_a(nodes, node, expr)
+        ast_set_b(nodes, node, p_parse_expr(p, toks, nodes, diags, 1))
+        p_eat(p, toks, ";")
+        return node
+    }
+    p_eat(p, toks, ";")
+    atom stmt: int = ast_new(nodes, ND_EXPR_STMT, "", tok.lo, tok.hi)
+    ast_set_a(nodes, stmt, expr)
+    return stmt
+}
+
+pulse p_parse_pulse(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom kw = p_bump(p, toks)
+    atom name = p_bump(p, toks)
+    atom node: int = ast_new(nodes, ND_PULSE, name.text, kw.lo, name.hi)
+    p_expect(p, toks, diags, "(")
+    shadow first: int = -1
+    shadow last: int = -1
+    while !p_at(p, toks, ")") && p_peek(p, toks).kind != TK_EOF {
+        atom param_name = p_bump(p, toks)
+        atom param: int = ast_new(nodes, ND_PARAM, param_name.text, param_name.lo, param_name.hi)
+        if p_eat(p, toks, ":") {
+            shadow decl = nodes.get(param)
+            decl.aux = p_parse_type(p, toks)
+            nodes.set(param, decl)
+        }
+        if first < 0 {
+            first = param
+        } else {
+            ast_set_c(nodes, last, param)
+        }
+        last = param
+        if !p_eat(p, toks, ",") { break }
+    }
+    p_expect(p, toks, diags, ")")
+    ast_set_a(nodes, node, first)
+    if p_eat(p, toks, "->") {
+        shadow decl = nodes.get(node)
+        decl.aux = p_parse_type(p, toks)
+        nodes.set(node, decl)
+    }
+    if p_at(p, toks, "{") {
+        ast_set_b(nodes, node, p_parse_block(p, toks, nodes, diags))
+    } else {
+        atom tok = p_peek(p, toks)
+        diag_emit(diags, "XP1004", "expected pulse body", tok.lo, tok.hi)
+    }
+    return node
+}
+
+pulse p_parse_forge(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom kw = p_bump(p, toks)
+    atom name = p_bump(p, toks)
+    atom node: int = ast_new(nodes, ND_FORGE, name.text, kw.lo, name.hi)
+    p_expect(p, toks, diags, "{")
+    shadow first: int = -1
+    shadow last: int = -1
+    while !p_at(p, toks, "}") && p_peek(p, toks).kind != TK_EOF {
+        atom field_name = p_bump(p, toks)
+        atom field: int = ast_new(nodes, ND_FIELD_DECL, field_name.text, field_name.lo, field_name.hi)
+        if p_eat(p, toks, ":") {
+            shadow decl = nodes.get(field)
+            decl.aux = p_parse_type(p, toks)
+            nodes.set(field, decl)
+        }
+        if p_eat(p, toks, "=") {
+            ast_set_a(nodes, field, p_parse_expr(p, toks, nodes, diags, 1))
+        }
+        p_eat(p, toks, ",")
+        if first < 0 {
+            first = field
+        } else {
+            ast_set_c(nodes, last, field)
+        }
+        last = field
+    }
+    p_expect(p, toks, diags, "}")
+    ast_set_a(nodes, node, first)
+    return node
+}
+
+// Parse a whole module; returns the ND_MODULE node index.
+pulse parse_module(toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    shadow p: Parser = spawn Parser { pos: 0 }
+    atom module: int = ast_new(nodes, ND_MODULE, "", 0, 0)
+    shadow first: int = -1
+    shadow last: int = -1
+    while p_peek(p, toks).kind != TK_EOF {
+        atom tok = p_peek(p, toks)
+        shadow item: int = -1
+        if tok.text == "pulse" {
+            item = p_parse_pulse(p, toks, nodes, diags)
+        } else if tok.text == "forge" {
+            item = p_parse_forge(p, toks, nodes, diags)
+        } else if tok.text == "~" {
+            // ~link "name" -- recorded as a module-level ident item.
+            p_bump(p, toks)
+            p_bump(p, toks)
+            atom lib = p_bump(p, toks)
+            item = ast_new(nodes, ND_IDENT, lib.text, tok.lo, lib.hi)
+            shadow decl = nodes.get(item)
+            decl.aux = "link"
+            nodes.set(item, decl)
+        } else {
+            diag_emit(diags, "XP1005", f"expected item, found `{tok.text}`", tok.lo, tok.hi)
+            p_bump(p, toks)
+        }
+        if item >= 0 {
+            if first < 0 {
+                first = item
+            } else {
+                ast_set_c(nodes, last, item)
+            }
+            last = item
+        }
+    }
+    ast_set_a(nodes, module, first)
+    return module
+}
