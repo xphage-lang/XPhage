@@ -20,6 +20,16 @@ pulse lower_kind(ast_kind: int) -> int {
     if ast_kind == ND_FIELD { return HIR_FIELD }
     if ast_kind == ND_FORGE { return HIR_FORGE }
     if ast_kind == ND_FIELD_DECL { return HIR_FIELD_DECL }
+    if ast_kind == ND_ENUM { return HIR_ENUM }
+    if ast_kind == ND_VARIANT { return HIR_VARIANT }
+    if ast_kind == ND_SPAWN { return HIR_SPAWN }
+    if ast_kind == ND_PROBE { return HIR_PROBE }
+    if ast_kind == ND_DIVERGE { return HIR_DIVERGE }
+    if ast_kind == ND_FOR { return HIR_FOR }
+    if ast_kind == ND_CLOSURE { return HIR_CLOSURE }
+    if ast_kind == ND_INDEX { return HIR_INDEX }
+    if ast_kind == ND_NEXUS { return HIR_NEXUS }
+    if ast_kind == ND_IMPL { return HIR_IMPL }
     return HIR_LITERAL
 }
 
