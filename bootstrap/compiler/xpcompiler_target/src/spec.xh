@@ -1,0 +1,33 @@
+// xpcompiler_target -- target specifications (rustc_target).
+// One record per supported platform; codegen reads pointer
+// width and OS from here instead of hard-coding host facts.
+
+forge TargetSpec {
+    name: str = ""
+    arch: str = ""
+    os: str = ""
+    pointer_bits: int = 64
+}
+
+pulse target_lookup(name: str) -> TargetSpec {
+    if name == "x86_64-linux" {
+        return spawn TargetSpec { name: name arch: "x86_64" os: "linux" pointer_bits: 64 }
+    }
+    if name == "aarch64-linux" {
+        return spawn TargetSpec { name: name arch: "aarch64" os: "linux" pointer_bits: 64 }
+    }
+    if name == "aarch64-android" {
+        return spawn TargetSpec { name: name arch: "aarch64" os: "android" pointer_bits: 64 }
+    }
+    if name == "wasm32-wasi" {
+        return spawn TargetSpec { name: name arch: "wasm32" os: "wasi" pointer_bits: 32 }
+    }
+    if name == "wasm64-wasi" {
+        return spawn TargetSpec { name: name arch: "wasm64" os: "wasi" pointer_bits: 64 }
+    }
+    return spawn TargetSpec { name: "" arch: "" os: "" pointer_bits: 0 }
+}
+
+pulse target_is_known(name: str) -> bool {
+    return target_lookup(name).pointer_bits > 0
+}
