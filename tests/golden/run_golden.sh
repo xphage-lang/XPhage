@@ -734,6 +734,7 @@ check_file "toml+semver bootstrap: TOML 1.0 parse/stringify/redefinition errors 
 check_file "string ident scanning: str_take_ident/str_ident_end for xpcompiler ~link loader" "$DIR/stdlib/string_ident.xp" "$DIR/stdlib/string_ident.expected"
 check_file "diagnostics: source map + stage-0/xpcompiler diagnostic rendering, caret positions (Python oracle)" "$DIR/stdlib/diagnostics.xp" "$DIR/stdlib/diagnostics.expected"
 check_file "glob: fnmatch/path matching, **, braces, classes, sorted filesystem expansion (Python oracle, fnmatch/glob cross-checked)" "$DIR/stdlib/glob.xp" "$DIR/stdlib/glob.expected"
+check_file "proptest: seeded generation, edge cases first, greedy shrinking, seed replay (Python oracle)" "$DIR/stdlib/proptest.xp" "$DIR/stdlib/proptest.expected"
 # stdin whole-read: pipe three lines (last unterminated) into the program.
 STDIN_GOT=$(printf 'alpha\nbeta\ngamma' | run "$DIR/stdlib/stdlib_stdin.xp")
 check_eq "io: io_read_stdin_lines pipes whole stdin, second read at EOF is empty" "$STDIN_GOT" "stdin_lines 3
