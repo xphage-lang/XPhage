@@ -1,0 +1,48 @@
+a%20b%2Bc%2Fd%3Fe
+a b c
+q=x%20y&page=2
+Authorization: Bearer tok123
+Authorization: Basic dXNlcjpwYXNz
+--BOUND
+Content-Disposition: form-data; name="q"
+
+x y
+--BOUND
+Content-Disposition: form-data; name="page"
+
+2
+--BOUND--
+
+100
+200
+800
+1000
+3000
+-1
+true
+true
+false
+true
+true
+false
+true
+false
+true
+true
+true
+id: 42
+event: update
+data: line1
+data: line2
+
+
+2
+update
+line1
+line2
+42
+message
+plain
+3000
+nodelay true
+keepalive true
