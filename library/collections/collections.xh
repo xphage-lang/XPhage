@@ -947,3 +947,23 @@ pulse arena_set<T>(a: mut_ref Arena<T>, id: int, item: T) -> bool {
 pulse arena_len<T>(a: ref Arena<T>) -> int { return a.items.len() }
 
 pulse arena_is_empty<T>(a: ref Arena<T>) -> bool { return a.items.len() == 0 }
+
+// ============================================================ scope stacks
+//
+// Compiler support (added for xpcompiler): a scope is a Vec used
+// as a stack with a saved length mark; leaving the scope
+// truncates back to the mark. vec_truncate_to is that operation
+// as one checked call instead of a hand-written pop loop.
+
+pulse vec_truncate_to<T>(v: mut_ref Vec<T>, len: int) -> int {
+    if len < 0 { return v.len() }
+    while v.len() > len { v.pop() }
+    return v.len()
+}
+
+// Fill `v` with `value` until it holds at least `len` items
+// (arena/column initialisation in compilers and tables).
+pulse vec_fill_to<T>(v: mut_ref Vec<T>, len: int, value: T) -> int {
+    while v.len() < len { v.push(value) }
+    return v.len()
+}
