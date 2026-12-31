@@ -1,0 +1,48 @@
+// xpcompiler_ast_lowering -- AST -> HIR (rustc_ast_lowering).
+// Desugaring lives here: atom/shadow both become HIR_LET with
+// mutability recorded in aux, literals unify into HIR_LITERAL.
+
+pulse lower_kind(ast_kind: int) -> int {
+    if ast_kind == ND_MODULE { return HIR_MODULE }
+    if ast_kind == ND_PULSE { return HIR_PULSE }
+    if ast_kind == ND_PARAM { return HIR_PARAM }
+    if ast_kind == ND_BLOCK { return HIR_BLOCK }
+    if ast_kind == ND_ATOM || ast_kind == ND_SHADOW { return HIR_LET }
+    if ast_kind == ND_RETURN { return HIR_RETURN }
+    if ast_kind == ND_IF { return HIR_IF }
+    if ast_kind == ND_WHILE { return HIR_WHILE }
+    if ast_kind == ND_EXPR_STMT { return HIR_EXPR_STMT }
+    if ast_kind == ND_ASSIGN { return HIR_ASSIGN }
+    if ast_kind == ND_BINARY { return HIR_BINARY }
+    if ast_kind == ND_UNARY { return HIR_UNARY }
+    if ast_kind == ND_CALL { return HIR_CALL }
+    if ast_kind == ND_IDENT { return HIR_IDENT }
+    if ast_kind == ND_FIELD { return HIR_FIELD }
+    if ast_kind == ND_FORGE { return HIR_FORGE }
+    if ast_kind == ND_FIELD_DECL { return HIR_FIELD_DECL }
+    return HIR_LITERAL
+}
+
+pulse lower_node(ast: ref Vec<Node>, idx: int, hir: mut_ref Vec<HirNode>) -> int {
+    if idx < 0 || idx >= ast.len() { return -1 }
+    atom node = ast.get(idx)
+    atom lowered: int = hir_new(hir, lower_kind(node.kind), node.text, node.lo, node.hi)
+    shadow out = hir.get(lowered)
+    out.aux = node.aux
+    if node.kind == ND_SHADOW { out.aux = "mut" }
+    if node.kind == ND_ATOM { out.aux = "immut" }
+    hir.set(lowered, out)
+    atom a: int = lower_node(ast, node.a, hir)
+    atom b: int = lower_node(ast, node.b, hir)
+    atom c: int = lower_node(ast, node.c, hir)
+    shadow linked = hir.get(lowered)
+    linked.a = a
+    linked.b = b
+    linked.c = c
+    hir.set(lowered, linked)
+    return lowered
+}
+
+pulse lower_module(ast: ref Vec<Node>, module: int, hir: mut_ref Vec<HirNode>) -> int {
+    return lower_node(ast, module, hir)
+}
