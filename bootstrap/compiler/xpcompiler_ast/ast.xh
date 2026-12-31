@@ -25,11 +25,22 @@ atom ND_BOOL: int = 19
 atom ND_FIELD: int = 20
 atom ND_FORGE: int = 21
 atom ND_FIELD_DECL: int = 22
+atom ND_ENUM: int = 23
+atom ND_VARIANT: int = 24
+atom ND_SPAWN: int = 25
+atom ND_PROBE: int = 26
+atom ND_DIVERGE: int = 27
+atom ND_FOR: int = 28
+atom ND_CLOSURE: int = 29
+atom ND_INDEX: int = 30
+atom ND_NEXUS: int = 31
+atom ND_IMPL: int = 32
 
 forge Node {
     kind: int = 0
     text: str = ""
     aux: str = ""
+    generics: str = ""
     value: int = 0
     lo: int = 0
     hi: int = 0
@@ -87,6 +98,16 @@ pulse ast_kind_name(kind: int) -> str {
     if kind == 20 { return "field" }
     if kind == 21 { return "forge" }
     if kind == 22 { return "field_decl" }
+    if kind == 23 { return "enum" }
+    if kind == 24 { return "variant" }
+    if kind == 25 { return "spawn" }
+    if kind == 26 { return "probe" }
+    if kind == 27 { return "diverge" }
+    if kind == 28 { return "for" }
+    if kind == 29 { return "closure" }
+    if kind == 30 { return "index" }
+    if kind == 31 { return "nexus" }
+    if kind == 32 { return "impl" }
     return "node"
 }
 
