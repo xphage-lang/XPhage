@@ -1219,3 +1219,36 @@ pulse hash_combine(a: u64, b: u64) -> u64 {
 pulse int_hash(v: int) -> u64 {
     return hash_combine(14695981039346656037u64, cast(v, u64))
 }
+
+// ============================================================ identifiers
+// Bootstrap-compiler support: scanning declarations out of source
+// text (xpcompiler's ~link loader) needs identifier boundaries
+// without a full lexer. ASCII plus non-ASCII bytes, matching the
+// lexer's identifier rule.
+
+pulse str_is_ident_start_byte(b: int) -> bool {
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    return b == 95 || b >= 128
+}
+
+pulse str_is_ident_byte(b: int) -> bool {
+    if str_is_ident_start_byte(b) { return true }
+    return b >= 48 && b <= 57
+}
+
+// The identifier starting at byte `start`, or "" when there is none.
+pulse str_take_ident(s: str, start: int) -> str {
+    if start < 0 || start >= s.len() { return "" }
+    if !str_is_ident_start_byte(cast(s.byte_at(start), int)) { return "" }
+    shadow end: int = start + 1
+    while end < s.len() && str_is_ident_byte(cast(s.byte_at(end), int)) { end += 1 }
+    return s.slice(start, end)
+}
+
+// Byte offset just past the identifier at `start` (start itself
+// when there is no identifier there).
+pulse str_ident_end(s: str, start: int) -> int {
+    atom ident: str = str_take_ident(s, start)
+    return start + ident.len()
+}
