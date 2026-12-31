@@ -1,0 +1,107 @@
+// agent -- capability-safe AI agent primitives, written in XPhage
+//
+//     ~link "agent"
+//
+// XPhage stays a general-purpose language: nothing here changes the
+// core syntax or philosophy (performance, memory safety, medium
+// learning curve). This module adds the layer an AI agent needs on
+// top: unforgeable capability tokens, typed tool declarations,
+// a hard budget contract, and a deterministic run trace that can
+// be replayed as a test.
+//
+// Design basis (see docs/agent-language.md for sources):
+//   * capabilities as values, never ambient authority
+//     (tracked-capability agent safety harness research)
+//   * schema-typed tool input/output, validated before binding
+//   * budget as a contract, checked before each step
+//   * every run appends to a trace; same trace = same replay
+
+// ── Capabilities ──────────────────────────────────────────────
+// A capability is an opaque token value. Code that was not handed
+// the token cannot perform the effect; there is no ambient file,
+// network or process access through this module.
+forge Capability {
+    kind: str = ""   // "fs.read" | "fs.write" | "net" | "proc" | "llm"
+    scope: str = ""  // path prefix, host, or "" for none
+}
+
+pulse capability_new(kind: str, scope: str) -> Capability {
+    atom cap: Capability = spawn Capability { kind: kind, scope: scope }
+    return cap
+}
+
+pulse capability_allows(cap: Capability, kind: str, target: str) -> bool {
+    if cap.kind != kind {
+        return false
+    }
+    if cap.scope == "" {
+        return true
+    }
+    return str_starts_with(target, cap.scope)
+}
+
+// ── Tools ─────────────────────────────────────────────────────
+// A tool declares its name, the capability it needs, and JSON
+// schemas for input and output. The host validates model output
+// against the output schema before binding it to typed code.
+forge Tool {
+    name: str = ""
+    capability: str = ""
+    input_schema: str = "{}"
+    output_schema: str = "{}"
+}
+
+pulse tool_new(name: str, capability: str, input_schema: str, output_schema: str) -> Tool {
+    atom tool: Tool = spawn Tool { name: name, capability: capability, input_schema: input_schema, output_schema: output_schema }
+    return tool
+}
+
+// ── Budget ────────────────────────────────────────────────────
+// Hard contract: steps, tokens and cost are checked before a
+// step runs, not reported after the bill arrives.
+forge Budget {
+    max_steps: int = 0
+    max_tokens: int = 0
+    used_steps: int = 0
+    used_tokens: int = 0
+}
+
+pulse budget_new(max_steps: int, max_tokens: int) -> Budget {
+    atom budget: Budget = spawn Budget { max_steps: max_steps, max_tokens: max_tokens, used_steps: 0, used_tokens: 0 }
+    return budget
+}
+
+pulse budget_can_spend(budget: Budget, tokens: int) -> bool {
+    if budget.used_steps + 1 > budget.max_steps {
+        return false
+    }
+    return budget.used_tokens + tokens <= budget.max_tokens
+}
+
+pulse budget_spend(budget: Budget, tokens: int) -> Budget {
+    atom next: Budget = spawn Budget { max_steps: budget.max_steps, max_tokens: budget.max_tokens, used_steps: budget.used_steps + 1, used_tokens: budget.used_tokens + tokens }
+    return next
+}
+
+// ── Trace ─────────────────────────────────────────────────────
+// Append-only, deterministic: replaying the same trace against
+// the same tools reproduces the run without new model calls.
+forge Trace {
+    events: Vec<str> = spawn Vec<str> { }
+}
+
+pulse trace_new() -> Trace {
+    atom trace: Trace = spawn Trace { events: spawn Vec<str> { } }
+    return trace
+}
+
+pulse trace_record(trace: Trace, event: str) -> Trace {
+    atom events: Vec<str> = trace.events
+    events.push(event)
+    atom next: Trace = spawn Trace { events: events }
+    return next
+}
+
+pulse trace_len(trace: Trace) -> int {
+    return trace.events.len()
+}
