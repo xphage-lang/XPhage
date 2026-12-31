@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Stdlib `proptest` module (31st module): property-based
+  testing in XPhage source over `math`'s explicit-state
+  splitmix64 `Rng` -- seeded generators (int/bool/float/
+  vec/string/choice), int/pair/vec/string property checkers
+  running range edge cases first then seeded random cases,
+  greedy bounded shrinking to a smaller counterexample that
+  still fails, and seed replay regenerating any case from
+  (seed, case index) alone. A run is a pure function of its
+  seed on every backend; golden suite against an independent
+  Python oracle. Honest scope: shrinking is a local minimum
+  under the candidate order, a panicking property panics the
+  run, string generation is byte-based, no stateful or
+  coverage-guided testing yet.
+
 - Formal core: new `Finally` Lean layer mechanizing
   the `vortex`/`catch`/`finally` completion semantics
   (finally runs on fallthrough, return, break,
