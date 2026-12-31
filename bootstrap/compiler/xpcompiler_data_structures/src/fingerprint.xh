@@ -1,0 +1,18 @@
+// xpcompiler_data_structures/fingerprint -- stable hashing.
+// Deterministic across runs and machines (rustc's StableHasher
+// idea): the same source always yields the same fingerprint,
+// which incremental compilation and metadata rely on.
+
+pulse fingerprint_text(text: str) -> int {
+    shadow hash: int = 2166136261 % 1000000007
+    shadow i: int = 0
+    while i < text.len() {
+        hash = (hash * 31 + cast(text.byte_at(i), int)) % 1000000007
+        i += 1
+    }
+    return hash
+}
+
+pulse fingerprint_combine(a: int, b: int) -> int {
+    return (a * 1000003 + b) % 1000000007
+}
