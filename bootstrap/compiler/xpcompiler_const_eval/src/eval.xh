@@ -1,0 +1,44 @@
+// xpcompiler_const_eval -- constant evaluation (rustc_const_eval).
+// Folds integer constant expressions at compile time; anything
+// non-constant reports ok=false instead of guessing a value.
+
+forge ConstVal { ok: bool = false value: int = 0 }
+
+pulse const_parse_int(text: str) -> ConstVal {
+    shadow value: int = 0
+    shadow i: int = 0
+    if text.len() == 0 { return spawn ConstVal { ok: false value: 0 } }
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b < 48 || b > 57 { return spawn ConstVal { ok: false value: 0 } }
+        value = value * 10 + (b - 48)
+        i += 1
+    }
+    return spawn ConstVal { ok: true value: value }
+}
+
+pulse const_eval(nodes: ref Vec<Node>, idx: int) -> ConstVal {
+    if idx < 0 || idx >= nodes.len() { return spawn ConstVal { ok: false value: 0 } }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT { return const_parse_int(node.text) }
+    if node.kind == ND_UNARY && node.text == "-" {
+        atom inner = const_eval(nodes, node.a)
+        if inner.ok { return spawn ConstVal { ok: true value: 0 - inner.value } }
+        return inner
+    }
+    if node.kind == ND_BINARY {
+        atom left = const_eval(nodes, node.a)
+        atom right = const_eval(nodes, node.b)
+        if !left.ok || !right.ok { return spawn ConstVal { ok: false value: 0 } }
+        if node.text == "+" { return spawn ConstVal { ok: true value: left.value + right.value } }
+        if node.text == "-" { return spawn ConstVal { ok: true value: left.value - right.value } }
+        if node.text == "*" { return spawn ConstVal { ok: true value: left.value * right.value } }
+        if node.text == "/" && right.value != 0 {
+            return spawn ConstVal { ok: true value: left.value / right.value }
+        }
+        if node.text == "%" && right.value != 0 {
+            return spawn ConstVal { ok: true value: left.value % right.value }
+        }
+    }
+    return spawn ConstVal { ok: false value: 0 }
+}
