@@ -10,10 +10,10 @@ forge CompileSummary {
     diagnostics: int = 0
 }
 
-pulse run_compiler(source: str, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, blocks: mut_ref Vec<MirBlock>, diags: mut_ref Vec<Diag>) -> CompileSummary {
+pulse run_compiler_with_libs(source: str, lib_names: ref Vec<str>, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, blocks: mut_ref Vec<MirBlock>, diags: mut_ref Vec<Diag>) -> CompileSummary {
     lex(source, toks, diags)
     atom module: int = parse_module(toks, nodes, diags)
-    resolve_module(nodes, module, diags)
+    resolve_module_with_libs(nodes, module, lib_names, diags)
     atom hir_module: int = lower_module(nodes, module, hir)
     typeck_module(nodes, module, diags)
     lint_module(nodes, module, diags)
@@ -24,4 +24,9 @@ pulse run_compiler(source: str, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Nod
         mir_blocks: mir_blocks
         diagnostics: diags.len()
     }
+}
+
+pulse run_compiler(source: str, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, blocks: mut_ref Vec<MirBlock>, diags: mut_ref Vec<Diag>) -> CompileSummary {
+    shadow none: Vec<str> = spawn Vec<str> {}
+    return run_compiler_with_libs(source, none, toks, nodes, hir, blocks, diags)
 }
