@@ -1,0 +1,26 @@
+// xpcompiler_incremental -- on-disk cache (rustc_incremental).
+// A compilation records its source fingerprint; the next run
+// reuses results only when the fingerprint still matches.
+// The dep-graph/query-cache files grow from this record.
+
+forge IncrementalRecord {
+    fingerprint: int = 0
+    diagnostics: int = 0
+    nodes: int = 0
+}
+
+pulse incremental_record(source: str, diagnostics: int, nodes: int) -> IncrementalRecord {
+    return spawn IncrementalRecord {
+        fingerprint: fingerprint_text(source)
+        diagnostics: diagnostics
+        nodes: nodes
+    }
+}
+
+pulse incremental_encode(record: IncrementalRecord) -> str {
+    return f"xpincr 1 {record.fingerprint} {record.diagnostics} {record.nodes}\n"
+}
+
+pulse incremental_is_fresh(record: IncrementalRecord, source: str) -> bool {
+    return record.fingerprint == fingerprint_text(source)
+}
