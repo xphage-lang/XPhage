@@ -1168,3 +1168,54 @@ pulse sb_clear(b: mut_ref StringBuilder) {
 pulse sb_build(b: ref StringBuilder) -> str {
     return str_join(b.parts, "")
 }
+
+// ============================================================ source positions
+//
+// Compiler/diagnostic support (added for xpcompiler, the
+// self-hosted compiler): map a byte offset to 1-based line and
+// column, and extract the line containing an offset. Columns
+// count bytes, matching the byte-offset convention above.
+
+pulse str_line_at(s: str, offset: int) -> int {
+    shadow line: int = 1
+    shadow i: int = 0
+    while i < offset && i < s.len() {
+        if s.byte_at(i) == 10u8 { line += 1 }
+        i += 1
+    }
+    return line
+}
+
+pulse str_col_at(s: str, offset: int) -> int {
+    shadow col: int = 1
+    shadow i: int = 0
+    while i < offset && i < s.len() {
+        if s.byte_at(i) == 10u8 {
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    return col
+}
+
+// The full line containing `offset`, without the newline.
+pulse str_line_text(s: str, offset: int) -> str {
+    shadow start: int = offset
+    while start > 0 && s.byte_at(start - 1) != 10u8 { start -= 1 }
+    shadow end: int = offset
+    while end < s.len() && s.byte_at(end) != 10u8 { end += 1 }
+    return s.slice(start, end)
+}
+
+// Combine two stable hashes into one (fingerprint building for
+// incremental compilation and metadata). Deterministic, not
+// cryptographic -- same contract as str_hash.
+pulse hash_combine(a: u64, b: u64) -> u64 {
+    return (a ^ b) * 1099511628211u64
+}
+
+pulse int_hash(v: int) -> u64 {
+    return hash_combine(14695981039346656037u64, cast(v, u64))
+}
