@@ -79,6 +79,58 @@ of the release notes, not an afterthought.
   no wasm64 sysroot yet, so the final link (and the runtime
   archive build) fail loudly in the SDK driver until they do;
   wasm32-wasi is unchanged and verified end to end.
+- Formal core: analyser scope ∀-theorem — a new
+  `AnalyserScope` layer module mechanizes the name
+  resolution front half the loan and placeholder
+  layers stood on (chosen over callee summaries,
+  place-suffix construction and lambda capture
+  regions because resolution is their foundation —
+  a shadowed loan is a distinct loan only because
+  resolution says so — and the symbol table is a
+  pure frame chain).  Resolution is innermost-first
+  with hiding, declaring replaces in the innermost
+  frame and touches no other name, pushing changes
+  nothing and popping a block restores resolution
+  exactly (sibling blocks cannot see each other),
+  the root frame is never popped, and frame names
+  stay duplicate-free.  The diagnostic rules that
+  read the chain are exact: XP2020 same-frame
+  shadowing only (nested and root never warn),
+  XP2001 unresolved, XP2062 a non-global variable
+  from another boundary, XP2066 an initializer
+  naming its own binding with no previous binding,
+  XP2002/XP2003 callee resolution including a
+  variable shadowing a pulse name, and the
+  statement walk in analyser order (initializer
+  before the binding exists, then warning, then
+  replacement).  "Did you mean" is mechanized with
+  its edit distance (zero exactly on equal names,
+  symmetric, length bounds), threshold
+  `max 2 (length / 3)`, kind filter, exact-name
+  exclusion, closest-wins minimality, and the
+  variable-then-function suggestion order.
+  Thirty-six generated shapes are pinned against
+  the real C++ analyser by
+  `tests/formal/check_scope_linkage.py` in
+  `make check-formal`, codes and suggested
+  replacement.  Honest scope: root-frame contents
+  are an input (declaration collection, duplicate
+  top-level definitions, module/realm paths,
+  method/field/type resolution and the
+  boundary/global-storage classification are not
+  mechanized), closure-typed variables are
+  callable through their type in C++ and outside
+  the entry model, within-frame suggestion ties
+  are `unordered_map` order in C++ and list order
+  here, edit distance is over characters versus
+  C++ bytes (agreeing on ASCII), and callee
+  summaries, place-suffix construction and lambda
+  capture regions stay unmechanized; corpus
+  differential, not a refinement proof.  Not a
+  whole-language claim, the limitations section
+  stays, no `sorry`.  Sources: Néron, Tolmach,
+  Visser & Wachsmuth, ESOP 2015; Levenshtein,
+  1966; Wagner & Fischer, JACM 1974.
 
 ## [0.3.4] - 2026-12-31
 
