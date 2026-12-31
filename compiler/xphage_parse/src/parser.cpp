@@ -312,6 +312,14 @@ ASTNodePtr Parser::parse_stmt() {
         case SYNAPSE:  return parse_synapse_stmt();
         case MATRIX:   return parse_matrix_stmt();
         case VORTEX:   return parse_vortex_stmt();
+        case FINALLY: {
+            // `finally` only belongs to a vortex statement; standing
+            // alone it is a syntax error, not an expression.
+            error("`finally` without a preceding `vortex` block");
+            advance();
+            if (check(L_BRACE)) parse_block();
+            return nullptr;
+        }
         // Phase 2
         case FORGE:    return parse_forge_decl();
         case REALM:    return parse_realm_decl();
@@ -539,9 +547,9 @@ bool Parser::can_start_expr() const {
 }
 
 ASTNodePtr Parser::parse_return_stmt() {
-    uint32_t ln = peek().line;
+    uint32_t ln = peek().line; uint32_t cl = peek().col;
     advance();
-    auto node = std::make_shared<ASTNode>(NodeKind::ReturnStmt, "", ln);
+    auto node = std::make_shared<ASTNode>(NodeKind::ReturnStmt, "", ln, cl);
     if (can_start_expr())
         node->children.push_back(parse_expr());
     match(SEMICOLON);
@@ -549,15 +557,15 @@ ASTNodePtr Parser::parse_return_stmt() {
 }
 
 ASTNodePtr Parser::parse_break_stmt() {
-    uint32_t ln = peek().line; advance();
+    uint32_t ln = peek().line; uint32_t cl = peek().col; advance();
     match(SEMICOLON);
-    return std::make_shared<ASTNode>(NodeKind::BreakStmt, "break", ln);
+    return std::make_shared<ASTNode>(NodeKind::BreakStmt, "break", ln, cl);
 }
 
 ASTNodePtr Parser::parse_continue_stmt() {
-    uint32_t ln = peek().line; advance();
+    uint32_t ln = peek().line; uint32_t cl = peek().col; advance();
     match(SEMICOLON);
-    return std::make_shared<ASTNode>(NodeKind::ContinueStmt, "continue", ln);
+    return std::make_shared<ASTNode>(NodeKind::ContinueStmt, "continue", ln, cl);
 }
 
 // ── beam expr ────────────────────────────────────────────────
@@ -659,7 +667,13 @@ ASTNodePtr Parser::parse_matrix_stmt() {
     return node;
 }
 
-// ── vortex { body } [catch (e) { body }] ─────────────────────
+// ── vortex { body } [catch (e) { body }] [finally { body }] ──
+// `catch` stays contextual (an identifier the parser recognises
+// only here, so existing code may still name a variable `catch`);
+// `finally` is a reserved keyword (vision-book Appendix A,
+// Phase 1). The finally block is wrapped in a FinallyStmt child
+// so consumers can tell it apart from a catch block when there
+// is no catch — the same convention ElseStmt uses inside IfStmt.
 ASTNodePtr Parser::parse_vortex_stmt() {
     uint32_t ln = peek().line; advance();
     auto node = std::make_shared<ASTNode>(NodeKind::VortexStmt, "", ln);
@@ -672,6 +686,18 @@ ASTNodePtr Parser::parse_vortex_stmt() {
             expect(RPAREN, "Expected ')'");
         }
         node->children.push_back(parse_block()); // catch body
+    }
+    // Optional finally block — always last; a `catch` after it is
+    // a syntax error with a message that says so, instead of the
+    // identifier-statement confusion it would otherwise become.
+    if (check(FINALLY)) {
+        uint32_t fln = peek().line; uint32_t fcl = peek().col;
+        advance();
+        auto fin = std::make_shared<ASTNode>(NodeKind::FinallyStmt, "", fln, fcl);
+        fin->children.push_back(parse_block()); // finally body
+        node->children.push_back(fin);
+        if (check(IDENTIFIER) && peek().value == "catch")
+            error("`catch` must come before `finally` in a vortex statement");
     }
     return node;
 }

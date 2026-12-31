@@ -900,18 +900,66 @@ namespace xphage::codegen_transpiler {
         return s.str();
     }
 
-    // ── vortex → try/catch ───────────────────────────────────
+    // ── vortex → try/catch/finally ───────────────────────────
+    // Without a finally block this is the plain C++ try/catch it
+    // always was. With one, the cleanup block becomes a
+    // capture-by-reference lambda held by an RAII guard for the
+    // whole statement (see _xp_finally_guard in the preamble):
+    // the guard is declared before the try, so its destructor
+    // runs after the catch block and on break/continue/return/
+    // exception exits alike. The lambda is emitted first, in the
+    // enclosing rename scope, so names in the finally block
+    // resolve to the outer bindings — never to a try/catch-local
+    // shadow of the same name.
     std::string ASTTranspiler::emit_vortex(const ASTNode& n) {
+        const ASTNode* catch_block = nullptr;
+        const ASTNode* finally_block = nullptr;
+        for (size_t i = 1; i < n.children.size(); i++) {
+            if (!n.children[i]) continue;
+            if (n.children[i]->kind == NodeKind::FinallyStmt) {
+                if (!n.children[i]->children.empty())
+                    finally_block = n.children[i]->children[0].get();
+            } else {
+                catch_block = n.children[i].get();
+            }
+        }
         std::ostringstream s;
+        if (finally_block) {
+            std::string id = std::to_string(finally_counter_++);
+            s << "{\n";
+            indent_level_++;
+            s << indent() << "auto _xp_finally_fn_" << id << " = [&]() ";
+            s << emit_block(*finally_block);
+            s << ";\n";
+            s << indent() << "_xp_finally_guard<decltype(_xp_finally_fn_" << id
+              << ")> _xp_finally_guard_" << id << "{_xp_finally_fn_" << id << "};\n";
+            s << indent();
+        }
+        if (!catch_block && !finally_block) {
+            // A bare `vortex { ... }` is just a block; C++ `try`
+            // without a handler is ill-formed, so emit the block.
+            if (!n.children.empty()) s << emit_block(*n.children[0]);
+            return s.str();
+        }
         s << "try ";
         if (!n.children.empty()) s << emit_block(*n.children[0]);
-        if (n.children.size() > 1) {
+        if (catch_block) {
             std::string evar = n.value.empty() ? "_ex_" : n.value;
             s << " catch (const std::exception& " << evar << ") ";
             rename_scopes_.emplace_back();
             rename_shadow(evar);
-            s << emit_block(*n.children[1]);
+            s << emit_block(*catch_block);
             rename_scopes_.pop_back();
+        } else if (finally_block) {
+            // C++ has no try/finally: a catch-all that rethrows
+            // keeps the guard ordering (cleanup, then propagation)
+            // identical to the catch case.
+            s << " catch (...) { throw; }";
+        }
+        if (finally_block) {
+            s << "\n";
+            indent_level_--;
+            s << indent() << "}";
         }
         return s.str();
     }

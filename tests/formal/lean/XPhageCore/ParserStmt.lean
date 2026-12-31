@@ -101,7 +101,10 @@ namespace XPhageCore
    patterns binding payload fields); ECMA-262,
    §14.15 "The `try` Statement" (a try block with an
    optional catch clause carrying an optional binding
-   identifier — `vortex` has no `finally`).  The model
+   identifier; the compiler also accepts a `finally`
+   cleanup block after the catch clause, which this
+   layer does not model yet — the modelled fragment is
+   the try/catch shape only).  The model
    and proofs are this project's own, no code copied. -/
 
 namespace ParserStmtForms

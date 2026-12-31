@@ -23,7 +23,7 @@ static const std::unordered_map<std::string, TokenType> KEYWORDS = {
     {"quantum",   QUANTUM},  {"chronos",   CHRONOS},
     {"ether",     ETHER},    {"matrix",    MATRIX},
     {"synapse",   SYNAPSE},  {"void",      VOID_KW},
-    {"vortex",    VORTEX},
+    {"vortex",    VORTEX},   {"finally",   FINALLY},
     {"realm",     REALM},
     // Phase 2
     {"forge",     FORGE},    {"nexus",     NEXUS},

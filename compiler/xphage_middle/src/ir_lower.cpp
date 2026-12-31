@@ -346,6 +346,10 @@ std::string lower_fstring(const std::string& raw, IRBuilder& b, int line,
 std::string lower_lambda(const ASTNode& n, IRBuilder& b);
 std::string lower_pulse_value(const ASTNode& n, IRBuilder& b);
 void lower_block(const ASTNode& blk, IRBuilder& b);
+// Inline the finally copies (and interleaved capsule exits) an
+// exit crosses; defined with lower_stmt below.
+void lower_finally_exits(IRBuilder& b, size_t min_loop_depth,
+                         int capsule_target, uint32_t line);
 
 // Reference to a source name in the current function: a scoped local
 // / probe binding / capture resolves through binding_aliases first
@@ -552,7 +556,7 @@ std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             std::string fail_val = b.new_reg();
             if (kind == 1) b.emit(IROpcode::Spawn, fail_val, {"%" + errbind}, fn_enum + "::" + fail_variant, n.span.line);
             else           b.emit(IROpcode::Spawn, fail_val, {},              fn_enum + "::" + fail_variant, n.span.line);
-            b.emit_capsule_exits(0, n.span.line);
+            lower_finally_exits(b, 0, 0, n.span.line);
             b.emit(IROpcode::Ret, "", {fail_val}, "", n.span.line);
 
             b.cur_blk = &b.cur_fn->new_block(lbl_ok);
@@ -1440,6 +1444,60 @@ void lower_block(const ASTNode& blk, IRBuilder& b) {
     b.pop_scope();
 }
 
+// Inline every finally copy an exit crosses, innermost first,
+// interleaved with the capsule exits it crosses in the same
+// order: capsules entered inside a vortex exit before its
+// finally copy runs, capsules entered outside it exit after.
+// `min_loop_depth` selects the crossed finally blocks: 0 for
+// return/`?` (all of them), loop_stack.size() for break/
+// continue (only those entered inside the target loop).
+// `capsule_target` is the capsule depth the exit lands at.
+// Each copy is lowered with the name-resolution snapshot taken
+// at vortex entry, so it sees the enclosing scope exactly as
+// the fallthrough copy does. The builder state is restored
+// afterwards: the exit is one alternative path, and lowering
+// of the enclosing statement continues on the others.
+void lower_finally_exits(IRBuilder& b, size_t min_loop_depth,
+                         int capsule_target, uint32_t line) {
+    int capsule_here = b.capsule_depth;
+    auto emit_capsules_to = [&](int to_depth) {
+        for (int d = capsule_here; d > to_depth; d--)
+            b.emit(IROpcode::CapsuleExit, "", {}, "", line);
+        if (capsule_here > to_depth) capsule_here = to_depth;
+    };
+    // Copy the crossed entries: lowering a copy can push/pop the
+    // live stack (a nested vortex inside the finally block).
+    std::vector<IRBuilder::FinallyCtx> crossed;
+    for (auto& ctx : b.finally_stack)
+        if (ctx.loop_depth >= min_loop_depth) crossed.push_back(ctx);
+    for (auto it = crossed.rbegin(); it != crossed.rend(); ++it) {
+        emit_capsules_to(std::max(it->capsule_depth, capsule_target));
+        auto saved_var_types = b.var_types;
+        auto saved_aliases = b.binding_aliases;
+        auto saved_live = b.live_global_aliases;
+        auto saved_frames = b.scope_frames;
+        auto saved_finally = b.finally_stack;
+        int saved_capsule_depth = b.capsule_depth;
+        b.var_types = it->var_types;
+        b.binding_aliases = it->binding_aliases;
+        b.live_global_aliases = it->live_global_aliases;
+        b.scope_frames = it->scope_frames;
+        // Transfers inside the copy belong to the copy: sema
+        // (XP2079) already rejected any that would escape it, so
+        // the outer entries must not be inlined again from here.
+        b.finally_stack.clear();
+        b.capsule_depth = it->capsule_depth;
+        lower_block(*it->block, b);
+        b.var_types = std::move(saved_var_types);
+        b.binding_aliases = std::move(saved_aliases);
+        b.live_global_aliases = std::move(saved_live);
+        b.scope_frames = std::move(saved_frames);
+        b.finally_stack = std::move(saved_finally);
+        b.capsule_depth = saved_capsule_depth;
+    }
+    emit_capsules_to(capsule_target);
+}
+
 void lower_stmt(const ASTNode& n, IRBuilder& b) {
     switch (n.kind) {
         case NodeKind::AtomDecl:
@@ -1536,23 +1594,29 @@ void lower_stmt(const ASTNode& n, IRBuilder& b) {
         }
 
         case NodeKind::ReturnStmt: {
+            // The return value is evaluated first, then the
+            // finally copies run, then the return — a finally
+            // block that mutates the returned variable does not
+            // change the value already computed.
             std::string val = n.children.empty() ? "void" :
                               lower_expr(*n.children[0], b);
-            b.emit_capsule_exits(0, n.span.line);
+            lower_finally_exits(b, 0, 0, n.span.line);
             b.emit(IROpcode::Ret, "", {val}, "", n.span.line);
             break;
         }
 
         case NodeKind::BreakStmt:
             if (!b.loop_stack.empty()) {
-                b.emit_capsule_exits(b.loop_capsule_depths.back(), n.span.line);
+                lower_finally_exits(b, b.loop_stack.size(),
+                                    b.loop_capsule_depths.back(), n.span.line);
                 b.emit(IROpcode::Br, "", {b.loop_stack.back().second}, "", n.span.line);
             } else b.emit(IROpcode::Br, "", {}, "break", n.span.line);
             break;
 
         case NodeKind::ContinueStmt:
             if (!b.loop_stack.empty()) {
-                b.emit_capsule_exits(b.loop_capsule_depths.back(), n.span.line);
+                lower_finally_exits(b, b.loop_stack.size(),
+                                    b.loop_capsule_depths.back(), n.span.line);
                 b.emit(IROpcode::Br, "", {b.loop_stack.back().first}, "", n.span.line);
             } else b.emit(IROpcode::Br, "", {}, "continue", n.span.line);
             break;
@@ -1764,6 +1828,7 @@ void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 auto saved_loops = b.loop_stack;
                 int saved_capsule_depth = b.capsule_depth;
                 auto saved_loop_capsule = b.loop_capsule_depths;
+                auto saved_finally = b.finally_stack;
                 auto saved_frames = b.scope_frames;
                 auto saved_live = b.live_global_aliases;
                 bool saved_isolation = b.name_isolation;
@@ -1776,6 +1841,7 @@ void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 b.loop_stack.clear();
                 b.capsule_depth = 0;
                 b.loop_capsule_depths.clear();
+                b.finally_stack.clear();
                 b.scope_frames.clear();
                 b.self_is_ptr = false;
                 b.begin_function(handler_name, IRType::Void, {});
@@ -1791,6 +1857,7 @@ void lower_stmt(const ASTNode& n, IRBuilder& b) {
                 b.loop_stack = std::move(saved_loops);
                 b.capsule_depth = saved_capsule_depth;
                 b.loop_capsule_depths = std::move(saved_loop_capsule);
+                b.finally_stack = std::move(saved_finally);
                 b.scope_frames = std::move(saved_frames);
                 b.self_is_ptr = saved_self_ptr;
             }
@@ -1799,8 +1866,36 @@ void lower_stmt(const ASTNode& n, IRBuilder& b) {
         }
 
         case NodeKind::VortexStmt: {
-            // try/catch: simplified — mark range
+            // try/catch/finally. The IR has no exception
+            // unwinding, so the catch block is not lowered here
+            // (catch is transpiler-only today; the LLVM backend
+            // rejects it loudly). The finally block is real on
+            // this backend: it is pushed while the try block
+            // lowers, so return/break/continue/`?` inline a copy
+            // on their way out, and the fallthrough copy runs
+            // here, after the try block.
+            ASTNodePtr finally_block;
+            for (size_t i = 1; i < n.children.size(); i++)
+                if (n.children[i] &&
+                    n.children[i]->kind == NodeKind::FinallyStmt &&
+                    !n.children[i]->children.empty())
+                    finally_block = n.children[i]->children[0];
+            if (finally_block) {
+                IRBuilder::FinallyCtx ctx;
+                ctx.block = finally_block;
+                ctx.loop_depth = b.loop_stack.size();
+                ctx.capsule_depth = b.capsule_depth;
+                ctx.var_types = b.var_types;
+                ctx.binding_aliases = b.binding_aliases;
+                ctx.live_global_aliases = b.live_global_aliases;
+                ctx.scope_frames = b.scope_frames;
+                b.finally_stack.push_back(std::move(ctx));
+            }
             if (!n.children.empty()) lower_block(*n.children[0], b);
+            if (finally_block) {
+                b.finally_stack.pop_back();
+                lower_block(*finally_block, b);
+            }
             break;
         }
 

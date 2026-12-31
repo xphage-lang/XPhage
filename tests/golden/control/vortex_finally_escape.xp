@@ -1,0 +1,5 @@
+// XP2079: a transfer escaping a finally block would silently
+// replace the exit already in flight, so it is rejected.
+pulse main() {
+    vortex { beam "t" } finally { return }
+}

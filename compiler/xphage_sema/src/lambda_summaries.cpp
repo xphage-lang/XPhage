@@ -2500,11 +2500,18 @@ void collect_free_vars(const ASTNodePtr& n,
         }
         case NodeKind::VortexStmt: {
             if (!n->children.empty()) collect_free_vars(n->children[0], scopes, out, seen);
-            if (n->children.size() > 1) {
-                scopes.emplace_back();
-                if (!n->value.empty()) scopes.back().insert(n->value);
-                collect_free_vars(n->children[1], scopes, out, seen);
-                scopes.pop_back();
+            for (size_t i = 1; i < n->children.size(); i++) {
+                if (!n->children[i]) continue;
+                if (n->children[i]->kind == NodeKind::FinallyStmt) {
+                    // Finally sees the enclosing scope only — the
+                    // catch variable is not bound in it.
+                    collect_free_vars(n->children[i], scopes, out, seen);
+                } else {
+                    scopes.emplace_back();
+                    if (!n->value.empty()) scopes.back().insert(n->value);
+                    collect_free_vars(n->children[i], scopes, out, seen);
+                    scopes.pop_back();
+                }
             }
             return;
         }

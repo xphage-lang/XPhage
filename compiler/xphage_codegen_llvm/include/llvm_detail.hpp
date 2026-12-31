@@ -203,6 +203,22 @@ public:
     // the nulling + exit call without mutating compile-time
     // owned state.
     void emit_capsule_exits(int to_depth);
+    // `vortex ... finally { ... }` cleanup blocks currently being
+    // generated, innermost last — the LLVM analogue of the IR
+    // builder's finally stack. The block is inlined on every
+    // exit path that crosses it (fallthrough in the VortexStmt
+    // case; return/break/continue/`?` through emit_finally_exits),
+    // with the scope snapshot taken at vortex entry so it sees
+    // the enclosing scope, never try-local shadows.
+    struct FinallyCtx {
+        const ASTNode* block; // the finally Block
+        size_t loop_depth = 0;
+        int capsule_depth = 0;
+        std::vector<Scope> scopes;
+    };
+    std::vector<FinallyCtx> finally_stack_;
+    void emit_finally_exits(Function* fn, size_t min_loop_depth,
+                            int capsule_target);
     // xprt external function cache
     std::unordered_map<std::string, FunctionCallee> xprt_cache;
     // Forge struct types

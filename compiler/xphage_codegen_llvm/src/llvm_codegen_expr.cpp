@@ -1238,9 +1238,9 @@
             store_field(ret_payload, re.type->getElementType(1),
                         r_fail->field_off[0], r_fail->field_types[0], err_val);
         }
+        emit_finally_exits(fn, 0, 0);
         emit_copy_outs();   // a `mut_ref` forge param mutated before `?` must reach the caller
         emit_owned_releases();
-        emit_capsule_exits(0);
         B.CreateRet(B.CreateLoad(re.type, rslot, "q_ret_val"));
 
         // Success: the payload is the value of the whole `?` expression.
@@ -1648,9 +1648,9 @@
                     // backend (xp_type("")), so `ret void` in either
                     // was a verifier error and the exit status was
                     // whatever garbage the caller read.
+                    emit_finally_exits(fn, 0, 0);
                     emit_copy_outs();
                     emit_owned_releases();
-                    emit_capsule_exits(0);
                     Type* rt = fn->getReturnType();
                     if (rt->isVoidTy()) B.CreateRetVoid();
                     else B.CreateRet(Constant::getNullValue(rt));
@@ -1728,9 +1728,14 @@
                             v = deep_clone_value(coerce_value(v, rt), rit->second);
                         v = coerce_value(v, rt);
                     }
+                    // Finally copies run after the return value is
+                    // computed and before copy-outs/releases, so a
+                    // finally block mutating the returned variable
+                    // cannot change the value, but its mutations
+                    // of mut_ref parameters still reach the caller.
+                    emit_finally_exits(fn, 0, 0);
                     emit_copy_outs();
                     emit_owned_releases();
-                    emit_capsule_exits(0);
                     B.CreateRet(v);
                 }
                 break;
@@ -1738,14 +1743,16 @@
 
             case NodeKind::BreakStmt:
                 if (!loop_stack.empty()) {
-                    emit_capsule_exits(loop_stack.back().capsule_depth);
+                    emit_finally_exits(fn, loop_stack.size(),
+                                       loop_stack.back().capsule_depth);
                     B.CreateBr(loop_stack.back().end);
                 }
                 break;
 
             case NodeKind::ContinueStmt:
                 if (!loop_stack.empty()) {
-                    emit_capsule_exits(loop_stack.back().capsule_depth);
+                    emit_finally_exits(fn, loop_stack.size(),
+                                       loop_stack.back().capsule_depth);
                     B.CreateBr(loop_stack.back().cond);
                 }
                 break;
@@ -1815,8 +1822,10 @@
                 auto saved_loops = loop_stack;
                 int saved_capsule_depth = capsule_depth_;
                 auto saved_capsule_owned = capsule_owned_;
+                auto saved_finally = finally_stack_;
                 capsule_depth_ = 0;
                 capsule_owned_.clear();
+                finally_stack_.clear();
                 scopes = {saved_scopes.empty() ? Scope() : saved_scopes[0]};
                 self_forge_.clear();
                 loop_stack.clear();
@@ -1847,6 +1856,7 @@
                 loop_stack = saved_loops;
                 capsule_depth_ = saved_capsule_depth;
                 capsule_owned_ = saved_capsule_owned;
+                finally_stack_ = saved_finally;
                 B.restoreIP(saved); // restore builder
 
                 // Register handler at startup
@@ -1857,13 +1867,37 @@
                 break;
             }
 
-            // ── vortex (try/catch) ────────────────────────────
+            // ── vortex (try/catch/finally) ────────────────────
             case NodeKind::VortexStmt: {
-                if (n.children.size() > 1 && n.children[1])
-                    throw std::runtime_error("vortex with a catch block is not supported "
-                        "by the LLVM backend yet; use --backend=transpiler or --backend=xil");
+                const ASTNode* finally_block = nullptr;
+                for (size_t i = 1; i < n.children.size(); i++) {
+                    if (!n.children[i]) continue;
+                    if (n.children[i]->kind == NodeKind::FinallyStmt) {
+                        if (!n.children[i]->children.empty())
+                            finally_block = n.children[i]->children[0].get();
+                    } else {
+                        throw std::runtime_error("vortex with a catch block is not supported "
+                            "by the LLVM backend yet; use --backend=transpiler");
+                    }
+                }
+                if (finally_block) {
+                    FinallyCtx ctx;
+                    ctx.block = finally_block;
+                    ctx.loop_depth = loop_stack.size();
+                    ctx.capsule_depth = capsule_depth_;
+                    ctx.scopes = scopes;
+                    finally_stack_.push_back(std::move(ctx));
+                }
                 if (!n.children.empty() && n.children[0])
                     gen_block(*n.children[0], fn);
+                if (finally_block) {
+                    finally_stack_.pop_back();
+                    // Fallthrough copy, unless the try block already
+                    // terminated this path (return/break/continue
+                    // inlined their own copy on the way out).
+                    if (!xp_has_terminator(B.GetInsertBlock()))
+                        gen_block(*finally_block, fn);
+                }
                 break;
             }
 

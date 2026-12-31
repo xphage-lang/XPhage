@@ -465,6 +465,19 @@ const Explanation kExplanations[] = {
      "    for v in m.values() { ... }\n"
      "    for x in s.to_vec() { ... }  // Set snapshot\n"
      "    for i in 0..text.len() { ... text.char_at(i) ... }"},
+    {"XP2079", "control transfer escapes a finally block",
+     "A `finally` block runs while another exit from its "
+     "`vortex` statement is already in flight — normal "
+     "completion, `return`, `break`, `continue` or `?` "
+     "propagation. A `return`, `break`, `continue`, `?` or "
+     "`yield` inside the finally block would silently replace "
+     "that exit (in Java it replaces the return value; here it "
+     "is rejected so the exit you wrote is the exit you get). "
+     "Record the outcome in a variable declared before the "
+     "vortex and act on it after the statement:\n\n"
+     "    shadow failed = false\n"
+     "    vortex { work() } finally { failed = check() }\n"
+     "    if failed { return 1 }"},
     {"XP2100", "declarative .xui lowering error",
      "A declarative .xui screen (fusion Name { ... }) is lowered\n"
      "by the compiler to Fusion builder-API calls. XP2100 covers\n"

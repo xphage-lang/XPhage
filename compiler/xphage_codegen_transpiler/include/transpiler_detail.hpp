@@ -648,6 +648,7 @@ private:
     std::unordered_set<std::string> imports_;
     int indent_level_ = 0;
     int capsule_counter_ = 0;
+    int finally_counter_ = 0;
     // Per extern function name, which positional parameters are
     // `str`-typed (and therefore need .c_str() at the call site,
     // since extern "C" functions take const char* not std::string).

@@ -624,6 +624,27 @@ os_argc=1"
 check_eq "user variables named argv/argc at top level (implicit main)" "$(run "$DIR/control/argv_shadow_implicit.xp")" "argv=top-argv! argc=7"
 check_eq "module globals named argv/argc read and written inside pulse main" "$(run "$DIR/control/argv_shadow_global.xp")" "global argv=21 argc=22 sum=43"
 check_eq "probe arm written Pattern => body is a hard error suggesting diverge/->" "$(run "$DIR/control/probe_fat_arrow.xp" | sed 's/\x1b\[[0-9;]*m//g' | grep -o "probe arms are written" | head -1)" "probe arms are written"
+check_eq "vortex/finally runs on fallthrough, return, break, continue and ? (all backends)" "$(run "$DIR/control/vortex_finally.xp")" "finally x=99
+early(1)=2
+try-fallthrough
+finally x=99
+early(0)=99
+body 1
+cleanup 1
+cleanup 2
+body 3
+cleanup 3
+cleanup 4
+try x=2
+finally x=1
+inner try
+inner finally
+outer try
+outer finally
+finally log=ok 6
+finally log=start
+done"
+check_eq "XP2079 return escaping a finally block" "$(err_code "$DIR/control/vortex_finally_escape.xp")" "XP2079"
 
 section "stdlib: string (written in XPhage; expected output computed by a Python oracle)"
 check_file "string: size, shape, search  (57 checks)"                "$DIR/stdlib/string_search.xp"    "$DIR/stdlib/string_search.expected"

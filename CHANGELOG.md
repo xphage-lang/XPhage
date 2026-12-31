@@ -48,6 +48,21 @@ of the release notes, not an afterthought.
   closure/`~link` codegen yet, so stage 2 (self-compile)
   still waits on codegen coverage and driver parity.
 
+- `finally` keyword (vision-book Appendix A, Phase 1 — the
+  oldest missing keyword): `vortex { ... } [catch (e) { ... }]
+  finally { ... }` runs the cleanup block on every exit path —
+  fallthrough, `return`, `break`, `continue` and `?`
+  propagation — on the transpiler (RAII guard), XIL/Lysogen
+  (inlined copies in IR lowering, interleaved innermost-first
+  with capsule exits) and LLVM backends, golden-tested with
+  identical output. The return value is computed before the
+  finally block runs, its names resolve in the enclosing scope,
+  and a transfer escaping it is the new diagnostic XP2079
+  instead of silently replacing the exit in flight; `panic`
+  exits the process and does not run it. `catch` remains
+  transpiler-only (LLVM rejects it, XIL/Lysogen do not lower
+  it), and a bare `vortex { ... }` on the transpiler now emits
+  a plain block instead of ill-formed C++ `try` with no handler.
 - xpcompiler type inference and nexus selection: new
   `xpcompiler_infer` (unification with occurs check,
   literal-variable defaulting, generic instantiation) and

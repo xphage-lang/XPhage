@@ -39,7 +39,8 @@ enum TokenType {
     SYNAPSE,    // API connection
     LINK,       // ~link import
     VOID_KW,    // void type/null
-    VORTEX,     // try/catch
+    VORTEX,     // try/catch/finally
+    FINALLY,    // vortex cleanup block (vision-book Phase 1)
     REALM,      // namespace block
 
     // ── Phase 2 Keywords ─────────────────────────────────────
@@ -243,7 +244,17 @@ enum class NodeKind {
     LinkStmt,       // ~link "module"
     ChronosStmt,    // chronos duration
     EtherStmt,      // ether url data
-    VortexStmt,     // vortex { body } catch(e) { }
+    VortexStmt,     // vortex { body } [catch(e) { }] [finally { }]
+                    // children[0] = try Block; an optional catch Block
+                    // follows (value = error variable name); an optional
+                    // FinallyStmt child comes last. The wrapper kind is
+                    // what tells a finally block apart from a catch
+                    // block when there is no catch, mirroring ElseStmt.
+    FinallyStmt,    // finally { body }  (child of VortexStmt,
+                    // children[0] = Block; runs on every exit path
+                    // out of the vortex — normal, catch, return,
+                    // break, continue, `?` — but not on panic, which
+                    // exits the process)
     VoidStmt,       // void
     SynapseStmt,    // synapse id api
     MatrixStmt,     // matrix name[size]

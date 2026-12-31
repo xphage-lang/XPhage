@@ -172,6 +172,7 @@ std::string node_kind_name(NodeKind k) {
         case NodeKind::ChronosStmt:   return "ChronosStmt";
         case NodeKind::EtherStmt:     return "EtherStmt";
         case NodeKind::VortexStmt:    return "VortexStmt";
+        case NodeKind::FinallyStmt:   return "FinallyStmt";
         case NodeKind::VoidStmt:      return "VoidStmt";
         case NodeKind::SynapseStmt:   return "SynapseStmt";
         case NodeKind::MatrixStmt:    return "MatrixStmt";

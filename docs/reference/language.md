@@ -32,6 +32,7 @@ not listed here is not part of the working language today.
 | `emit` / `absorb` | `emit "name" {}` / `absorb "name" { ... }` | Event bus (golden-tested in `tests/golden/events/`) |
 | `own` / `ref` / `mut_ref` | `param: mut_ref T` | Ownership qualifiers on parameters |
 | `capsule` | `capsule request { ... }` | Lexical arena region (Lysogen Phase 2) |
+| `vortex` / `finally` | `vortex { ... } finally { ... }` | Cleanup block that runs on every exit path — fallthrough, `return`, `break`, `continue`, `?` — on every backend; the return value is computed before it runs, and a transfer escaping it is XP2079. `panic` exits the process and does not run it. An optional `catch (e) { ... }` may sit between the two blocks, but catch is transpiler-only today (it catches C++ exceptions; the LLVM backend rejects it, XIL/Lysogen do not lower it) |
 | `?` | `expr?` | Propagate `Err`/`None` from a `Result`/`Option`-returning pulse |
 | `\|>` | `x \|> f \|> g` | Pipeline: `g(f(x))` |
 | lambda | `\|x: int\| x * 2`, `\|\| -> int { ... }` | Closure value of type `pulse(int) -> int`; captures by value (snapshot; mutated captured `shadow` persists inside the closure, shared between copies) |
@@ -39,7 +40,7 @@ not listed here is not part of the working language today.
 
 Not working today (they appeared in older documents): **`yield`**
 (generators; emits unsupported
-code), **`quantum`** (threads), **`vortex`**, **`ether`**, **`synapse`**,
+code), **`quantum`** (threads), **`ether`**, **`synapse`**,
 **`matrix`**, **`fusion`** (Fusion UI is an unimplemented roadmap package),
 and **`scan`** as a statement (console input is `io`'s `input()`).
 

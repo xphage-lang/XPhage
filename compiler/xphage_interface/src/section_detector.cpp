@@ -419,8 +419,15 @@ static std::string node_to_source(const ASTNode& n, int ind) {
             std::ostringstream s;
             s << I << "vortex ";
             if (!n.children.empty()) s << block_to_src(*n.children[0], ind);
-            if (n.children.size() > 1) {
-                s << " catch (" << (n.value.empty() ? "e" : n.value) << ") " << block_to_src(*n.children[1], ind);
+            for (size_t i = 1; i < n.children.size(); i++) {
+                if (!n.children[i]) continue;
+                if (n.children[i]->kind == NodeKind::FinallyStmt) {
+                    if (!n.children[i]->children.empty())
+                        s << " finally " << block_to_src(*n.children[i]->children[0], ind);
+                } else {
+                    s << " catch (" << (n.value.empty() ? "e" : n.value) << ") "
+                      << block_to_src(*n.children[i], ind);
+                }
             }
             return s.str();
         }

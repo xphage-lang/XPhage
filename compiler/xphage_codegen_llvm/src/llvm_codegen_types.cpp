@@ -84,6 +84,48 @@
             emit_capsule_exit_one(false, d - 1);
     }
 
+    // Inline every finally copy an exit crosses, innermost
+    // first, interleaved with the capsule exits it crosses in
+    // the same order — the LLVM analogue of the IR builder's
+    // lower_finally_exits. `min_loop_depth` selects the crossed
+    // blocks (0 for return/`?`, loop_stack.size() for break/
+    // continue); `capsule_target` is the depth the exit lands
+    // at. Each copy is generated with the scope snapshot taken
+    // at vortex entry. Compile-time state is restored after:
+    // the exit is one alternative path among several.
+    void ASTCodegen::emit_finally_exits(Function* fn,
+                                        size_t min_loop_depth,
+                                        int capsule_target) {
+        int capsule_here = capsule_depth_;
+        auto emit_capsules_to = [&](int to_depth) {
+            if (capsule_here <= to_depth) return;
+            int saved = capsule_depth_;
+            capsule_depth_ = capsule_here;
+            emit_capsule_exits(to_depth);
+            capsule_depth_ = saved;
+            capsule_here = to_depth;
+        };
+        std::vector<FinallyCtx> crossed;
+        for (auto& ctx : finally_stack_)
+            if (ctx.loop_depth >= min_loop_depth) crossed.push_back(ctx);
+        for (auto it = crossed.rbegin(); it != crossed.rend(); ++it) {
+            emit_capsules_to(std::max(it->capsule_depth, capsule_target));
+            auto saved_scopes = scopes;
+            auto saved_finally = finally_stack_;
+            int saved_capsule_depth = capsule_depth_;
+            scopes = it->scopes;
+            // Transfers inside the copy belong to the copy; sema
+            // (XP2079) rejected any that would escape it.
+            finally_stack_.clear();
+            capsule_depth_ = it->capsule_depth;
+            gen_block(*it->block, fn);
+            scopes = std::move(saved_scopes);
+            finally_stack_ = std::move(saved_finally);
+            capsule_depth_ = saved_capsule_depth;
+        }
+        emit_capsules_to(capsule_target);
+    }
+
     // The value type a `ref T` / `mut_ref T` parameter aliases, or
     // nullptr when the type string is not a by-reference parameter.
     // Every T qualifies -- forge, enum, tuple, closure, Vec/Map/Set
@@ -1579,8 +1621,10 @@
         auto saved_loops = loop_stack;
         int saved_capsule_depth = capsule_depth_;
         auto saved_capsule_owned = capsule_owned_;
+        auto saved_finally = finally_stack_;
         capsule_depth_ = 0;
         capsule_owned_.clear();
+        finally_stack_.clear();
         auto saved_owned = cur_owned_;
         bool saved_owned_active = owned_active_;
         auto saved_temps = temp_scopes_;
@@ -1653,6 +1697,7 @@
         loop_stack = saved_loops;
         capsule_depth_ = saved_capsule_depth;
         capsule_owned_ = saved_capsule_owned;
+        finally_stack_ = saved_finally;
         cur_owned_ = saved_owned;
         owned_active_ = saved_owned_active;
         temp_scopes_ = saved_temps;

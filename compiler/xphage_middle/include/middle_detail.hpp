@@ -359,6 +359,30 @@ public:
     };
     std::vector<ScopeFrame> scope_frames;
 
+    // `vortex ... finally { ... }` cleanup blocks currently being
+    // lowered, innermost last. There is no exception unwinding in
+    // the IR, so the finally block is inlined on every exit path
+    // that crosses it: fallthrough (in the VortexStmt lowering),
+    // return, break, continue and `?` propagation (through
+    // lower_finally_exits in ir_lower.cpp). Each entry snapshots
+    // the name-resolution state at vortex entry, because the
+    // finally block sees the enclosing scope — a copy inlined at
+    // a `return` inside the try block must not resolve names to
+    // try-local shadows. loop_depth / capsule_depth record what
+    // the exit crosses: break/continue only run finally blocks
+    // entered inside the target loop, and capsule exits interleave
+    // innermost-first with finally copies.
+    struct FinallyCtx {
+        ASTNodePtr block; // the finally Block
+        size_t loop_depth = 0;
+        int capsule_depth = 0;
+        std::unordered_map<std::string, std::string> var_types;
+        std::unordered_map<std::string, std::string> binding_aliases;
+        std::unordered_map<std::string, std::string> live_global_aliases;
+        std::vector<ScopeFrame> scope_frames;
+    };
+    std::vector<FinallyCtx> finally_stack;
+
     bool ir_name_in_use(const std::string& nm) const {
         if (cur_fn) for (auto& prm : cur_fn->params) if (prm.name == nm) return true;
         for (auto& kv : binding_aliases) if (kv.second == nm) return true;
@@ -561,13 +585,14 @@ struct BuilderState {
     bool self_is_ptr;
     int capsule_depth;
     std::vector<int> loop_capsule_depths;
+    std::vector<IRBuilder::FinallyCtx> finally_stack;
 };
 
 inline BuilderState save_state(IRBuilder& b) {
     return {b.cur_fn, b.cur_blk, b.var_types, b.binding_aliases,
             b.live_global_aliases, b.name_isolation, b.isolated_realm,
             b.loop_stack, b.scope_frames, b.self_is_ptr,
-            b.capsule_depth, b.loop_capsule_depths};
+            b.capsule_depth, b.loop_capsule_depths, b.finally_stack};
 }
 inline void restore_state(IRBuilder& b, BuilderState&& st) {
     b.cur_fn = st.cur_fn;
@@ -582,6 +607,7 @@ inline void restore_state(IRBuilder& b, BuilderState&& st) {
     b.self_is_ptr = st.self_is_ptr;
     b.capsule_depth = st.capsule_depth;
     b.loop_capsule_depths = std::move(st.loop_capsule_depths);
+    b.finally_stack = std::move(st.finally_stack);
 }
 
 inline std::string fresh_closure_name(IRBuilder& b, const char* base) {

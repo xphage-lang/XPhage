@@ -1,0 +1,71 @@
+// vortex/finally (vision-book Phase 1): the finally block runs on
+// every exit path — fallthrough, return, break, continue and `?`
+// propagation — on every backend. The return value is computed
+// before finally runs, so mutating the returned variable inside
+// finally does not change it; names in finally resolve in the
+// enclosing scope, never to try-local shadows.
+~link "core"
+
+pulse early(n: int) -> int {
+    shadow x = n
+    vortex {
+        if n > 0 { return x + 1 }
+        beam "try-fallthrough"
+    } finally {
+        x = 99
+        beam f"finally x={x}"
+    }
+    return x
+}
+
+pulse may_fail(n: int) -> Result<int, str> {
+    if n < 0 { return Result.Err("neg") }
+    return Result.Ok(n * 2)
+}
+
+pulse run(n: int) -> Result<int, str> {
+    shadow log = "start"
+    vortex {
+        atom v = may_fail(n)?
+        log = f"ok {v}"
+    } finally {
+        beam f"finally log={log}"
+    }
+    return Result.Ok(0)
+}
+
+pulse main() {
+    beam f"early(1)={early(1)}"
+    beam f"early(0)={early(0)}"
+    shadow i = 0
+    while i < 5 {
+        i = i + 1
+        vortex {
+            if i == 2 { continue }
+            if i == 4 { break }
+            beam f"body {i}"
+        } finally {
+            beam f"cleanup {i}"
+        }
+    }
+    shadow x = 1
+    vortex {
+        shadow x = 2
+        beam f"try x={x}"
+    } finally {
+        beam f"finally x={x}"
+    }
+    vortex {
+        vortex {
+            beam "inner try"
+        } finally {
+            beam "inner finally"
+        }
+        beam "outer try"
+    } finally {
+        beam "outer finally"
+    }
+    atom a = run(3)
+    atom b = run(-1)
+    beam "done"
+}

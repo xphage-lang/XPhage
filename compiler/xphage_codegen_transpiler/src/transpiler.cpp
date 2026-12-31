@@ -234,6 +234,22 @@ struct _xp_capsule_guard {
     _xp_capsule_guard(const _xp_capsule_guard&) = delete;
     _xp_capsule_guard& operator=(const _xp_capsule_guard&) = delete;
 };
+// -- finally guard: a `vortex ... finally { ... }` cleanup block
+// becomes a capture-by-reference lambda held by this RAII guard
+// for the whole vortex statement, so the cleanup runs on every
+// exit path — fallthrough, catch, break, continue, return and
+// exception unwinding — after the catch block, exactly as the
+// IR/LLVM backends run their inlined copies. Sema (XP2079)
+// rejects a transfer escaping the finally block, so the lambda
+// never needs to override the exit already in flight. Panic
+// exits the process and does not run finally, on any backend.
+template <typename _XpFinallyFn>
+struct _xp_finally_guard {
+    _XpFinallyFn _xp_fn;
+    ~_xp_finally_guard() { _xp_fn(); }
+    _xp_finally_guard(const _xp_finally_guard&) = delete;
+    _xp_finally_guard& operator=(const _xp_finally_guard&) = delete;
+};
 )XP_CAPSULE_GUARD";
         hdr << R"XP_TASK_BOX(
 // -- task closure box: the C ABI of a `pulse() -> int` value crossing

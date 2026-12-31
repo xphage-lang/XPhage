@@ -975,9 +975,22 @@ For concurrency today, use tasks (above).
 (`co_yield` is emitted without coroutine support). Generators are
 **roadmap**; do not rely on `yield`.
 
+### vortex / finally — cleanup on every exit
+
+`vortex { ... } finally { ... }` runs the finally block on every
+exit path out of the vortex block — fallthrough, `return`, `break`,
+`continue`, and `?` propagation — on every backend, golden-tested in
+`tests/golden/control/vortex_finally.xp`. The return value is
+computed before the finally block runs, names in the finally block
+resolve in the enclosing scope, and a `return`/`break`/`continue`/`?`
+escaping the finally block is rejected (XP2079) instead of silently
+replacing the exit already in flight. `panic` exits the process and
+does not run the finally block. An optional `catch (e) { ... }` may
+sit between the two blocks, but catch is transpiler-only today.
+
 ### Not documented as working
 
-`quantum`, `vortex`, `glob` results, and `scan` appeared in
+`quantum`, `glob` results, and `scan` appeared in
 earlier versions of this manual with usage claims that could not be
 verified against the current compiler (a `quantum { ... }` block produces
 no observable execution; `glob` returns a value whose element access does

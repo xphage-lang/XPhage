@@ -19,6 +19,43 @@ using namespace detail;
 
 
 namespace {
+
+// XP2079 scan: a control transfer that would escape a `finally`
+// block. `return`, `?` and `yield` always escape; `break` /
+// `continue` escape only when they are not inside a loop nested
+// in the finally block itself. A nested pulse/lambda/absorb is
+// a boundary (its transfers are its own), and a nested
+// FinallyStmt is left to its own check so one bad transfer is
+// reported once. Returns the offending node, or nullptr.
+const ASTNode* finally_escaping_transfer(const ASTNodePtr& n, int loop_depth) {
+    if (!n) return nullptr;
+    switch (n->kind) {
+        case NodeKind::ReturnStmt:
+        case NodeKind::PropagateExpr:
+        case NodeKind::YieldStmt:
+            return n.get();
+        case NodeKind::BreakStmt:
+        case NodeKind::ContinueStmt:
+            return loop_depth == 0 ? n.get() : nullptr;
+        case NodeKind::PulseDecl:
+        case NodeKind::AsyncPulseDecl:
+        case NodeKind::LambdaExpr:
+        case NodeKind::AbsorbStmt:
+        case NodeKind::FinallyStmt:
+            return nullptr;
+        case NodeKind::WhileStmt:
+        case NodeKind::ForStmt:
+            loop_depth++;
+            break;
+        default:
+            break;
+    }
+    for (auto& c : n->children)
+        if (const ASTNode* bad = finally_escaping_transfer(c, loop_depth))
+            return bad;
+    return nullptr;
+}
+
 } // namespace
 
 bool SemanticAnalyzer::check_assignable(const std::string& expected, const std::string& actual,
@@ -984,23 +1021,60 @@ void SemanticAnalyzer::check_stmt(const ASTNodePtr& stmt) {
         }
 
         case NodeKind::VortexStmt: {
+            // children[0] = try Block; then an optional catch Block
+            // (value = error variable); then an optional
+            // FinallyStmt wrapper. The finally block is checked in
+            // the enclosing scope — names declared inside the try
+            // or catch blocks are not visible in it, on any backend.
             if (!stmt->children.empty() && stmt->children[0] &&
                 stmt->children[0]->kind == NodeKind::Block)
                 check_block(stmt->children[0]);
-            if (stmt->children.size() > 1 && stmt->children[1]) {
-                symtab_.push_scope();
-                if (!stmt->value.empty()) {
-                    Symbol sym;
-                    sym.name = stmt->value;
-                    sym.kind = SymbolKind::Variable;
-                    sym.type = "str";
-                    sym.declared_at = stmt->span;
-                    sym.is_used = true;
-                    declare_sym(sym);
+            for (size_t i = 1; i < stmt->children.size(); i++) {
+                auto& part = stmt->children[i];
+                if (!part) continue;
+                if (part->kind == NodeKind::FinallyStmt) {
+                    if (!part->children.empty() && part->children[0])
+                        check_block(part->children[0]);
+                    // XP2079: a transfer escaping the finally block
+                    // would silently override the exit already in
+                    // flight (the return value, the break target),
+                    // and the backends cannot even agree on that
+                    // override — so it is rejected here, teaching
+                    // the restructure instead.
+                    if (const ASTNode* bad = part->children.empty()
+                            ? nullptr
+                            : finally_escaping_transfer(part->children[0], 0)) {
+                        const char* what =
+                            bad->kind == NodeKind::ReturnStmt ? "return" :
+                            bad->kind == NodeKind::BreakStmt ? "break" :
+                            bad->kind == NodeKind::ContinueStmt ? "continue" :
+                            bad->kind == NodeKind::YieldStmt ? "yield" : "?";
+                        error("XP2079", bad->span,
+                              std::string("`") + what +
+                                  "` cannot escape a `finally` block",
+                              (uint32_t)std::string(what).size(),
+                              "the finally block runs while another exit "
+                              "(normal completion, return, break, continue) "
+                              "is already in flight, so a transfer out of it "
+                              "would silently replace that exit; record the "
+                              "outcome in a variable inside the finally block "
+                              "and act on it after the vortex statement");
+                    }
+                } else {
+                    symtab_.push_scope();
+                    if (!stmt->value.empty()) {
+                        Symbol sym;
+                        sym.name = stmt->value;
+                        sym.kind = SymbolKind::Variable;
+                        sym.type = "str";
+                        sym.declared_at = stmt->span;
+                        sym.is_used = true;
+                        declare_sym(sym);
+                    }
+                    if (part->kind == NodeKind::Block) check_block(part);
+                    else check_stmt(part);
+                    symtab_.pop_scope();
                 }
-                if (stmt->children[1]->kind == NodeKind::Block) check_block(stmt->children[1]);
-                else check_stmt(stmt->children[1]);
-                symtab_.pop_scope();
             }
             break;
         }

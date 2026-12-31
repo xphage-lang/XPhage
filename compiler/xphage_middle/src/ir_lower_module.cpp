@@ -105,6 +105,7 @@ std::string lower_lambda(const ASTNode& n, IRBuilder& b) {
     b.loop_stack.clear();
     b.capsule_depth = 0;
     b.loop_capsule_depths.clear();
+    b.finally_stack.clear(); // a return inside the lambda is its own
     b.scope_frames.clear();
     b.self_is_ptr = false;
     for (auto& c : captures) {
