@@ -16,6 +16,8 @@
 //   * budget as a contract, checked before each step
 //   * every run appends to a trace; same trace = same replay
 
+~link "string"
+
 // ── Capabilities ──────────────────────────────────────────────
 // A capability is an opaque token value. Code that was not handed
 // the token cannot perform the effect; there is no ambient file,
