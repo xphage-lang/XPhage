@@ -1,0 +1,107 @@
+// xpcompiler_ast -- arena AST (rustc_ast analogue).
+// Nodes are index-addressed values in one Vec (like rustc's
+// index-based arenas): children are node indices, -1 means none,
+// and statement/item/argument lists link through `c` (next).
+
+atom ND_MODULE: int = 1
+atom ND_PULSE: int = 2
+atom ND_PARAM: int = 3
+atom ND_BLOCK: int = 4
+atom ND_ATOM: int = 5
+atom ND_SHADOW: int = 6
+atom ND_RETURN: int = 7
+atom ND_IF: int = 8
+atom ND_WHILE: int = 9
+atom ND_EXPR_STMT: int = 10
+atom ND_ASSIGN: int = 11
+atom ND_BINARY: int = 12
+atom ND_UNARY: int = 13
+atom ND_CALL: int = 14
+atom ND_IDENT: int = 15
+atom ND_INT: int = 16
+atom ND_FLOAT: int = 17
+atom ND_STR: int = 18
+atom ND_BOOL: int = 19
+atom ND_FIELD: int = 20
+atom ND_FORGE: int = 21
+atom ND_FIELD_DECL: int = 22
+
+forge Node {
+    kind: int = 0
+    text: str = ""
+    aux: str = ""
+    value: int = 0
+    lo: int = 0
+    hi: int = 0
+    a: int = -1
+    b: int = -1
+    c: int = -1
+}
+
+pulse ast_new(nodes: mut_ref Vec<Node>, kind: int, text: str, lo: int, hi: int) -> int {
+    nodes.push(spawn Node { kind: kind text: text lo: lo hi: hi })
+    return nodes.len() - 1
+}
+
+pulse ast_set_a(nodes: mut_ref Vec<Node>, idx: int, child: int) -> int {
+    shadow node = nodes.get(idx)
+    node.a = child
+    nodes.set(idx, node)
+    return idx
+}
+
+pulse ast_set_b(nodes: mut_ref Vec<Node>, idx: int, child: int) -> int {
+    shadow node = nodes.get(idx)
+    node.b = child
+    nodes.set(idx, node)
+    return idx
+}
+
+pulse ast_set_c(nodes: mut_ref Vec<Node>, idx: int, child: int) -> int {
+    shadow node = nodes.get(idx)
+    node.c = child
+    nodes.set(idx, node)
+    return idx
+}
+
+pulse ast_kind_name(kind: int) -> str {
+    if kind == 1 { return "module" }
+    if kind == 2 { return "pulse" }
+    if kind == 3 { return "param" }
+    if kind == 4 { return "block" }
+    if kind == 5 { return "atom" }
+    if kind == 6 { return "shadow" }
+    if kind == 7 { return "return" }
+    if kind == 8 { return "if" }
+    if kind == 9 { return "while" }
+    if kind == 10 { return "expr_stmt" }
+    if kind == 11 { return "assign" }
+    if kind == 12 { return "binary" }
+    if kind == 13 { return "unary" }
+    if kind == 14 { return "call" }
+    if kind == 15 { return "ident" }
+    if kind == 16 { return "int" }
+    if kind == 17 { return "float" }
+    if kind == 18 { return "str" }
+    if kind == 19 { return "bool" }
+    if kind == 20 { return "field" }
+    if kind == 21 { return "forge" }
+    if kind == 22 { return "field_decl" }
+    return "node"
+}
+
+pulse ast_dump(nodes: ref Vec<Node>, idx: int, depth: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    shadow indent: str = ""
+    shadow i: int = 0
+    while i < depth {
+        indent = f"{indent}  "
+        i += 1
+    }
+    beam f"{indent}{ast_kind_name(node.kind)} {node.text} @{node.lo}..{node.hi}"
+    ast_dump(nodes, node.a, depth + 1)
+    ast_dump(nodes, node.b, depth + 1)
+    ast_dump(nodes, node.c, depth)
+    return 1
+}
