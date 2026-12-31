@@ -1,0 +1,26 @@
+// xpcompiler_abi -- type layout (rustc_abi analogue).
+// Sizes and alignments in bytes for a given pointer width;
+// layout queries feed codegen and FFI, never guesswork.
+
+pulse abi_type_size(name: str, pointer_bits: int) -> int {
+    if name == "bool" || name == "i8" || name == "u8" { return 1 }
+    if name == "i16" || name == "u16" { return 2 }
+    if name == "i32" || name == "u32" || name == "f32" || name == "char" { return 4 }
+    if name == "i64" || name == "u64" || name == "f64" || name == "float" { return 8 }
+    if name == "int" || name == "str" { return pointer_bits / 8 }
+    return -1
+}
+
+pulse abi_type_align(name: str, pointer_bits: int) -> int {
+    atom size: int = abi_type_size(name, pointer_bits)
+    if size < 0 { return -1 }
+    if size > 8 { return 8 }
+    return size
+}
+
+pulse abi_align_up(offset: int, align: int) -> int {
+    if align <= 1 { return offset }
+    atom rem: int = offset % align
+    if rem == 0 { return offset }
+    return offset + (align - rem)
+}
