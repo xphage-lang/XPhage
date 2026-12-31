@@ -1,0 +1,41 @@
+// Sample — a bounded agent tool run: capability check,
+// budget contract and a replayable trace, end to end.
+// Run: xphage samples/agent_tool_run.xp
+//
+// The "model" here is a fixed plan so the sample is
+// deterministic; a real host would validate model output
+// against each tool's JSON schema before binding it.
+
+~link "agent"
+
+pulse run_step(cap: Capability, tool: Tool, target: str,
+budget: Budget, trace: Trace) -> Trace {
+    if !capability_allows(cap, tool.capability, target) {
+        return trace_record(trace, f"denied {tool.name} {target}")
+    }
+    if !budget_can_spend(budget, 50) {
+        return trace_record(trace, f"over budget {tool.name}")
+    }
+    return trace_record(trace, f"ran {tool.name} {target}")
+}
+
+pulse main() -> int {
+    atom read_docs = capability_new("fs.read", "docs/")
+    atom reader = tool_new("read_doc", "fs.read", "{}", "{}")
+    shadow budget = budget_new(2, 1000)
+    shadow trace = trace_new()
+
+    trace = run_step(read_docs, reader, "docs/guide.md", budget, trace)
+    budget = budget_spend(budget, 50)
+    trace = run_step(read_docs, reader, "secrets/key.txt", budget, trace)
+    trace = run_step(read_docs, reader, "docs/api.md", budget, trace)
+    budget = budget_spend(budget, 50)
+    trace = run_step(read_docs, reader, "docs/faq.md", budget, trace)
+
+    shadow i: int = 0
+    while i < trace.events.len() {
+        beam trace.events.get(i)
+        i += 1
+    }
+    return 0
+}
