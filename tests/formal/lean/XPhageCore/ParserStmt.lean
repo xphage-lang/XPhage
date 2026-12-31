@@ -102,9 +102,11 @@ namespace XPhageCore
    §14.15 "The `try` Statement" (a try block with an
    optional catch clause carrying an optional binding
    identifier; the compiler also accepts a `finally`
-   cleanup block after the catch clause, which this
-   layer does not model yet — the modelled fragment is
-   the try/catch shape only).  The model
+   cleanup block after the catch clause — its
+   completion semantics and XP2079 escape scan are
+   mechanized in the Finally layer, while this
+   layer's modelled fragment is the try/catch parse
+   shape only).  The model
    and proofs are this project's own, no code copied. -/
 
 namespace ParserStmtForms
