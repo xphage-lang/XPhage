@@ -1,0 +1,49 @@
+// XPhage example 09 — TOML manifests and SemVer constraints
+// Run: xphage examples/09_toml_semver.xp
+//
+// The manifest layer a self-hosted compiler/XPM needs: parse an
+// xpm.toml document, read fields out of it, and check a version
+// against a dependency requirement.
+
+~link "toml"
+~link "semver"
+
+pulse main() -> int {
+    atom manifest = "[package]\nname = \"demo\"\nversion = \"0.3.4\"\n\n[dependencies]\njson = \"^1.2.0\"\n"
+    atom parsed = toml_parse(manifest)
+    probe parsed {
+        diverge Result.Ok(doc) -> {
+            beam toml_stringify(doc)
+            atom version = toml_get_path(doc, "package.version")
+            probe version {
+                diverge Option.Some(v) -> {
+                    atom text = toml_as_string(v)
+                    probe text {
+                        diverge Option.Some(s) -> {
+                            atom sv = semver_parse(s)
+                            probe sv {
+                                diverge Result.Ok(parsed_v) -> {
+                                    atom ok = semver_satisfies(parsed_v, "^0.3.0")
+                                    probe ok {
+                                        diverge Result.Ok(yes) -> {
+                                            beam f"{s} satisfies ^0.3.0: {yes}"
+                                        }
+                                        diverge Result.Err(e) -> { beam e }
+                                    }
+                                }
+                                diverge Result.Err(e) -> { beam e }
+                            }
+                        }
+                        diverge Option.None -> { beam "version is not a string" }
+                    }
+                }
+                diverge Option.None -> { beam "no package.version" }
+            }
+        }
+        diverge Result.Err(e) -> {
+            beam f"manifest error at byte {e.position}: {e.message}"
+            return 1
+        }
+    }
+    return 0
+}

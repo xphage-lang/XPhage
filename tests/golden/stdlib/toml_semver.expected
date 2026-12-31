@@ -1,0 +1,293 @@
+== doc 0
+title = "xpm manifest"
+[dependencies]
+json = "^1.2.0"
+[package]
+edition = 2026
+name = "demo"
+version = "0.3.4"
+[[bin]]
+name = "demo"
+path = "src/main.xp"
+[[bin]]
+name = "demo-tool"
+
+roundtrip=true
+== doc 1
+bin = 10
+dec = 1000000
+exp = 1e+06
+hex = 3735928559
+ld = 1979-05-27
+ldt = 1979-05-27T07:32:00
+lie = false
+lt = 07:32:00.5
+neg = -42
+negf = -0.01
+oct = 493
+odt = 1979-05-27T07:32:00Z
+off = 1979-05-27T07:32:00.999-08:00
+pi = 3.14159
+plus = 99
+small = 6.626e-34
+truth = true
+zero = 0
+
+roundtrip=true
+== doc 2
+basic = "tab\tnl\nquote\" unié 😀"
+joined = "abc def"
+literal = "C:\\path\\no\\escapes"
+ml = "first line\nsecond \"quoted\" and \"\" pair\n"
+mllit = "raw \\ text\n"
+
+roundtrip=true
+== doc 3
+empty_arr = []
+ints = [1, 2, 3]
+mixed = [1, "a", [true], {x = 1}]
+multi = [1, 2]
+nested = [[1, 2], ["a", "b"]]
+[empty_inline]
+[point]
+x = 1
+y = 2
+[[points]]
+x = 1
+[[points]]
+x = 2
+
+roundtrip=true
+== doc 4
+"" = 3
+"dotted.key" = 1
+"literal key" = 2
+[a]
+e = 6
+[a.b]
+c = 4
+d = 5
+
+roundtrip=true
+== doc 5
+[fruit]
+[fruit.apple]
+[fruit.apple.texture]
+smooth = true
+[x]
+v = 2
+[x.fruit]
+[x.fruit.apple]
+color = "red"
+[x.y]
+[x.y.z]
+w = 1
+
+roundtrip=true
+== doc 6
+[[fruits]]
+name = "apple"
+[fruits.physical]
+color = "red"
+[[fruits.varieties]]
+name = "fuji"
+[[fruits]]
+name = "banana"
+[fruits.physical]
+color = "yellow"
+
+roundtrip=true
+== doc 7
+key = "value"
+[table]
+other = 1
+
+roundtrip=true
+== doc 8
+
+roundtrip=true
+== doc 9
+
+roundtrip=true
+== doc 10
+a = 1.0
+b = 1e+20
+c = 0.1
+d = 123456.0
+e = inf
+f = -inf
+g = nan
+
+roundtrip=true
+== doc 11
+max = 9223372036854775807
+min = -9223372036854775808
+
+roundtrip=true
+== doc 12
+9lives = 5
+Apple = 2
+_underscore = 4
+apple = 3
+zebra = 1
+
+roundtrip=true
+== doc 13
+ctrl = "a\u0001b\u007fc"
+emoji = "héllo 😀"
+
+roundtrip=true
+== doc 14
+[a]
+e = 3
+[a.b]
+c = 1
+d = 2
+
+roundtrip=true
+== doc 15
+[a]
+[a.b]
+[a.b.c]
+[a.b.c.d]
+leaf = true
+[only]
+[[only.items]]
+n = 1
+[[only.items]]
+n = 2
+
+roundtrip=true
+== doc 16
+a = 2026-12-31T23:59:59+05:30
+b = 2024-02-29
+c = 00:00:00
+
+roundtrip=true
+== bad 0 invalid
+== bad 1 invalid
+== bad 2 invalid
+== bad 3 invalid
+== bad 4 invalid
+== bad 5 invalid
+== bad 6 invalid
+== bad 7 invalid
+== bad 8 invalid
+== bad 9 invalid
+== bad 10 invalid
+== bad 11 invalid
+== bad 12 invalid
+== bad 13 invalid
+== bad 14 invalid
+== bad 15 invalid
+== bad 16 invalid
+== bad 17 invalid
+== bad 18 invalid
+== bad 19 invalid
+== bad 20 invalid
+== bad 21 invalid
+== bad 22 invalid
+== bad 23 invalid
+== bad 24 invalid
+== bad 25 invalid
+== bad 26 invalid
+== bad 27 invalid
+== bad 28 invalid
+== bad 29 invalid
+== ours 0 invalid
+== ours 1 invalid
+== ours 2 invalid
+== ours 3 invalid
+accessor name=demo version=0.3.4 edition=2026 bins=2 kind=array missing=none
+sv 0.0.0 -> 0.0.0 pre=false
+sv 1.2.3 -> 1.2.3 pre=false
+sv 10.20.30 -> 10.20.30 pre=false
+sv 1.0.0-alpha -> 1.0.0-alpha pre=true
+sv 1.0.0-alpha.1 -> 1.0.0-alpha.1 pre=true
+sv 1.0.0-alpha.beta -> 1.0.0-alpha.beta pre=true
+sv 1.0.0-beta -> 1.0.0-beta pre=true
+sv 1.0.0-beta.2 -> 1.0.0-beta.2 pre=true
+sv 1.0.0-beta.11 -> 1.0.0-beta.11 pre=true
+sv 1.0.0-rc.1 -> 1.0.0-rc.1 pre=true
+sv 1.0.0 -> 1.0.0 pre=false
+sv 1.2.3+build.42 -> 1.2.3+build.42 pre=false
+sv 0.3.4 -> 0.3.4 pre=false
+sv 1.0.0-x-y-z.- -> 1.0.0-x-y-z.- pre=true
+sv 999999999.0.0 -> 999999999.0.0 pre=false
+sv  -> invalid
+sv 1 -> invalid
+sv 1.2 -> invalid
+sv 01.2.3 -> invalid
+sv 1.02.3 -> invalid
+sv 1.2.03 -> invalid
+sv 1.2.3- -> invalid
+sv 1.2.3-alpha..1 -> invalid
+sv 1.2.3-alpha.01 -> invalid
+sv v1.2.3 -> invalid
+sv 1.2.3+ -> invalid
+sv 1.2.x -> invalid
+sv  1.2.3 -> invalid
+sv 1.2.3  -> invalid
+sv 1.2.3-alpha_beta -> invalid
+sv 1.2.3.4 -> invalid
+sv -1.2.3 -> invalid
+sv 1.2.3-+build -> invalid
+cmp 1.0.0-alpha 1.0.0-alpha.1 = -1
+cmp 1.0.0-alpha.1 1.0.0-alpha.beta = -1
+cmp 1.0.0-alpha.beta 1.0.0-beta = -1
+cmp 1.0.0-beta 1.0.0-beta.2 = -1
+cmp 1.0.0-beta.2 1.0.0-beta.11 = -1
+cmp 1.0.0-beta.11 1.0.0-rc.1 = -1
+cmp 1.0.0-rc.1 1.0.0 = -1
+cmp 1.0.0 1.0.0 = 0
+cmp 2.1.1 2.1.0 = 1
+cmp 0.1.10 0.1.9 = 1
+cmp 1.0.0+build 1.0.0+other = 0
+cmp 1.0.0-1 1.0.0-alpha = -1
+cmp 1.0.0-99999999999999999999 1.0.0-100000000000000000000 = -1
+cmp 1.0.0-alpha 1.0.0-alpha.1 = -1
+sat 1.9.9 [^1.2.3] = true
+sat 2.0.0 [^1.2.3] = false
+sat 1.2.2 [^1.2.3] = false
+sat 0.2.9 [^0.2.3] = true
+sat 0.3.0 [^0.2.3] = false
+sat 0.0.3 [^0.0.3] = true
+sat 0.0.4 [^0.0.3] = false
+sat 0.3.9 [^0.3.4] = true
+sat 0.4.0 [^0.3.4] = false
+sat 1.2.9 [~1.2.3] = true
+sat 1.3.0 [~1.2.3] = false
+sat 1.9.0 [~1] = true
+sat 2.0.0 [~1] = false
+sat 1.2.7 [1.2.x] = true
+sat 1.3.0 [1.2.x] = false
+sat 1.99.0 [1.x] = true
+sat 2.0.0 [1.*] = false
+sat 9.9.9 [*] = true
+sat 1.5.0 [>=1.2, <2.0.0] = true
+sat 2.0.0 [>=1.2, <2.0.0] = false
+sat 1.3.0 [>1.2] = true
+sat 1.2.9 [>1.2] = false
+sat 1.2.9 [<=1.2] = true
+sat 1.3.0 [<=1.2] = false
+sat 1.2.4 [!=1.2.3] = true
+sat 1.2.3 [!=1.2.3] = false
+sat 1.2.0 [=1.2] = true
+sat 1.0.0-alpha [<1.0.0] = true
+sat 1.2.3 [1.2.3] = true
+sat 1.2.3 [] = true
+sat 0.1.0 [^0] = true
+sat 1.0.0 [^0] = false
+sat 0.0.9 [~0.0] = true
+sat 0.1.0 [~0.0] = false
+sat 1.2.3 [^] = err
+sat 1.2.3 [>=] = err
+sat 1.2.3 [1.2.3.4] = err
+sat 1.2.3 [^01.2] = err
+sat 1.2.3 [>=1.2,,<2] = err
+sat 1.2.3 [x.2] = err
+sat 1.2.3 [1.x.3] = err
+sat 1.2.3 [=>1.2.3] = err
+sat 1.2.3 [~1.2.3-] = err
+sat 1.2.3 [>=1.2-alpha] = err
+bump 2.0.0 1.3.0 1.2.4

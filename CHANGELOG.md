@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Bootstrap stdlib, manifest layer: new `toml` module
+  (`~link "toml"` — TOML 1.0 parse/serialize with tables, arrays
+  of tables, dotted keys, all string forms, validated datetimes
+  and the spec's redefinition rules as `Result<Toml, TomlError>`,
+  deterministic sorted output) and new `semver` module
+  (`~link "semver"` — strict SemVer 2.0.0 parse, precedence
+  compare, bumps, and `^`/`~`/wildcard/range constraints), so a
+  self-hosted compiler/XPM can read `xpm.toml` and resolve
+  version requirements in XPhage itself. Both are registered
+  with the `~link` resolver, LSP module list and `--libs`
+  catalog. Golden coverage: `tests/golden/stdlib/toml_semver.xp`
+  (Python `tomllib` + SemVer-spec oracle,
+  `tests/gen/gen_toml_semver_tests.py`).
+
 - xpcompiler (bootstrap compiler) front-end parity: the full
   surface grammar the examples and stdlib use (generic/declared/
   extern pulses, forges/enums, nexus/impl, implicit main,

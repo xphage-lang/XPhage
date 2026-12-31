@@ -20,5 +20,6 @@ xphage examples/01_hello.xp
 | `06_crypt.xp` | SHA-256 / SHA3, AES-GCM with AAD, password hashing |
 | `07_agent.xp` | Capability tokens, schema-typed tools, budget, trace |
 | `08_json.xp` | JSON parse, navigate, build, stringify |
+| `09_toml_semver.xp` | TOML manifest parse, SemVer constraint check |
 
 Larger, multi-file programs live in [`../samples/`](../samples/).

@@ -50,6 +50,8 @@ static const std::unordered_map<std::string, StdlibModule> STDLIB_MODULES = {
     { "agent",       { "", "", "capability-safe agent primitives: capability tokens, schema-typed tools, budget contract, replayable trace; XPhage source in library/agent" } },
     { "ffi",         { "", "", "FFI contract guards: callback lifetime guard (revoke -> late calls return -1), runtime length/nonnull checks; XPhage source in library/ffi" } },
     { "bytes",       { "", "", "binary encoding: ByteBuffer/ByteReader, endian fields, LEB128 varints + zigzag, length-prefixed framing, CRC-32/FNV-1a; XPhage source in library/bytes" } },
+    { "toml",        { "", "", "TOML 1.0 parse/serialize: tables, arrays of tables, dotted keys, datetimes, Result<Toml, TomlError>; XPhage source in library/toml" } },
+    { "semver",      { "", "", "Semantic Versioning 2.0.0: strict parse, precedence compare, ^/~/wildcard constraints; XPhage source in library/semver" } },
     { "agent",       { "", "", "capability-safe agent primitives: Capability/Tool/Budget/Trace values; XPhage source in library/agent" } },
     { "ai",          { "", "", "DECLARED ONLY — signatures, no implementation yet (needs a model runtime); library/ai" } },
     { "solver",      { "", "", "DECLARED ONLY — signatures, no implementation yet; library/solver" } },

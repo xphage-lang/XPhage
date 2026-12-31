@@ -1,0 +1,434 @@
+// semver -- Semantic Versioning 2.0.0 parse / compare / constraints
+//
+//     ~link "semver"
+//
+// Written in XPhage, the same source on every backend. This is the
+// version layer a self-hosted compiler and package manager need:
+// XPhage releases, XPM dependency requirements in xpm.toml, and
+// Spore registry versions are all SemVer, and until now every
+// consumer would have hand-rolled its own comparison (the classic
+// way "0.1.10" ends up sorting before "0.1.9").
+//
+// Contract
+//   * `semver_parse` is strict SemVer 2.0.0: MAJOR.MINOR.PATCH with
+//     no leading zeros, optional -prerelease and +build, identifiers
+//     drawn from [0-9A-Za-z-], numeric prerelease identifiers with
+//     no leading zeros, no empty identifiers. Anything else is an
+//     Err naming the problem -- never a best-effort parse. A leading
+//     "v" is NOT accepted (it is not SemVer); strip it at the call
+//     site if your input carries one.
+//   * `semver_compare` is SemVer precedence (spec section 11):
+//     core fields numerically, a prerelease sorts before the plain
+//     release, prerelease identifiers compare numerically when both
+//     numeric, numeric < alphanumeric, alphanumeric in ASCII order,
+//     and a shorter identifier list sorts first when it is a prefix.
+//     Build metadata never affects precedence, so
+//     `semver_equal(1.0.0+a, 1.0.0+b)` is true.
+//   * `semver_satisfies` takes a comma-separated AND of comparators:
+//     `=`, `!=`, `>`, `>=`, `<`, `<=`, caret `^`, tilde `~`, a bare
+//     version (exact), and partial/wildcard forms (`1`, `1.2`,
+//     `1.x`, `1.2.*`, `*`) meaning the whole matching range.
+//     `^1.2.3` is >=1.2.3 <2.0.0, `^0.2.3` is >=0.2.3 <0.3.0 and
+//     `^0.0.3` is >=0.0.3 <0.0.4 (the left-most non-zero component
+//     is the compatibility boundary, the Cargo/npm rule).
+//     `~1.2.3` is >=1.2.3 <1.3.0; `~1` is >=1.0.0 <2.0.0.
+//     Partial comparators follow npm: `>=1.2` is >=1.2.0, `<1.2`
+//     is <1.2.0, `>1.2` is >=1.3.0, `<=1.2` is <1.3.0.
+//     Prerelease handling is precedence only: there is no npm-style
+//     rule hiding prereleases from ranges, so 1.0.0-alpha satisfies
+//     `<1.0.0` and `^0.9.0` is false for it only by precedence.
+//     Callers who want to exclude prereleases say so explicitly
+//     with `semver_is_prerelease`.
+//   * Core components must fit an `int`; an absurd component is an
+//     Err, not a wraparound.
+//
+// Names starting `semverx_` are private helpers.
+
+~link "core"
+~link "string"
+
+forge SemVer {
+    major: int
+    minor: int
+    patch: int
+    prerelease: str
+    build: str
+}
+
+// ============================================================ parsing
+
+pulse semverx_is_ident_byte(b: int) -> bool {
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+}
+
+pulse semverx_is_digit_byte(b: int) -> bool {
+    return b >= 48 && b <= 57
+}
+
+// Split on every occurrence of a one-byte delimiter, keeping empty
+// fields (so "1..2" yields three fields and is rejected downstream
+// instead of being silently repaired).
+pulse semverx_split(s: str, delim: int) -> Vec<str> {
+    atom out: Vec<str> = spawn Vec<str> { }
+    shadow start = 0
+    shadow i = 0
+    while i < s.len() {
+        if cast(s.byte_at(i), int) == delim {
+            out.push(s.slice(start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s.slice(start, s.len()))
+    return out
+}
+
+// One core component: digits only, no leading zero unless the value
+// is exactly "0", must fit an int.
+pulse semverx_parse_core(part: str, name: str) -> Result<int, str> {
+    if part.len() == 0 { return Result.Err("semver: empty " + name + " component") }
+    shadow i = 0
+    while i < part.len() {
+        if !semverx_is_digit_byte(cast(part.byte_at(i), int)) {
+            return Result.Err("semver: " + name + " component is not numeric")
+        }
+        i += 1
+    }
+    if part.len() > 1 && cast(part.byte_at(0), int) == 48 {
+        return Result.Err("semver: " + name + " component has a leading zero")
+    }
+    atom parsed = str_parse_int(part)
+    probe parsed {
+        diverge Result.Ok(v) -> { return Result.Ok(v) }
+        diverge Result.Err(e) -> { return Result.Err("semver: " + name + " component out of range") }
+    }
+    return Result.Err("semver: " + name + " component out of range")
+}
+
+// Validate a dot-separated identifier list (prerelease or build).
+// Numeric prerelease identifiers must not carry leading zeros;
+// build identifiers may.
+pulse semverx_check_idents(text: str, kind: str, numeric_no_leading_zero: bool) -> Result<str, str> {
+    if text.len() == 0 { return Result.Err("semver: empty " + kind) }
+    atom parts = semverx_split(text, 46)
+    shadow i = 0
+    while i < parts.len() {
+        atom part = parts.get(i)
+        if part.len() == 0 { return Result.Err("semver: empty identifier in " + kind) }
+        shadow numeric = true
+        shadow j = 0
+        while j < part.len() {
+            atom b = cast(part.byte_at(j), int)
+            if !semverx_is_ident_byte(b) {
+                return Result.Err("semver: invalid character in " + kind)
+            }
+            if !semverx_is_digit_byte(b) { numeric = false }
+            j += 1
+        }
+        if numeric && numeric_no_leading_zero && part.len() > 1 && cast(part.byte_at(0), int) == 48 {
+            return Result.Err("semver: numeric " + kind + " identifier has a leading zero")
+        }
+        i += 1
+    }
+    return Result.Ok(text)
+}
+
+pulse semver_parse(s: str) -> Result<SemVer, str> {
+    if s.len() == 0 { return Result.Err("semver: empty version") }
+    shadow rest = s
+    shadow build = ""
+    atom plus = str_find(rest, "+")
+    if plus >= 0 {
+        build = rest.slice(plus + 1, rest.len())
+        rest = rest.slice(0, plus)
+        atom checked_build = semverx_check_idents(build, "build metadata", false)?
+        build = checked_build
+    }
+    shadow prerelease = ""
+    atom dash = str_find(rest, "-")
+    if dash >= 0 {
+        prerelease = rest.slice(dash + 1, rest.len())
+        rest = rest.slice(0, dash)
+        atom checked_pre = semverx_check_idents(prerelease, "prerelease", true)?
+        prerelease = checked_pre
+    }
+    atom parts = semverx_split(rest, 46)
+    if parts.len() != 3 {
+        return Result.Err("semver: expected MAJOR.MINOR.PATCH")
+    }
+    atom major = semverx_parse_core(parts.get(0), "major")?
+    atom minor = semverx_parse_core(parts.get(1), "minor")?
+    atom patch = semverx_parse_core(parts.get(2), "patch")?
+    return Result.Ok(spawn SemVer {
+        major: major, minor: minor, patch: patch,
+        prerelease: prerelease, build: build
+    })
+}
+
+// The canonical text form; parse(format(v)) is v, build included.
+pulse semver_format(v: ref SemVer) -> str {
+    shadow out = f"{v.major}.{v.minor}.{v.patch}"
+    if v.prerelease.len() > 0 { out = out + "-" + v.prerelease }
+    if v.build.len() > 0 { out = out + "+" + v.build }
+    return out
+}
+
+pulse semver_is_prerelease(v: ref SemVer) -> bool {
+    return v.prerelease.len() > 0
+}
+
+// ============================================================ precedence
+
+pulse semverx_ident_is_numeric(part: str) -> bool {
+    if part.len() == 0 { return false }
+    shadow i = 0
+    while i < part.len() {
+        if !semverx_is_digit_byte(cast(part.byte_at(i), int)) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Numeric identifier comparison without overflow: no leading zeros
+// exist (parse rejected them), so longer means larger, then ASCII.
+pulse semverx_compare_numeric_ident(a: str, b: str) -> int {
+    if a.len() != b.len() {
+        if a.len() < b.len() { return -1 }
+        return 1
+    }
+    return str_compare(a, b)
+}
+
+pulse semverx_compare_prerelease(a: str, b: str) -> int {
+    if a.len() == 0 && b.len() == 0 { return 0 }
+    if a.len() == 0 { return 1 }
+    if b.len() == 0 { return -1 }
+    atom pa = semverx_split(a, 46)
+    atom pb = semverx_split(b, 46)
+    shadow i = 0
+    while i < pa.len() && i < pb.len() {
+        atom x = pa.get(i)
+        atom y = pb.get(i)
+        if x != y {
+            atom xn = semverx_ident_is_numeric(x)
+            atom yn = semverx_ident_is_numeric(y)
+            if xn && yn { return semverx_compare_numeric_ident(x, y) }
+            if xn { return -1 }
+            if yn { return 1 }
+            return str_compare(x, y)
+        }
+        i += 1
+    }
+    if pa.len() == pb.len() { return 0 }
+    if pa.len() < pb.len() { return -1 }
+    return 1
+}
+
+// -1 / 0 / 1 by SemVer precedence; build metadata is ignored.
+pulse semver_compare(a: ref SemVer, b: ref SemVer) -> int {
+    if a.major != b.major {
+        if a.major < b.major { return -1 }
+        return 1
+    }
+    if a.minor != b.minor {
+        if a.minor < b.minor { return -1 }
+        return 1
+    }
+    if a.patch != b.patch {
+        if a.patch < b.patch { return -1 }
+        return 1
+    }
+    return semverx_compare_prerelease(a.prerelease, b.prerelease)
+}
+
+pulse semver_equal(a: ref SemVer, b: ref SemVer) -> bool {
+    return semver_compare(a, b) == 0
+}
+
+pulse semver_less(a: ref SemVer, b: ref SemVer) -> bool {
+    return semver_compare(a, b) < 0
+}
+
+// ============================================================ bumping
+// Each bump clears prerelease and build, per release practice.
+
+pulse semver_bump_major(v: ref SemVer) -> SemVer {
+    return spawn SemVer { major: v.major + 1, minor: 0, patch: 0, prerelease: "", build: "" }
+}
+
+pulse semver_bump_minor(v: ref SemVer) -> SemVer {
+    return spawn SemVer { major: v.major, minor: v.minor + 1, patch: 0, prerelease: "", build: "" }
+}
+
+pulse semver_bump_patch(v: ref SemVer) -> SemVer {
+    return spawn SemVer { major: v.major, minor: v.minor, patch: v.patch + 1, prerelease: "", build: "" }
+}
+
+// ============================================================ constraints
+
+// A parsed comparator base: how many core components were given
+// (1..3), their values (missing ones zero), and the prerelease text
+// (only allowed on a full MAJOR.MINOR.PATCH base).
+forge SemVerPartial {
+    given: int
+    major: int
+    minor: int
+    patch: int
+    prerelease: str
+}
+
+pulse semverx_is_wildcard(part: str) -> bool {
+    return part == "x" || part == "X" || part == "*"
+}
+
+pulse semverx_parse_partial(text: str) -> Result<SemVerPartial, str> {
+    shadow rest = text
+    atom plus = str_find(rest, "+")
+    if plus >= 0 {
+        atom build = rest.slice(plus + 1, rest.len())
+        atom checked = semverx_check_idents(build, "build metadata", false)?
+        rest = rest.slice(0, plus)
+    }
+    shadow prerelease = ""
+    atom dash = str_find(rest, "-")
+    if dash >= 0 {
+        prerelease = rest.slice(dash + 1, rest.len())
+        rest = rest.slice(0, dash)
+        atom checked_pre = semverx_check_idents(prerelease, "prerelease", true)?
+        prerelease = checked_pre
+    }
+    atom parts = semverx_split(rest, 46)
+    if parts.len() > 3 {
+        return Result.Err("semver constraint: too many components in '" + text + "'")
+    }
+    shadow values: Vec<int> = spawn Vec<int> { }
+    shadow given = 0
+    shadow seen_wildcard = false
+    shadow i = 0
+    while i < parts.len() {
+        atom part = parts.get(i)
+        if semverx_is_wildcard(part) {
+            seen_wildcard = true
+            values.push(0)
+        } elif seen_wildcard {
+            return Result.Err("semver constraint: component after wildcard in '" + text + "'")
+        } else {
+            atom v = semverx_parse_core(part, "version")?
+            values.push(v)
+            given += 1
+        }
+        i += 1
+    }
+    while values.len() < 3 { values.push(0) }
+    if prerelease.len() > 0 && given != 3 {
+        return Result.Err("semver constraint: prerelease needs a full version in '" + text + "'")
+    }
+    return Result.Ok(spawn SemVerPartial {
+        given: given,
+        major: values.get(0), minor: values.get(1), patch: values.get(2),
+        prerelease: prerelease
+    })
+}
+
+pulse semverx_partial_version(p: ref SemVerPartial) -> SemVer {
+    return spawn SemVer {
+        major: p.major, minor: p.minor, patch: p.patch,
+        prerelease: p.prerelease, build: ""
+    }
+}
+
+// The first version OUTSIDE a partial range: 1 -> 2.0.0,
+// 1.2 -> 1.3.0. Only called when given is 1 or 2.
+pulse semverx_partial_ceiling(p: ref SemVerPartial) -> SemVer {
+    if p.given <= 1 {
+        return spawn SemVer { major: p.major + 1, minor: 0, patch: 0, prerelease: "", build: "" }
+    }
+    return spawn SemVer { major: p.major, minor: p.minor + 1, patch: 0, prerelease: "", build: "" }
+}
+
+pulse semverx_check_comparator(v: ref SemVer, op: str, p: ref SemVerPartial) -> bool {
+    atom base = semverx_partial_version(p)
+    atom cmp = semver_compare(v, base)
+    if op == "=" {
+        if p.given == 3 { return cmp == 0 }
+        if p.given == 0 { return true }
+        atom ceiling = semverx_partial_ceiling(p)
+        return cmp >= 0 && semver_compare(v, ceiling) < 0
+    }
+    if op == "!=" {
+        if p.given == 3 { return cmp != 0 }
+        if p.given == 0 { return false }
+        atom ceiling = semverx_partial_ceiling(p)
+        return cmp < 0 || semver_compare(v, ceiling) >= 0
+    }
+    if op == ">=" { return cmp >= 0 }
+    if op == "<" { return cmp < 0 }
+    if op == ">" {
+        if p.given == 3 { return cmp > 0 }
+        if p.given == 0 { return false }
+        atom ceiling = semverx_partial_ceiling(p)
+        return semver_compare(v, ceiling) >= 0
+    }
+    if op == "<=" {
+        if p.given == 3 { return cmp <= 0 }
+        if p.given == 0 { return true }
+        atom ceiling = semverx_partial_ceiling(p)
+        return semver_compare(v, ceiling) < 0
+    }
+    if op == "^" {
+        if cmp < 0 { return false }
+        shadow ceiling: SemVer = spawn SemVer { major: 0, minor: 0, patch: 0, prerelease: "", build: "" }
+        if p.major > 0 || p.given == 1 {
+            ceiling = spawn SemVer { major: p.major + 1, minor: 0, patch: 0, prerelease: "", build: "" }
+        } elif p.minor > 0 || p.given == 2 {
+            ceiling = spawn SemVer { major: 0, minor: p.minor + 1, patch: 0, prerelease: "", build: "" }
+        } else {
+            ceiling = spawn SemVer { major: 0, minor: 0, patch: p.patch + 1, prerelease: "", build: "" }
+        }
+        return semver_compare(v, ceiling) < 0
+    }
+    if op == "~" {
+        if cmp < 0 { return false }
+        if p.given <= 1 {
+            atom ceiling = spawn SemVer { major: p.major + 1, minor: 0, patch: 0, prerelease: "", build: "" }
+            return semver_compare(v, ceiling) < 0
+        }
+        atom ceiling = spawn SemVer { major: p.major, minor: p.minor + 1, patch: 0, prerelease: "", build: "" }
+        return semver_compare(v, ceiling) < 0
+    }
+    return false
+}
+
+// Does `v` satisfy every comma-separated comparator in
+// `constraint`? An empty constraint (or "*") matches everything.
+// A malformed comparator is an Err, never a silent false.
+pulse semver_satisfies(v: ref SemVer, constraint: str) -> Result<bool, str> {
+    atom trimmed = str_trim(constraint)
+    if trimmed.len() == 0 { return Result.Ok(true) }
+    atom clauses = semverx_split(trimmed, 44)
+    shadow i = 0
+    while i < clauses.len() {
+        atom clause = str_trim(clauses.get(i))
+        if clause.len() == 0 {
+            return Result.Err("semver constraint: empty comparator")
+        }
+        shadow op = "="
+        shadow rest = clause
+        if str_starts_with(clause, ">=") || str_starts_with(clause, "<=") || str_starts_with(clause, "!=") {
+            op = clause.slice(0, 2)
+            rest = str_trim(clause.slice(2, clause.len()))
+        } elif str_starts_with(clause, ">") || str_starts_with(clause, "<") || str_starts_with(clause, "=") || str_starts_with(clause, "^") || str_starts_with(clause, "~") {
+            op = clause.slice(0, 1)
+            rest = str_trim(clause.slice(1, clause.len()))
+        }
+        if rest.len() == 0 {
+            return Result.Err("semver constraint: missing version after '" + op + "'")
+        }
+        atom partial = semverx_parse_partial(rest)?
+        if !semverx_check_comparator(v, op, partial) {
+            return Result.Ok(false)
+        }
+        i += 1
+    }
+    return Result.Ok(true)
+}
