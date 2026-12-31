@@ -7,6 +7,12 @@ pulse resolve_is_builtin(name: str) -> bool {
     if name == "beam" || name == "panic" || name == "cast" { return true }
     if name == "Vec" || name == "Map" || name == "Set" { return true }
     if name == "Option" || name == "Result" || name == "spawn" { return true }
+    if name == "self" || name == "Self" || name == "eprint" { return true }
+    if name == "int" || name == "float" || name == "bool" || name == "str" { return true }
+    if name == "char" || name == "void" || name == "u8" || name == "u16" { return true }
+    if name == "u32" || name == "u64" || name == "i8" || name == "i16" { return true }
+    if name == "i32" || name == "i64" || name == "f32" || name == "f64" { return true }
+    if name == "usize" || name == "isize" { return true }
     return false
 }
 
@@ -22,8 +28,25 @@ pulse resolve_known(names: ref Vec<str>, name: str) -> bool {
 pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
-    if node.kind == ND_PULSE {
+    if node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM {
         atom mark: int = names.len()
+        // Generic parameters <T: Bound, E> are in scope in the body.
+        if node.generics.len() > 2 {
+            shadow gi: int = 1
+            while gi < node.generics.len() {
+                atom gname: str = str_take_ident(node.generics, gi)
+                if gname != "" {
+                    names.push(gname)
+                    gi += gname.len()
+                    // Skip an optional : Bound up to , or >.
+                    while gi < node.generics.len() && node.generics.byte_at(gi) != 44u8 && node.generics.byte_at(gi) != 62u8 {
+                        gi += 1
+                    }
+                } else {
+                    gi += 1
+                }
+            }
+        }
         resolve_walk(nodes, node.a, names, diags)
         resolve_walk(nodes, node.b, names, diags)
         while names.len() > mark { names.pop() }
@@ -33,6 +56,39 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
     if node.kind == ND_PARAM || node.kind == ND_ATOM || node.kind == ND_SHADOW {
         resolve_walk(nodes, node.a, names, diags)
         names.push(node.text)
+        resolve_walk(nodes, node.c, names, diags)
+        return 1
+    }
+    if node.kind == ND_FOR {
+        resolve_walk(nodes, node.a, names, diags)
+        atom mark: int = names.len()
+        names.push(node.text)
+        resolve_walk(nodes, node.b, names, diags)
+        while names.len() > mark { names.pop() }
+        resolve_walk(nodes, node.c, names, diags)
+        return 1
+    }
+    if node.kind == ND_CLOSURE {
+        atom mark: int = names.len()
+        resolve_walk(nodes, node.a, names, diags)
+        resolve_walk(nodes, node.b, names, diags)
+        while names.len() > mark { names.pop() }
+        resolve_walk(nodes, node.c, names, diags)
+        return 1
+    }
+    if node.kind == ND_DIVERGE {
+        atom mark: int = names.len()
+        shadow start: int = 0
+        shadow i: int = 0
+        while i <= node.aux.len() {
+            if i == node.aux.len() || node.aux.byte_at(i) == 44u8 {
+                if i > start { names.push(node.aux.slice(start, i)) }
+                start = i + 1
+            }
+            i += 1
+        }
+        resolve_walk(nodes, node.a, names, diags)
+        while names.len() > mark { names.pop() }
         resolve_walk(nodes, node.c, names, diags)
         return 1
     }
@@ -54,20 +110,42 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
     return 1
 }
 
-// Resolve a parsed module; returns diagnostics added.
-pulse resolve_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+// Resolve a parsed module; returns diagnostics added. `lib_names`
+// are the top-level names exported by ~link-ed stdlib modules,
+// loaded by the driver from library/<name>/<name>.xh.
+pulse resolve_module_with_libs(nodes: ref Vec<Node>, module: int, lib_names: ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
     shadow names: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < lib_names.len() {
+        names.push(lib_names.get(i))
+        i += 1
+    }
     atom before: int = diags.len()
     if module >= 0 {
         shadow item: int = nodes.get(module).a
         while item >= 0 {
             atom node = nodes.get(item)
-            if node.kind == ND_PULSE || node.kind == ND_FORGE {
+            if node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS {
                 names.push(node.text)
+            }
+            if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+                names.push(node.text)
+            }
+            if node.kind == ND_ENUM {
+                shadow variant: int = node.a
+                while variant >= 0 {
+                    names.push(nodes.get(variant).text)
+                    variant = nodes.get(variant).c
+                }
             }
             item = node.c
         }
         resolve_walk(nodes, nodes.get(module).a, names, diags)
     }
     return diags.len() - before
+}
+
+pulse resolve_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    shadow none: Vec<str> = spawn Vec<str> {}
+    return resolve_module_with_libs(nodes, module, none, diags)
 }
