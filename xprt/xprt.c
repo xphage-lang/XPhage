@@ -5205,6 +5205,7 @@ int64_t xprt_proc_stderr_byte(int64_t i) { (void)i; return -1; }
 #include <sys/socket.h>
 #include <poll.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <unistd.h>
@@ -5268,6 +5269,7 @@ int64_t xprt_net_udp_bind(const char* host, int64_t port) { (void)host; (void)po
 int64_t xprt_net_udp_send_to(int64_t fd, const char* host, int64_t port, const char* data) { (void)fd; (void)host; (void)port; (void)data; return xp_net_unavailable(); }
 int64_t xprt_net_udp_send_to_len(int64_t fd, const char* host, int64_t port, const char* data, int64_t len) { (void)fd; (void)host; (void)port; (void)data; (void)len; return xp_net_unavailable(); }
 int64_t xprt_net_udp_recv_from(int64_t fd, int64_t max) { (void)fd; (void)max; return xp_net_unavailable(); }
+int64_t xprt_net_set_option(int64_t fd, int64_t opt, int64_t val) { (void)fd; (void)opt; (void)val; return xp_net_unavailable(); }
 #else
 /* ── Platform layer ──────────────────────────────────────────
  * xp_sock_t is the native socket handle; the public int64 fd
@@ -5752,6 +5754,27 @@ int64_t xprt_net_wait(int64_t fd, int64_t events, int64_t timeout_ms) {
        caller waiting forever. */
     return ready & events ? ready : (pfd.revents ? events : 0);
 #endif
+}
+
+/* Socket options: 1 = TCP_NODELAY (Nagle off, latency), 2 =
+ * SO_KEEPALIVE (dead-peer detection). val is 0/1. */
+int64_t xprt_net_set_option(int64_t fd, int64_t opt, int64_t val) {
+    int64_t ist = xp_net_init();
+    if (ist != 0) return ist;
+    int v = val ? 1 : 0;
+    int level, name;
+    if (opt == 1) { level = IPPROTO_TCP; name = TCP_NODELAY; }
+    else if (opt == 2) { level = SOL_SOCKET; name = SO_KEEPALIVE; }
+    else { errno = EINVAL; return xp_fail(); }
+#ifdef _WIN32
+    if (setsockopt((xp_sock_t)fd, level, name, (const char*)&v, sizeof(v)) != 0)
+        return xp_net_sys_fail();
+#else
+    if (setsockopt((xp_sock_t)fd, level, name, &v, sizeof(v)) != 0)
+        return xp_net_sys_fail();
+#endif
+    xp_errmsg_buf[0] = '\0';
+    return 0;
 }
 
 int64_t xprt_net_udp_socket(void) {
@@ -6364,6 +6387,9 @@ static struct {
                            const unsigned char*, size_t, unsigned char*, unsigned int*);
     int (*RAND_bytes)(unsigned char*, int);
     const xp_evp_cipher* (*EVP_aes_256_gcm)(void);
+    const xp_evp_cipher* (*EVP_chacha20_poly1305)(void);
+    int (*PKCS5_PBKDF2_HMAC)(const char*, int, const unsigned char*, int, int, const xp_evp_md*, int, unsigned char*);
+    int (*EVP_PBE_scrypt)(const char*, size_t, const unsigned char*, size_t, uint64_t, uint64_t, uint64_t, uint64_t, unsigned char*, size_t);
     xp_evp_cipher_ctx* (*EVP_CIPHER_CTX_new)(void);
     void (*EVP_CIPHER_CTX_free)(xp_evp_cipher_ctx*);
     int (*EVP_EncryptInit_ex)(xp_evp_cipher_ctx*, const xp_evp_cipher*, void*,
@@ -6483,6 +6509,9 @@ static int64_t xp_crypto_load_locked(void) {
     XP_CRYPTO_SYM(EVP_DigestInit_ex); XP_CRYPTO_SYM(EVP_DigestUpdate);
     XP_CRYPTO_SYM(EVP_DigestFinal_ex); XP_CRYPTO_SYM(HMAC);
     XP_CRYPTO_SYM(RAND_bytes); XP_CRYPTO_SYM(EVP_aes_256_gcm);
+    xp_crypto.EVP_chacha20_poly1305 = (void*)xp_dl_sym(lib, "EVP_chacha20_poly1305");
+    xp_crypto.PKCS5_PBKDF2_HMAC = (void*)xp_dl_sym(lib, "PKCS5_PBKDF2_HMAC");
+    xp_crypto.EVP_PBE_scrypt = (void*)xp_dl_sym(lib, "EVP_PBE_scrypt");
     XP_CRYPTO_SYM(EVP_CIPHER_CTX_new); XP_CRYPTO_SYM(EVP_CIPHER_CTX_free);
     XP_CRYPTO_SYM(EVP_EncryptInit_ex); XP_CRYPTO_SYM(EVP_EncryptUpdate);
     XP_CRYPTO_SYM(EVP_EncryptFinal_ex); XP_CRYPTO_SYM(EVP_DecryptInit_ex);
@@ -7128,6 +7157,161 @@ int64_t xprt_crypt_rand_token(int64_t n) {
     free(buf); free(out);
     xp_errmsg_buf[0] = '\0';
     return 0;
+}
+
+
+/* ── AEAD with AAD, KDFs, OTP (RFC 8439/5869/8018/7914/4226/6238).
+ * Constructions over OpenSSL EVP/HMAC only -- no hand-rolled
+ * primitive. Binary in/out is hex like the rest of crypt. */
+static int64_t xp_aead(int enc, int chacha, const char* data,
+                       const char* key_hex, const char* nonce_hex,
+                       const char* aad) {
+    int64_t st = xp_crypto_load(); if (st) return st;
+    if (chacha && !xp_crypto.EVP_chacha20_poly1305)
+        return xp_crypt_fail(8, "OpenSSL build has no ChaCha20-Poly1305");
+    size_t klen=0, nlen=0, dlen=0;
+    unsigned char* key = xp_hex_decode(key_hex,&klen);
+    unsigned char* nonce = xp_hex_decode(nonce_hex,&nlen);
+    unsigned char* in = NULL;
+    if (!enc) in = xp_hex_decode(data,&dlen); else dlen = data?strlen(data):0;
+    if (!key||klen!=32||!nonce||nlen!=12||(!enc&&(!in||dlen<16))) {
+        free(key);free(nonce);free(in);
+        return xp_crypt_fail(7,"aead: key 32 bytes hex, nonce 12 bytes hex, ciphertext hex with 16-byte tag");
+    }
+    size_t plen = enc?dlen:dlen-16;
+    unsigned char* out=(unsigned char*)malloc(plen+17);
+    xp_evp_cipher_ctx* ctx=xp_crypto.EVP_CIPHER_CTX_new();
+    const xp_evp_cipher* cipher = chacha?xp_crypto.EVP_chacha20_poly1305():xp_crypto.EVP_aes_256_gcm();
+    int len=0, total=0;
+    int ok = ctx && out;
+    if (ok && enc) ok = xp_crypto.EVP_EncryptInit_ex(ctx,cipher,NULL,NULL,NULL)==1
+        && xp_crypto.EVP_CIPHER_CTX_ctrl(ctx,0x9,12,NULL)==1
+        && xp_crypto.EVP_EncryptInit_ex(ctx,NULL,NULL,key,nonce)==1;
+    if (ok && !enc) ok = xp_crypto.EVP_DecryptInit_ex(ctx,cipher,NULL,NULL,NULL)==1
+        && xp_crypto.EVP_CIPHER_CTX_ctrl(ctx,0x9,12,NULL)==1
+        && xp_crypto.EVP_DecryptInit_ex(ctx,NULL,NULL,key,nonce)==1;
+    if (ok && aad && *aad) {
+        if (enc) ok = xp_crypto.EVP_EncryptUpdate(ctx,NULL,&len,(const unsigned char*)aad,(int)strlen(aad))==1;
+        else ok = xp_crypto.EVP_DecryptUpdate(ctx,NULL,&len,(const unsigned char*)aad,(int)strlen(aad))==1;
+    }
+    if (ok && enc) ok = xp_crypto.EVP_EncryptUpdate(ctx,out,&len,(const unsigned char*)(data?data:""),(int)plen)==1;
+    if (ok && !enc) ok = xp_crypto.EVP_DecryptUpdate(ctx,out,&len,in,(int)plen)==1;
+    if (ok) total=len;
+    if (ok && !enc) ok = xp_crypto.EVP_CIPHER_CTX_ctrl(ctx,0x11,16,in+plen)==1;
+    if (ok && enc) ok = xp_crypto.EVP_EncryptFinal_ex(ctx,out+total,&len)==1;
+    if (ok && !enc) ok = xp_crypto.EVP_DecryptFinal_ex(ctx,out+total,&len)==1;
+    if (ok) total+=len;
+    if (ok && enc) ok = xp_crypto.EVP_CIPHER_CTX_ctrl(ctx,0x10,16,out+total)==1;
+    if (ctx) xp_crypto.EVP_CIPHER_CTX_free(ctx);
+    free(key);free(nonce);free(in);
+    if (!ok){free(out);return xp_crypt_fail(8,enc?"aead encrypt failed":"aead decrypt failed (wrong key/nonce/aad or tampered)");}
+    if (enc) xp_hex_encode(out,(size_t)total+16,0); else xp_result_setn((const char*)out,(size_t)total);
+    free(out); xp_errmsg_buf[0]='\0'; return 0;
+}
+int64_t xprt_crypt_aes_encrypt_aad(const char* p,const char* k,const char* iv,const char* aad){return xp_aead(1,0,p,k,iv,aad);}
+int64_t xprt_crypt_aes_decrypt_aad(const char* c,const char* k,const char* iv,const char* aad){return xp_aead(0,0,c,k,iv,aad);}
+int64_t xprt_crypt_chacha_encrypt(const char* p,const char* k,const char* n,const char* aad){return xp_aead(1,1,p,k,n,aad);}
+int64_t xprt_crypt_chacha_decrypt(const char* c,const char* k,const char* n,const char* aad){return xp_aead(0,1,c,k,n,aad);}
+
+int64_t xprt_crypt_hkdf_sha256(const char* ikm_hex,const char* salt_hex,const char* info,int64_t out_len){
+    int64_t st=xp_crypto_load(); if(st)return st;
+    if(out_len<1||out_len>255*32) return xp_crypt_fail(7,"hkdf_sha256: output length 1..8160");
+    size_t ilen=0,slen=0; unsigned char* ikm=xp_hex_decode(ikm_hex,&ilen);
+    unsigned char* salt=(salt_hex&&*salt_hex)?xp_hex_decode(salt_hex,&slen):NULL;
+    if(!ikm||(salt_hex&&*salt_hex&&!salt)){free(ikm);free(salt);return xp_crypt_fail(7,"hkdf_sha256: ikm/salt must be hex");}
+    unsigned char zeros[32]={0}; unsigned char prk[32]; unsigned int plen=0;
+    if(!xp_crypto.HMAC(xp_crypto.EVP_sha256(),salt?salt:zeros,salt?(int)slen:32,ikm,ilen,prk,&plen)){
+        free(ikm);free(salt);return xp_crypt_fail(8,"hkdf extract failed");}
+    free(ikm);free(salt);
+    unsigned char* out=(unsigned char*)malloc((size_t)out_len);
+    unsigned char t[32]; size_t done=0; int have_t=0;
+    for(unsigned char ctr=1;done<(size_t)out_len;ctr++){
+        /* HMAC(prk, T_prev || info || ctr) via two-step: build msg */
+        size_t il2=info?strlen(info):0;
+        unsigned char* msg=(unsigned char*)malloc((have_t?32:0)+il2+1);
+        size_t m=0; if(have_t){memcpy(msg,t,32);m=32;}
+        if(il2){memcpy(msg+m,info,il2);m+=il2;} msg[m++]=ctr;
+        unsigned int tl=0;
+        int ok=xp_crypto.HMAC(xp_crypto.EVP_sha256(),prk,32,msg,m,t,&tl)!=NULL;
+        free(msg); if(!ok){free(out);return xp_crypt_fail(8,"hkdf expand failed");}
+        have_t=1; size_t take=(size_t)out_len-done; if(take>32)take=32;
+        memcpy(out+done,t,take); done+=take;
+    }
+    xp_hex_encode(out,(size_t)out_len,0); free(out); xp_errmsg_buf[0]='\0'; return 0;
+}
+int64_t xprt_crypt_pbkdf2_sha256(const char* pass,const char* salt_hex,int64_t iter,int64_t out_len){
+    int64_t st=xp_crypto_load(); if(st)return st;
+    if(!xp_crypto.PKCS5_PBKDF2_HMAC) return xp_crypt_fail(8,"OpenSSL build has no PBKDF2");
+    if(iter<1||iter>10000000||out_len<1||out_len>1024) return xp_crypt_fail(7,"pbkdf2_sha256: iterations 1..10000000, output 1..1024");
+    size_t slen=0; unsigned char* salt=xp_hex_decode(salt_hex,&slen);
+    if(!salt||slen==0){free(salt);return xp_crypt_fail(7,"pbkdf2_sha256: salt must be non-empty hex");}
+    unsigned char* out=(unsigned char*)malloc((size_t)out_len);
+    int ok=xp_crypto.PKCS5_PBKDF2_HMAC(pass?pass:"",pass?(int)strlen(pass):0,salt,(int)slen,(int)iter,xp_crypto.EVP_sha256(),(int)out_len,out)==1;
+    free(salt); if(!ok){free(out);return xp_crypt_fail(8,"pbkdf2 failed");}
+    xp_hex_encode(out,(size_t)out_len,0); free(out); xp_errmsg_buf[0]='\0'; return 0;
+}
+int64_t xprt_crypt_scrypt(const char* pass,const char* salt_hex,int64_t n,int64_t r,int64_t p,int64_t out_len){
+    int64_t st=xp_crypto_load(); if(st)return st;
+    if(!xp_crypto.EVP_PBE_scrypt) return xp_crypt_fail(8,"OpenSSL build has no scrypt");
+    if(n<2||(n&(n-1))!=0||n>1048576||r<1||r>64||p<1||p>64||out_len<1||out_len>1024)
+        return xp_crypt_fail(7,"scrypt: N power of two 2..1048576, r/p 1..64, output 1..1024");
+    size_t slen=0; unsigned char* salt=xp_hex_decode(salt_hex,&slen);
+    if(!salt||slen==0){free(salt);return xp_crypt_fail(7,"scrypt: salt must be non-empty hex");}
+    unsigned char* out=(unsigned char*)malloc((size_t)out_len);
+    uint64_t maxmem=(uint64_t)256*n*r*p+1048576;
+    int ok=xp_crypto.EVP_PBE_scrypt(pass?pass:"",pass?strlen(pass):0,salt,slen,(uint64_t)n,(uint64_t)r,(uint64_t)p,maxmem,out,(size_t)out_len)==1;
+    free(salt); if(!ok){free(out);return xp_crypt_fail(8,"scrypt failed (parameters too large?)");}
+    xp_hex_encode(out,(size_t)out_len,0); free(out); xp_errmsg_buf[0]='\0'; return 0;
+}
+/* HOTP (RFC 4226) / TOTP (RFC 6238, SHA-1, 30s step default in
+ * the XPhage layer): secret hex, result zero-padded decimal. */
+int64_t xprt_crypt_hotp(const char* secret_hex,int64_t counter,int64_t digits){
+    int64_t st=xp_crypto_load(); if(st)return st;
+    if(counter<0||digits<6||digits>10) return xp_crypt_fail(7,"hotp: counter >= 0, digits 6..10");
+    size_t slen=0; unsigned char* secret=xp_hex_decode(secret_hex,&slen);
+    if(!secret||slen==0){free(secret);return xp_crypt_fail(7,"hotp: secret must be non-empty hex");}
+    unsigned char msg[8]; uint64_t c=(uint64_t)counter;
+    for(int i=7;i>=0;i--){msg[i]=(unsigned char)(c&0xff);c>>=8;}
+    const xp_evp_md* md=xp_crypto.EVP_get_digestbyname("sha1");
+    unsigned char mac[64]; unsigned int mlen=0;
+    int ok=md&&xp_crypto.HMAC(md,secret,(int)slen,msg,8,mac,&mlen)!=NULL;
+    free(secret); if(!ok) return xp_crypt_fail(8,"hotp HMAC failed");
+    int off=mac[mlen-1]&15;
+    uint32_t v=((uint32_t)(mac[off]&127)<<24)|((uint32_t)mac[off+1]<<16)|((uint32_t)mac[off+2]<<8)|mac[off+3];
+    uint32_t mod=1; for(int i=0;i<digits;i++)mod*=10;
+    char out[16]; snprintf(out,sizeof(out),"%0*u",(int)digits,v%mod);
+    xp_result_set(out); xp_errmsg_buf[0]='\0'; return 0;
+}
+/* Constant-time equality over the raw strings (lengths are not
+ * secret; content comparison does not early-exit). */
+int64_t xprt_crypt_const_time_eq(const char* a,const char* b){
+    size_t la=a?strlen(a):0, lb=b?strlen(b):0;
+    unsigned diff=(unsigned)(la^lb);
+    size_t n=la>lb?la:lb;
+    for(size_t i=0;i<n;i++){
+        unsigned char ca=i<la?(unsigned char)a[i]:0;
+        unsigned char cb=i<lb?(unsigned char)b[i]:0;
+        diff|=(unsigned)(ca^cb);
+    }
+    return diff==0?1:0;
+}
+/* HMAC-SHA256 as base64url of the raw MAC (JWT HS256 signing):
+ * the raw bytes never cross the C-string boundary. */
+int64_t xprt_crypt_hmac_b64url(const char* data,const char* key){
+    int64_t st=xp_crypto_load(); if(st)return st;
+    unsigned char mac[32]; unsigned int mlen=0;
+    if(!xp_crypto.HMAC(xp_crypto.EVP_sha256(),key?key:"",key?(int)strlen(key):0,
+        (const unsigned char*)(data?data:""),data?strlen(data):0,mac,&mlen))
+        return xp_crypt_fail(8,"HMAC failed");
+    char out[64]; size_t o=0;
+    for(size_t i=0;i<mlen;i+=3){
+        size_t rem=mlen-i; unsigned v=(unsigned)mac[i]<<16;
+        if(rem>1)v|=(unsigned)mac[i+1]<<8; if(rem>2)v|=mac[i+2];
+        out[o++]=xp_b64url[(v>>18)&63]; out[o++]=xp_b64url[(v>>12)&63];
+        if(rem>1)out[o++]=xp_b64url[(v>>6)&63];
+        if(rem>2)out[o++]=xp_b64url[v&63];
+    }
+    xp_result_setn(out,o); xp_errmsg_buf[0]='\0'; return 0;
 }
 
 // ─────────────────────────────────────────────────────────────
