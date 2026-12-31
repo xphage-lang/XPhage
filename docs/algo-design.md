@@ -59,6 +59,21 @@ without a second implementation. What is new here is machinery
 - `graph_scc`: Kosaraju strongly connected components, two
   iterative DFS passes; each component sorted ascending,
   components in discovery order, isolated nodes as singletons.
+- Undirected structure, reading the same adjacency list as an
+  undirected (multi)graph -- an entry `w` in `adj[u]` is the edge
+  `{u, w}` whether or not `adj[w]` lists `u` back, parallel
+  listings are parallel edges (multiplicity is the larger
+  directed count), self-loops are dropped except that they make
+  a graph non-bipartite: `graph_components` (members sorted,
+  components ordered by smallest member), `graph_bipartite_coloring`
+  (deterministic 0/1 colouring, `Option.None` iff an odd cycle or
+  self-loop exists), and `graph_cuts` -- bridges and articulation
+  points together from one iterative low-link DFS, with
+  `graph_bridges` / `graph_articulation_points` as wrappers.
+  Edge ids, not parent nodes, identify the arrival edge, so a
+  parallel copy of a tree edge is correctly seen as a back edge
+  and neither copy is a bridge. The edge list is sorted first
+  (O(E log E)) so edge ids and outputs are deterministic.
 - String search: Knuth-Morris-Pratt over bytes
   (`algo_kmp_search` returns every overlapping match as a byte
   offset, `algo_kmp_first`). Byte offsets line up with
@@ -124,6 +139,16 @@ style, no code copied.
   two-pass form used here is Kosaraju's (unpublished 1978,
   via Aho/Hopcroft/Ullman), chosen because it reuses the
   iterative-DFS shape already in the module.
+  The same paper's low-link values are the bridges /
+  articulation-points primitive: a tree edge (parent, u) is a
+  bridge iff low[u] > disc[parent], and a non-root parent is an
+  articulation point iff low[u] >= disc[parent] for some child
+  u (a root iff it has at least two DFS children). See also
+  J. Hopcroft, R. E. Tarjan, "Algorithm 447: Efficient
+  algorithms for graph manipulation", *Communications of the
+  ACM* 16(6) (1973), 372–378 — biconnectivity by the same
+  single DFS, skipping the arrival edge by identity so parallel
+  edges are handled.
 - D. E. Knuth, *The Art of Computer Programming*, vol. 3,
   *Sorting and Searching* (1973) — merge sort stability,
   binary-search bounds, next permutation.
@@ -295,9 +320,12 @@ an independently detected cycle), plus the golden topo
 lines.
 
 The layout-level correspondence is tied to the surface by
-execution instead: golden `algo`/`algo2` (Python-oracle
-expected output, including `heap_pop_order`) pass on the
-transpiler, and a random differential (60 seeded lists,
+execution instead: golden `algo`/`algo2`/`algo3` (Python-oracle
+expected output, including `heap_pop_order`; `algo3`'s oracle is
+brute-force -- bridges and articulation points by literally
+removing each edge/node and recounting components, the
+definition rather than the low-link method under test) pass on
+the transpiler, and a random differential (60 seeded lists,
 lengths 0–40 with duplicates and negatives; `algo_sort`,
 `heap_sort` and heap push/pop drain each compared against
 Python's `sorted`) agreed on every line. The Lean file checks
