@@ -1,0 +1,44 @@
+// XPhage example 03 — forge (structs), enums, probe matching
+// Run: xphage examples/03_forge_enums.xp
+
+~link "core"
+
+forge TodoItem { title: str = "" done: bool = false id: int = 0 }
+
+pulse make_todo(title: str, id: int) -> TodoItem {
+    return spawn TodoItem { title: title done: false id: id }
+}
+
+enum Lookup {
+    Found(int)
+    Missing
+}
+
+pulse find(id: int) -> Lookup {
+    if id == 1 { return Lookup.Found(42) }
+    return Lookup.Missing
+}
+
+pulse divide(a: int, b: int) -> Result<int, str> {
+    if b == 0 { return Result.Err("div by zero") }
+    return Result.Ok(a / b)
+}
+
+pulse main() -> int {
+    shadow t1 = make_todo("Buy milk", 1)
+    beam f"added: {t1.title} (done={t1.done})"
+
+    probe find(1) {
+        diverge Lookup.Found(v) -> { beam f"found={v}" }
+        diverge Lookup.Missing -> { beam "missing" }
+    }
+    probe divide(10, 2) {
+        diverge Result.Ok(v) -> { beam f"ok={v}" }
+        diverge Result.Err(e) -> { beam f"err={e}" }
+    }
+    probe divide(1, 0) {
+        diverge Result.Ok(v) -> { beam f"ok={v}" }
+        diverge Result.Err(e) -> { beam f"err={e}" }
+    }
+    return 0
+}
