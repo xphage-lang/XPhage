@@ -212,6 +212,66 @@ of the release notes, not an afterthought.
   1981; Cousot & Cousot, POPL 1977; Reps, Horwitz &
   Sagiv, POPL 1995; Tofte & Talpin, TOPLAS 1998.
 
+- Formal core: analyser lambda ∀-theorem — a new
+  `AnalyserLambda` layer module mechanizes lambda
+  capture regions, the client the summary layer
+  left for it (the closure-return, parameter-field,
+  self-field and returned-receiver summaries and
+  `stores_params_via_closure` are built on the pulse
+  summary vocabulary).  Capture analysis is
+  free-variable collection with lexical scope
+  (parameters, sequential declarations and
+  `for`/`probe`/`vortex` bindings bind, a member
+  access reads only its root, a nested closure
+  contributes its captures as references here, a
+  pulse boundary contributes nothing) plus
+  classification against the symbol table (only a
+  variable of known type from the same boundary, or
+  global storage, is captured by value; a forge
+  field default may capture only globals; XP2062
+  before XP2060, qualifier stripped).  The region
+  summary is an alias scan (each name may hold a
+  set of parameter indices; declaration and
+  rebinding replace the alias with the initializer's
+  value flow; scalar reads flow nothing), and the
+  capsule decision reads it: a capsule aggregate
+  handed to a storing, unknown or
+  conditionally-storing closure escapes (XP3009).
+  Proved for every fragment body: collection is
+  exact against its inductive reading, a bound name
+  is never free, capture is transitive through
+  nesting and shadowing exact, captures are
+  duplicate-free in snapshot order and no parameter
+  is captured; alias through declaration stores
+  exactly what the source held, rebinding kills the
+  alias, a field store into a tracked root stores
+  nothing, an unknown callee stores every argument,
+  and the via-closure forward stores exactly when a
+  supplied closure is unresolvable or storing;
+  visibility and the closure-return summary are
+  exact, element-field summaries merge by
+  intersection, and the capsule decision is exact
+  per callee shape.  Fifty-two generated shapes are
+  pinned against the real C++ analyser by
+  `tests/formal/check_lambda_linkage.py` in
+  `make check-formal`, including one conservative
+  gap pinned as it stands: a forge field default
+  closure is not tracked as a visible lambda, so
+  calling one on a capsule aggregate reports XP3009
+  even when it only reads.  Honest scope: fragment
+  bodies, symbol resolution, known/builtin callee
+  classification and visible-closure resolution are
+  inputs from the C++ front half; closure type
+  inference beyond the capture verdicts,
+  `thread_share`, Send/Sync capture checks,
+  `stores_params_into` region targets and
+  place-suffix construction stay unmechanized;
+  corpus differential, not a refinement proof.  Not
+  a whole-language claim, the limitations section
+  stays, no `sorry`.  Sources: Tofte & Talpin, POPL
+  1994; Talpin & Jouvelot, JFP 1992; Minamide,
+  Morrisett & Harper, POPL 1996.
+
 ### Removed
 
 - The pre-v0.1.0 stub files in `examples/` and `samples/`
