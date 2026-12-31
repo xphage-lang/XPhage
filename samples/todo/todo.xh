@@ -1,0 +1,22 @@
+// Todo logic layer (.xh) — pure data and pulses, no I/O.
+// Run the sample: xphage samples/todo/todo.xh samples/todo/main.xp0
+
+forge TodoItem { title: str = "" done: bool = false id: int = 0 }
+
+pulse make_todo(title: str, id: int) -> TodoItem {
+    return spawn TodoItem { title: title done: false id: id }
+}
+
+pulse mark_done(t: TodoItem) -> TodoItem {
+    return spawn TodoItem { title: t.title done: true id: t.id }
+}
+
+pulse count_open(items: ref Vec<TodoItem>) -> int {
+    shadow n: int = 0
+    shadow i: int = 0
+    while i < items.len() {
+        if !items.get(i).done { n += 1 }
+        i += 1
+    }
+    return n
+}
