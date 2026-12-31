@@ -1,0 +1,158 @@
+// xpcompiler_hir_typeck -- type checking (rustc_hir_typeck).
+// Stage-0 rules, checked for real: literal types, numeric
+// arithmetic, boolean logic, comparison results, declared
+// return types, and assignment to immutable atom bindings.
+
+pulse typeck_lookup(names: ref Vec<str>, types: ref Vec<int>, name: str) -> int {
+    shadow i: int = names.len() - 1
+    while i >= 0 {
+        if names.get(i) == name { return types.get(i) }
+        i -= 1
+    }
+    return TY_UNKNOWN
+}
+
+pulse typeck_expr(nodes: ref Vec<Node>, idx: int, names: ref Vec<str>, types: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return TY_UNKNOWN }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT { return TY_INT }
+    if node.kind == ND_FLOAT { return TY_FLOAT }
+    if node.kind == ND_STR { return TY_STR }
+    if node.kind == ND_BOOL { return TY_BOOL }
+    if node.kind == ND_IDENT { return typeck_lookup(names, types, node.text) }
+    if node.kind == ND_UNARY {
+        atom inner: int = typeck_expr(nodes, node.a, names, types, diags)
+        if node.text == "!" { return TY_BOOL }
+        return inner
+    }
+    if node.kind == ND_BINARY {
+        atom left: int = typeck_expr(nodes, node.a, names, types, diags)
+        atom right: int = typeck_expr(nodes, node.b, names, types, diags)
+        if node.text == "&&" || node.text == "||" {
+            if left != TY_UNKNOWN && left != TY_BOOL {
+                diag_emit(diags, "XP3001", f"logical operator needs bool, found {ty_name(left)}", node.lo, node.hi)
+            }
+            return TY_BOOL
+        }
+        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" {
+            return TY_BOOL
+        }
+        if left != TY_UNKNOWN && right != TY_UNKNOWN && left != right {
+            diag_emit(diags, "XP3002", f"arithmetic on mismatched types {ty_name(left)} and {ty_name(right)}", node.lo, node.hi)
+            return TY_UNKNOWN
+        }
+        if left != TY_UNKNOWN && !ty_is_numeric(left) {
+            diag_emit(diags, "XP3003", f"arithmetic needs a numeric type, found {ty_name(left)}", node.lo, node.hi)
+            return TY_UNKNOWN
+        }
+        return left
+    }
+    if node.kind == ND_CALL {
+        typeck_expr(nodes, node.b, names, types, diags)
+        return TY_UNKNOWN
+    }
+    typeck_expr(nodes, node.a, names, types, diags)
+    typeck_expr(nodes, node.b, names, types, diags)
+    typeck_expr(nodes, node.c, names, types, diags)
+    return TY_UNKNOWN
+}
+
+pulse typeck_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, types: mut_ref Vec<int>, mutable: mut_ref Vec<bool>, return_ty: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE {
+        atom mark: int = names.len()
+        typeck_walk(nodes, node.a, names, types, mutable, ty_from_name(node.aux), diags)
+        typeck_walk(nodes, node.b, names, types, mutable, ty_from_name(node.aux), diags)
+        while names.len() > mark {
+            names.pop()
+            types.pop()
+            mutable.pop()
+        }
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_PARAM {
+        names.push(node.text)
+        types.push(ty_from_name(node.aux))
+        mutable.push(false)
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        shadow declared: int = ty_from_name(node.aux)
+        if node.a >= 0 {
+            atom inferred: int = typeck_expr(nodes, node.a, names, types, diags)
+            if declared != TY_UNKNOWN && declared != TY_VOID && inferred != TY_UNKNOWN && declared != inferred {
+                diag_emit(diags, "XP3004", f"binding `{node.text}` declared {ty_name(declared)} but initialised with {ty_name(inferred)}", node.lo, node.hi)
+            }
+            if declared == TY_UNKNOWN || declared == TY_VOID { declared = inferred }
+        }
+        names.push(node.text)
+        types.push(declared)
+        mutable.push(node.kind == ND_SHADOW)
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_RETURN {
+        if node.a >= 0 && return_ty != TY_UNKNOWN && return_ty != TY_VOID {
+            atom actual: int = typeck_expr(nodes, node.a, names, types, diags)
+            if actual != TY_UNKNOWN && actual != return_ty {
+                diag_emit(diags, "XP3005", f"return type mismatch: expected {ty_name(return_ty)}, found {ty_name(actual)}", node.lo, node.hi)
+            }
+        }
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_ASSIGN {
+        atom target = nodes.get(node.a)
+        if target.kind == ND_IDENT {
+            shadow i: int = names.len() - 1
+            while i >= 0 {
+                if names.get(i) == target.text {
+                    if !mutable.get(i) {
+                        diag_emit(diags, "XP3006", f"cannot assign to immutable binding `{target.text}`", target.lo, target.hi)
+                    }
+                    i = -1
+                } else {
+                    i -= 1
+                }
+            }
+        }
+        typeck_expr(nodes, node.b, names, types, diags)
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_BLOCK {
+        atom mark: int = names.len()
+        typeck_walk(nodes, node.a, names, types, mutable, return_ty, diags)
+        while names.len() > mark {
+            names.pop()
+            types.pop()
+            mutable.pop()
+        }
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    if node.kind == ND_EXPR_STMT || node.kind == ND_IF || node.kind == ND_WHILE {
+        typeck_expr(nodes, node.a, names, types, diags)
+        typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
+        typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+        return 1
+    }
+    typeck_walk(nodes, node.a, names, types, mutable, return_ty, diags)
+    typeck_walk(nodes, node.b, names, types, mutable, return_ty, diags)
+    typeck_walk(nodes, node.c, names, types, mutable, return_ty, diags)
+    return 1
+}
+
+pulse typeck_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow types: Vec<int> = spawn Vec<int> {}
+    shadow mutable: Vec<bool> = spawn Vec<bool> {}
+    atom before: int = diags.len()
+    if module >= 0 {
+        typeck_walk(nodes, nodes.get(module).a, names, types, mutable, TY_UNKNOWN, diags)
+    }
+    return diags.len() - before
+}
