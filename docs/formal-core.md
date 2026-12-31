@@ -2232,12 +2232,13 @@ with a flipped-expectation self-test.
 
 Honest scope: one loan identity over an abstract
 statement tree.  Which statements use/mutate/kill a
-given loan — name resolution, scopes and shadowing,
-place-suffix overlap beyond `placeAlias`, callee
-summaries, lambda capture regions, const-bound loop
-guarantees — is the C++ solver's front half and is
-not mechanized; placeholder origins and XP3021 are
-the next section;
+given loan — place-suffix overlap beyond
+`placeAlias`, callee summaries, lambda capture
+regions, const-bound loop guarantees — is the C++
+solver's front half and is not mechanized;
+placeholder origins and XP3021 are the next
+section, and name resolution, scopes and shadowing
+the one after;
 subset edges are body-wide, as in the solver, not
 per-point as in MIR Polonius.  The linkage is a
 corpus differential over the twenty-nine shapes, not
@@ -2340,15 +2341,137 @@ Honest scope: the subset graph, each origin's
 classification, which expressions record a flow
 site, the XP3005 line set, and the boolean oracle
 fed to emission are inputs from the C++ solver's
-front half — name resolution, scopes/shadowing,
-callee summaries, place-suffix construction and
-lambda capture regions are not mechanized; subset
+front half — callee summaries, place-suffix
+construction and lambda capture regions are not
+mechanized (name resolution, scopes and shadowing
+are the next section); subset
 edges are body-wide, as in the solver, not
 per-point as in MIR Polonius.  The linkage is a
 corpus differential over the twenty-nine shapes,
 not a refinement proof over all programs.  Not a
 whole-language or Rust-level claim; the limitations
 section stays, no `sorry`.
+
+## Analyser scope ∀-theorem: name resolution and shadowing
+
+The loan and placeholder layers left the C++
+solver's front half unmechanized.  Of its remaining
+pieces — name resolution and scopes/shadowing,
+callee summaries, place-suffix construction,
+lambda capture regions — resolution is the
+foundation the others stand on (a shadowed loan is
+a distinct loan only because resolution says so),
+and reading `symbol_table.hpp` it is a pure data
+structure: a chain of name-to-symbol frames,
+declare replacing in the innermost frame, lookup
+walking outward, push/pop following blocks, and
+`suggest_similar` scanning the visible symbols by
+edit distance.  That is what the new
+`AnalyserScope` layer module mechanizes, with the
+diagnostic rules that read it.  Grounding, ideas
+in XPhage's own form: Néron, Tolmach, Visser &
+Wachsmuth, "A Theory of Name Resolution", ESOP
+2015 (declarations in nested scopes, inner
+declarations hiding outer ones — here specialised
+to a frame stack with no import edges);
+Levenshtein, *Doklady* 163(4), 1965, English
+translation *Soviet Physics–Doklady* 10(8), 1966
+(insertion/deletion/substitution distance); Wagner
+& Fischer, "The String-to-String Correction
+Problem", *JACM* 21(1), 1974 (the recurrence the
+C++ table fills).
+
+Proved for every chain, frame and name: resolution
+is innermost-first — the first frame declaring a
+name wins and every frame inside it does not
+declare it (`chainLookup_split`, converse
+`chainLookup_of_split`) — and a name is unresolved
+exactly when no frame declares it
+(`chainLookup_eq_none_iff`).  Declaring replaces
+in the innermost frame (`chainLookup_declareSym_self`,
+`chainLookup_redeclare`) and leaves every other
+name's resolution untouched
+(`chainLookup_declareSym_ne`); frame names stay
+duplicate-free (`declareFrame_names_nodup`).
+Pushing a frame changes no resolution
+(`chainLookup_push`), popping a block restores
+resolution exactly whatever was declared inside
+(`chainLookup_after_block`), so sibling blocks
+cannot see each other, and the root frame is never
+popped (`popScope_singleton`, `popScope_ne_nil`).
+The XP2020 warning is same-frame only and the root
+frame never warns (`shadowWarn_iff`,
+`shadowWarn_nested`, `shadowWarn_root`).
+Identifier use is classified exactly: XP2001
+unresolved, XP2062 a non-global variable from
+another boundary, XP2066 an initializer naming its
+own binding with no previous binding to see
+(`resolveUse_notFound_iff`,
+`resolveUse_crossBoundary_iff`,
+`resolveUse_selfCapture_iff`); global storage and
+same-boundary uses are never XP2062
+(`resolveUse_global_ok`,
+`resolveUse_sameBoundary_ok`).  Callee resolution
+is the same lookup: XP2002 unresolved, XP2003 a
+non-function entry — including a variable shadowing
+a pulse name (`resolveCall_shadowed`).  The
+statement walk runs in the analyser's order —
+initializer resolved before the binding exists,
+then the warning, then replacement; block
+declarations do not survive the block
+(`runStmts_block_decl_then_use`).
+
+The edit distance is zero exactly on equal names
+(`editDistance_eq_zero_iff`), symmetric
+(`editDistance_symm`), bounded by the longer
+length (`editDistance_le_max`) and below by the
+length difference (`length_diff_le_editDistance`).
+A suggestion is always a visible, same-kind,
+non-target name within `max 2 (length / 3)` edits
+at minimal distance among candidates
+(`suggestSimilar_some`, `suggestSimilar_ne_target`),
+no suggestion exactly when no candidate is within
+threshold (`suggestSimilar_none_iff`), and
+identifier-use suggestions try variable candidates
+before function candidates (`suggestForUse_variable`,
+`suggestForUse_function`).
+`tests/formal/check_scope_linkage.py` (run by
+`make check-formal`) pins thirty-six generated
+shapes — same-frame, nested and parameter
+shadowing, sibling blocks, block/while/for scope
+exit, use before declaration, initializer
+self-reference with and without a previous
+binding, top-level shadowing, global versus
+computed top-level bindings, declaration-collection
+visibility, a variable shadowing a pulse at a call
+site, and did-you-mean distance/threshold/kind/
+visibility/tie/transposition — against the real
+C++ analyser, exact codes in order and the
+suggested replacement, with a flipped-expectation
+self-test.
+
+Honest scope: the root frame's contents are an
+input — the declaration-collection pass registering
+top-level names before bodies are checked is not
+mechanized, and neither are duplicate top-level
+definitions (XP2010/XP2011), module and realm
+paths, method, field and type-name resolution, or
+the boundary/global-storage classification itself.
+A closure-typed variable is callable through its
+type in the C++ analyser; entries here carry no
+type, so callee resolution models function entries
+only.  Within one frame the C++ suggestion walk is
+`unordered_map` order, so equal-distance ties there
+are not a language guarantee; here ties keep the
+earlier list entry, the same strict-`<` rule.
+Edit distance is over characters, the C++ table
+over bytes; they agree on ASCII identifiers.
+Callee summaries, place-suffix construction and
+lambda capture regions remain unmechanized.  The
+linkage is a corpus differential over the
+thirty-six shapes, not a refinement proof over all
+programs.  Not a whole-language or Rust-level
+claim; the limitations section stays, no `sorry`.
 
 ## Parser progress ∀-theorem
 
