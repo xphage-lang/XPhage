@@ -1,0 +1,19 @@
+pass_int passed=true cases=100
+fail_int passed=false cases=2 counter=1000 shrunk=100 steps=35
+fail_neg passed=false cases=1 counter=-50 shrunk=-20 steps=15
+pagination_bug passed=false cases=3 counter=1 shrunk=1 steps=1
+pagination_ok passed=true cases=100
+fail_vec passed=false cases=1 counter=[10, 6, 39, 46, 33, 31, 44, 40, 5, 17, 28, 32, 10, 20, 29, 23, 39, 6, 15] shrunk=[30] steps=18
+fail_string passed=false cases=1 counter='baababcbc' shrunk='aaaaa' steps=20
+fail_pair passed=false cases=1 counter=(23,63) shrunk=(0,50) steps=27
+replay_int_10=205
+replay_int_edge1=1000
+replay_vec_2=[16, 9, 28, 37, 2, 4, 46, 31, 11, 26]
+replay_string_1='bcbcccaa'
+cands_100_0=[0, 50, 75, 88, 94, 97, 99]
+cands_neg50_0=[0, -25, -38, -44, -47, -49]
+cands_7_7=[]
+gen_ints=[5, 4, 6, 9, 9]
+gen_vec=[-2, 2, -3, -3]
+gen_string=''
+deterministic=true shrunk_again=100
