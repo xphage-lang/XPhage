@@ -2613,12 +2613,170 @@ above the declaration count; the iteration here is
 Jacobi-style and
 uncapped, and the two agree on the least fixpoint
 whenever the C++ loop converges, the cap modelled
-only as widening.  Place-suffix construction and
-lambda capture regions remain unmechanized.  The
+only as widening.  Place-suffix construction
+remains unmechanized (lambda capture regions are
+the next section).  The
 linkage is a corpus differential over the forty
 shapes, not a refinement proof over all programs.
 Not a whole-language or Rust-level claim; the
 limitations section stays, no `sorry`.
+
+## Analyser lambda ∀-theorem: capture regions
+
+The summary layer left the non-monotone summary
+fields — the closure-return, parameter-field,
+self-field and returned-receiver summaries and
+`stores_params_via_closure` — to this layer,
+because they are built on the pulse summary
+vocabulary.  Reading `lambda_summaries.cpp`, the
+lambda half of the analyser is three pure
+computations over a visible body, and that is what
+the new `AnalyserLambda` layer module mechanizes.
+Capture analysis is free-variable collection with
+lexical scope: parameters, sequential declarations
+and `for`/`probe`/`vortex` bindings bind, a member
+access reads only its root, a nested closure
+contributes its own captures as references here,
+and a pulse/`absorb` boundary contributes nothing;
+the collected names are then classified against
+the symbol table — only a variable of known type
+from the same boundary (or global storage) is
+captured by value, a forge field default may
+capture only globals, and the failures are
+XP2062/XP2060, in that check order, with the source
+qualifier stripped so the environment owns copies.
+The region summary is an alias scan: each name may
+hold a set of parameter indices, a declaration or
+rebinding replaces the alias with the value flow
+of its initializer (scalar reads flow nothing,
+member reads flow their root, a summarised call
+flows exactly its returned-parameter arguments),
+and storing, calling, capturing or returning
+records exactly the indices that flow into that
+position — anything unprovable (an unknown callee,
+an unresolvable supplied closure, a non-builtin
+method) marks the parameter stored, never guessed
+safe.  The capsule decision then reads the
+summary.  Grounding, ideas in XPhage's own form:
+Tofte & Talpin, "Implementation of the Typed
+Call-by-Value λ-calculus using a Stack of Regions",
+*POPL* 1994 (all runtime values, including
+closures, live in regions; a closure is a
+first-class region value, so what its body stores
+and what region its result lives in are part of
+its summary); Talpin & Jouvelot, "Polymorphic
+Type, Region and Effect Inference", *JFP* 1992 (a
+function's effect is polymorphic in the closures
+supplied to it — the conditional
+`stores_params_via_closure`); Minamide, Morrisett
+& Harper, "Typed Closure Conversion", *POPL* 1996
+(closure conversion separates code from data: the
+environment holds exactly the free variables).
+
+Proved for every fragment body: a name is
+collected exactly when it is free in the inductive
+reading (`mem_freeVars_iff`), a bound name is
+never free (`not_freeIn_of_mem`), enlarging the
+bound set only shrinks the free set
+(`freeVars_subset_of_subset`), and a nested
+closure's captures are references in the enclosing
+body exactly when they are free in the inner body
+and unbound outside (`mem_freeVars_lam`) — capture
+is transitive and shadowing is exact.  Captures
+are duplicate-free in snapshot order
+(`nodup_lambdaCaptures`), a name is captured
+exactly when it is free and resolves to a variable
+of known type that is global or same-boundary
+outside a field default
+(`classifyCapture_eq_capture_iff`, with the
+field-default and boundary checks running before
+the type check), and no parameter is ever captured
+(`not_mem_lambdaCaptures_param`).  In the region
+scan, alias through declaration stores exactly
+what the source held (`scanLam_decl_alias_store`),
+rebinding to a fresh value kills the alias
+(`scanLam_rebind_kills_alias`), a field store into
+a tracked root stores nothing beyond the call
+while one into captured or global storage stores
+the flowing indices, a summarised callee stores
+exactly its stored-parameter arguments and a
+reading callee nothing, an unknown callee stores
+every argument (`panic` nothing), a nested capture
+stores what the captured name holds, a builtin
+reading method stores nothing, a mutating builtin
+stores its arguments and a non-builtin method
+stores receiver and arguments, and the conditional
+via-closure forward stores exactly when some
+supplied closure is unresolvable or storing at the
+forwarded position (`viaClosureBad_eq_false_iff`,
+`scanLam_viaClosure_stores`).  Visibility is exact
+(`visibleId_eq_some_iff`): literal, let-bound,
+spawn-field and returned closures resolve, a
+parameter-forwarded closure and a forge field
+default do not; the closure-return summary is
+known exactly when every return path yields the
+same visible lambda (`returnLambdaId_eq_some_iff`),
+and element-field summaries merge by intersection
+(`mem_mergeElem_iff`).  The capsule decision is
+exact per callee shape (`capsuleEscape_*_iff`):
+escape exactly for an aggregate allocated at or
+inside the capsule handed to a storing, unknown or
+conditionally-storing closure; scalars, outer
+values, reading closures and calls outside a
+capsule never escape, and a capsule-created
+closure stored outward escapes whatever it
+captures (`closureEscape_iff`).
+`tests/formal/check_lambda_linkage.py` (run by
+`make check-formal`) pins fifty-two generated
+shapes — capture of a local, an enclosing
+parameter, a global in a field default and
+transitively through a nested closure, shadowed,
+`for` and probe names that are not captures, a
+captured `shadow` mutated inside, a move inside a
+closure not poisoning the outer local, a `ref`
+parameter snapshot, self-capture and an untyped
+parameter; a storing and a reading lambda let
+bound, directly called, in a spawn-initialised
+closure field, returned from a maker (mixed return
+paths and the same let-bound lambda on every
+path), forwarded through a closure parameter to a
+storing, reading, let-bound and unresolvable
+supplied closure, and through an element field
+(including a mixed-element merge) and a returned
+receiver, all against a capsule aggregate; a forge
+field default closure; a nested capture, alias,
+rebinding and the stored index; a scalar, an
+outer-region value and a call outside the capsule;
+storing, reading and signature-only pulses and a
+mutating builtin inside the lambda; field stores
+into the parameter and into global storage; a
+capsule-created closure stored outward and used
+locally; and a borrow returned through a lambda —
+against the real C++ analyser, exact codes in
+order, with a flipped-expectation self-test.  One
+shape pins a conservative gap as it stands: a forge
+field default closure is not tracked as a visible
+lambda, so calling one on a capsule aggregate
+reports XP3009 even when it only reads, where the
+same literal initialised in a spawn summarises and
+is accepted.
+
+Honest scope: the fragment bodies, the symbol
+resolution behind capture classification, which
+callees are known, builtin or scalar-reading, and
+which closure a binding, field or call visibly
+holds are inputs from the C++ front half, as direct
+facts and call sites were the summary layer's
+inputs.  Closure parameter and return type
+inference beyond the capture verdicts, the
+`thread_share` class, Send/Sync capture checks
+(XP3016/XP3019), `stores_params_into` region
+targets and place-suffix construction remain
+unmechanized.  The linkage is a corpus differential
+over the fifty-two shapes, not a refinement proof
+over all programs.  Not a whole-language or
+Rust-level claim; the limitations section stays,
+no `sorry`.
 
 ## Parser progress ∀-theorem
 
@@ -3555,6 +3713,27 @@ limitations stays, no `sorry`.
   applied at every call site; the analyser-summary core
   mechanizes that summary vocabulary and its least
   fixpoint in its own form, no code copied.
+- Tofte & Talpin, "Implementation of the Typed
+  Call-by-Value λ-calculus using a Stack of
+  Regions", *POPL* 1994 — all runtime values,
+  including closures, live in regions, and
+  region/effect inference decides where they may be
+  allocated and when a region may be deallocated;
+  the analyser-lambda core mechanizes the closure
+  region summary in its own form, no code copied.
+- Talpin & Jouvelot, "Polymorphic Type, Region and
+  Effect Inference", *Journal of Functional
+  Programming* 2(3), 1992 — a function's effect is
+  polymorphic in the closures supplied to it; the
+  conditional store through a closure parameter
+  mechanizes that shape in its own form, no code
+  copied.
+- Minamide, Morrisett & Harper, "Typed Closure
+  Conversion", *POPL* 1996 — closure conversion
+  separates code from data, the environment holding
+  exactly the free variables; the capture analysis
+  core mechanizes that collection and classification
+  in its own form, no code copied.
 - Sagiv, Reps & Horwitz, "Precise Interprocedural Dataflow
   Analysis via Graph Reachability", *POPL* 1995 —
   copy-constant propagation interpreting `x := y` (and
