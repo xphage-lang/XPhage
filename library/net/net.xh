@@ -117,6 +117,13 @@
 //     cookie_jar_store / cookie_header / http_set_cookie_header
 //     are the standalone RFC 6265 pieces; http_respond_keep_alive
 //     is the server-side twin.
+//   * Resilience + streaming (docs/net-crypt-next-level.md):
+//     tcp_set_nodelay / tcp_set_keepalive socket options,
+//     exponential-backoff retry for idempotent requests
+//     (Retry-After honoured), token-bucket rate limiter and
+//     circuit breaker (caller-supplied clock, testable),
+//     Server-Sent Events parse/format/send (WHATWG HTML 9.2),
+//     URL/form/multipart encoding and auth header builders.
 //   * WebSocket (RFC 6455): ws_connect / wss_connect (TLS via
 //     OpenSSL, handshake SHA-1 via crypt) and ws_server_accept /
 //     wss_server_accept; ws_send_text / ws_send_binary / ws_ping /
@@ -149,6 +156,7 @@
 ~link "string"
 ~link "task"
 ~link "crypt"
+~link "os"
 
 // ============================================================ native primitives
 // Implementation detail, not public API: the xprt_net_* externs are
@@ -187,6 +195,7 @@ extern "C" {
     pulse xprt_tls_write_len(handle: int, data: str, len: int) -> int
     pulse xprt_tls_close(handle: int) -> int
     pulse xprt_tls_available() -> int
+    pulse xprt_net_set_option(fd: int, opt: int, val: int) -> int
 }
 
 // The IoError for a failed primitive call, with what was being
@@ -2660,4 +2669,276 @@ pulse ws_recv(conn: mut_ref WsConnection) -> Result<WsMessage, IoError> {
         }
     }
     return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+
+// ============================================================ next-level: resilience, SSE, encoding
+// Design + sources: docs/net-crypt-next-level.md.
+
+pulse tcp_set_nodelay(s: TcpStream, on: bool) -> Result<bool, IoError> {
+    shadow v = 0
+    if on { v = 1 }
+    return netx_status(xprt_net_set_option(s.fd, 1, v), "tcp_set_nodelay")
+}
+pulse tcp_set_keepalive(s: TcpStream, on: bool) -> Result<bool, IoError> {
+    shadow v = 0
+    if on { v = 1 }
+    return netx_status(xprt_net_set_option(s.fd, 2, v), "tcp_set_keepalive")
+}
+
+// Percent-encode one URL component (RFC 3986 unreserved set
+// passes through; everything else %XX uppercase hex).
+pulse http_url_encode(s: str) -> str {
+    atom hex = "0123456789ABCDEF"
+    shadow out = ""
+    shadow i = 0
+    while i < s.len() {
+        atom b = cast(s.byte_at(i), int)
+        atom unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if unreserved {
+            out = out + s.slice(i, i + 1)
+        } else {
+            out = out + "%" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1)
+        }
+        i += 1
+    }
+    return out
+}
+// application/x-www-form-urlencoded body from parallel
+// name/value vectors (space as '+', per the form media type).
+pulse http_form_encode(names: Vec<str>, values: Vec<str>) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < names.len() && i < values.len() {
+        if i > 0 { out = out + "&" }
+        out = out + http_url_encode(names.get(i)) + "=" + http_url_encode(values.get(i))
+        i += 1
+    }
+    return out
+}
+pulse http_bearer_header(token: str) -> str {
+    return f"Authorization: Bearer {token}"
+}
+pulse http_basic_header(user: str, password: str) -> str {
+    return f"Authorization: Basic {base64_encode(user + \":\" + password)}"
+}
+// multipart/form-data body (RFC 7578) for text fields; the
+// caller supplies a boundary that does not occur in the data
+// (crypt_rand_token(18) is a good one) and sends
+// Content-Type: multipart/form-data; boundary=<boundary>.
+pulse http_multipart_body(boundary: str, names: Vec<str>, values: Vec<str>) -> str {
+    shadow out = ""
+    shadow i = 0
+    while i < names.len() && i < values.len() {
+        out = out + f"--{boundary}\r\nContent-Disposition: form-data; name=\"{names.get(i)}\"\r\n\r\n{values.get(i)}\r\n"
+        i += 1
+    }
+    return out + f"--{boundary}--\r\n"
+}
+
+// Exponential backoff: base * 2^attempt, capped. Pure and
+// deterministic; callers add jitter if they want it.
+pulse net_backoff_ms(attempt: int, base_ms: int, cap_ms: int) -> int {
+    if attempt < 0 || base_ms <= 0 || cap_ms <= 0 { return 0 }
+    shadow delay = base_ms
+    shadow i = 0
+    while i < attempt && delay < cap_ms {
+        delay = delay * 2
+        i += 1
+    }
+    if delay > cap_ms { return cap_ms }
+    return delay
+}
+pulse httpx_retryable_status(status: int) -> bool {
+    return status == 408 || status == 429 || status == 500
+        || status == 502 || status == 503 || status == 504
+}
+// Retry-After header in milliseconds (delta-seconds form;
+// HTTP-date form returns -1), -1 when absent/unparseable.
+pulse http_retry_after_ms(headers: str) -> int {
+    probe http_header(headers, "Retry-After") {
+        diverge Option.None -> { return 0 - 1 }
+        diverge Option.Some(v) -> {
+            atom t = str_trim(v)
+            shadow secs = 0
+            shadow i = 0
+            if t.len() == 0 { return 0 - 1 }
+            while i < t.len() {
+                atom b = cast(t.byte_at(i), int)
+                if b < 48 || b > 57 { return 0 - 1 }
+                secs = secs * 10 + (b - 48)
+                i += 1
+            }
+            return secs * 1000
+        }
+    }
+    return 0 - 1
+}
+// GET with retries: only transport errors and retryable
+// statuses are retried (GET is idempotent); Retry-After wins
+// over backoff. max_attempts counts the first try.
+pulse http_get_retry(host: str, port: int, path: str, max_attempts: int, base_ms: int, cap_ms: int) -> Result<HttpResponse, IoError> {
+    shadow attempt = 0
+    while true {
+        atom r = http_request(host, port, path)
+        probe r {
+            diverge Result.Ok(resp) -> {
+                if !httpx_retryable_status(resp.status) || attempt + 1 >= max_attempts {
+                    return Result.Ok(resp)
+                }
+                shadow wait = http_retry_after_ms(resp.headers)
+                if wait < 0 { wait = net_backoff_ms(attempt, base_ms, cap_ms) }
+                os_sleep(wait)
+            }
+            diverge Result.Err(e) -> {
+                if attempt + 1 >= max_attempts { return Result.Err(e) }
+                os_sleep(net_backoff_ms(attempt, base_ms, cap_ms))
+            }
+        }
+        attempt += 1
+    }
+    return Result.Err(io_error(IO_ERR_OTHER, "unreachable"))
+}
+
+// Token-bucket rate limiter. The clock is caller-supplied
+// (milliseconds, any epoch) so behaviour is deterministic in
+// tests; refill is continuous at rate_per_sec tokens/second.
+forge RateLimiter {
+    capacity: float = 0.0
+    rate_per_sec: float = 0.0
+    tokens: float = 0.0
+    last_ms: int = 0
+}
+pulse rate_limiter_new(capacity: float, rate_per_sec: float, now_ms: int) -> RateLimiter {
+    return spawn RateLimiter { capacity: capacity, rate_per_sec: rate_per_sec, tokens: capacity, last_ms: now_ms }
+}
+pulse rate_limiter_allow(rl: mut_ref RateLimiter, now_ms: int) -> bool {
+    if now_ms > rl.last_ms {
+        rl.tokens = rl.tokens + rl.rate_per_sec * cast(now_ms - rl.last_ms, float) / 1000.0
+        if rl.tokens > rl.capacity { rl.tokens = rl.capacity }
+        rl.last_ms = now_ms
+    }
+    if rl.tokens >= 1.0 {
+        rl.tokens = rl.tokens - 1.0
+        return true
+    }
+    return false
+}
+
+// Circuit breaker: opens after failure_threshold consecutive
+// failures, half-opens after cooldown_ms (one trial call),
+// closes on success. Caller-supplied clock, like the limiter.
+forge CircuitBreaker {
+    failure_threshold: int = 5
+    cooldown_ms: int = 30000
+    failures: int = 0
+    opened_at_ms: int = 0 - 1
+}
+pulse circuit_breaker_new(failure_threshold: int, cooldown_ms: int) -> CircuitBreaker {
+    return spawn CircuitBreaker { failure_threshold: failure_threshold, cooldown_ms: cooldown_ms, failures: 0, opened_at_ms: 0 - 1 }
+}
+pulse circuit_breaker_allow(cb: CircuitBreaker, now_ms: int) -> bool {
+    if cb.opened_at_ms < 0 { return true }
+    return now_ms - cb.opened_at_ms >= cb.cooldown_ms
+}
+pulse circuit_breaker_success(cb: mut_ref CircuitBreaker) -> bool {
+    cb.failures = 0
+    cb.opened_at_ms = 0 - 1
+    return true
+}
+pulse circuit_breaker_failure(cb: mut_ref CircuitBreaker, now_ms: int) -> bool {
+    cb.failures += 1
+    if cb.failures >= cb.failure_threshold {
+        cb.opened_at_ms = now_ms
+    }
+    return cb.opened_at_ms >= 0
+}
+
+// Server-Sent Events (WHATWG HTML section 9.2): field lines,
+// blank line dispatches, ':' comments, data lines join with
+// '\n', id/retry tracked. sse_parse_events parses a complete
+// buffer; a trailing partial event is dropped, per spec.
+forge SseEvent {
+    event: str = "message"
+    data: str = ""
+    id: str = ""
+    retry_ms: int = 0 - 1
+}
+pulse sse_format_event(event: str, data: str, id: str) -> str {
+    shadow out = ""
+    if id != "" { out = out + f"id: {id}\n" }
+    if event != "" && event != "message" { out = out + f"event: {event}\n" }
+    atom lines = str_split(data, "\n")
+    shadow i = 0
+    while i < lines.len() {
+        out = out + f"data: {lines.get(i)}\n"
+        i += 1
+    }
+    return out + "\n"
+}
+pulse sse_parse_events(raw: str) -> Vec<SseEvent> {
+    shadow events: Vec<SseEvent> = spawn Vec<SseEvent> { }
+    shadow cur_event = "message"
+    shadow cur_data = ""
+    shadow have_data = false
+    shadow last_id = ""
+    shadow retry = 0 - 1
+    atom lines = str_split(raw, "\n")
+    shadow i = 0
+    while i < lines.len() {
+        shadow line = lines.get(i)
+        if line.len() > 0 && cast(line.byte_at(line.len() - 1), int) == 13 {
+            line = line.slice(0, line.len() - 1)
+        }
+        if line == "" {
+            if have_data {
+                events.push(spawn SseEvent { event: cur_event, data: cur_data, id: last_id, retry_ms: retry })
+            }
+            cur_event = "message"
+            cur_data = ""
+            have_data = false
+        } elif line.slice(0, 1) == ":" {
+            // comment / keep-alive: ignored
+        } else {
+            atom colon = str_find(line, ":")
+            shadow field = line
+            shadow value = ""
+            if colon >= 0 {
+                field = line.slice(0, colon)
+                value = line.slice(colon + 1, line.len())
+                if value.len() > 0 && value.slice(0, 1) == " " {
+                    value = value.slice(1, value.len())
+                }
+            }
+            if field == "data" {
+                if have_data { cur_data = cur_data + "\n" + value }
+                else { cur_data = value }
+                have_data = true
+            } elif field == "event" {
+                cur_event = value
+            } elif field == "id" {
+                last_id = value
+            } elif field == "retry" {
+                shadow v = 0
+                shadow j = 0
+                shadow ok = value.len() > 0
+                while j < value.len() {
+                    atom b = cast(value.byte_at(j), int)
+                    if b < 48 || b > 57 { ok = false }
+                    else { v = v * 10 + (b - 48) }
+                    j += 1
+                }
+                if ok { retry = v }
+            }
+        }
+        i += 1
+    }
+    return events
+}
+// Server side: send one SSE event on an accepted stream
+// (respond first with Content-Type: text/event-stream via
+// http_respond_keep_alive-style headers, then stream events).
+pulse sse_send_event(s: TcpStream, event: str, data: str, id: str) -> Result<int, IoError> {
+    return tcp_send_all(s, sse_format_event(event, data, id))
 }
