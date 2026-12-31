@@ -25,6 +25,16 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- `algo` undirected graph structure: `graph_components`
+  (deterministic component order), `graph_bipartite_coloring`
+  (`Option.None` on an odd cycle or self-loop), and
+  `graph_cuts` / `graph_bridges` / `graph_articulation_points`
+  (bridges and articulation points from one iterative Tarjan
+  low-link DFS; parallel edges handled by edge id, one-sided
+  adjacency listings read as undirected edges). Golden `algo3`
+  checks all of it against a brute-force Python oracle
+  (edge/node removal) on transpiler, XIL and LLVM.
+
 - `wasm64-wasi` (memory64) target support in the compiler:
   `--backend=llvm --target=wasm64-wasi` codegen/object emission,
   width-matched runtime-archive lookup (`libxprt-wasm64.a`, never
