@@ -1,0 +1,39 @@
+// xpcompiler_hir -- high-level IR (rustc_hir analogue).
+// HIR is the desugared tree type checking works on: same arena
+// shape as the AST, but every node has a stable HirId (its index)
+// and statement lists are explicit blocks.
+
+atom HIR_MODULE: int = 1
+atom HIR_PULSE: int = 2
+atom HIR_PARAM: int = 3
+atom HIR_BLOCK: int = 4
+atom HIR_LET: int = 5
+atom HIR_RETURN: int = 6
+atom HIR_IF: int = 7
+atom HIR_WHILE: int = 8
+atom HIR_EXPR_STMT: int = 9
+atom HIR_ASSIGN: int = 10
+atom HIR_BINARY: int = 11
+atom HIR_UNARY: int = 12
+atom HIR_CALL: int = 13
+atom HIR_IDENT: int = 14
+atom HIR_LITERAL: int = 15
+atom HIR_FIELD: int = 16
+atom HIR_FORGE: int = 17
+atom HIR_FIELD_DECL: int = 18
+
+forge HirNode {
+    kind: int = 0
+    text: str = ""
+    aux: str = ""
+    lo: int = 0
+    hi: int = 0
+    a: int = -1
+    b: int = -1
+    c: int = -1
+}
+
+pulse hir_new(nodes: mut_ref Vec<HirNode>, kind: int, text: str, lo: int, hi: int) -> int {
+    nodes.push(spawn HirNode { kind: kind text: text lo: lo hi: hi })
+    return nodes.len() - 1
+}
