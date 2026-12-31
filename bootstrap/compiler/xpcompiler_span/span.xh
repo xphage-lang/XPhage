@@ -1,0 +1,33 @@
+// xpcompiler_span -- source positions (rustc_span analogue).
+// A Span is a byte range into one source file; every token and
+// AST node carries one so diagnostics can point at real text.
+
+forge Span { lo: int = 0 hi: int = 0 }
+forge LineCol { line: int = 1 col: int = 1 }
+
+pulse span_new(lo: int, hi: int) -> Span {
+    return spawn Span { lo: lo hi: hi }
+}
+
+pulse span_len(s: Span) -> int {
+    return s.hi - s.lo
+}
+
+// 1-based line/column of a byte offset. Columns count bytes;
+// XPhage source is UTF-8 and diagnostics only need a stable,
+// honest position, not a display width.
+pulse span_line_col(source: str, offset: int) -> LineCol {
+    shadow line: int = 1
+    shadow col: int = 1
+    shadow i: int = 0
+    while i < offset && i < source.len() {
+        if source.char_at(i) == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    return spawn LineCol { line: line col: col }
+}
