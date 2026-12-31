@@ -223,8 +223,32 @@ pulse main() -> int {
     shadow bad_hir: Vec<HirNode> = spawn Vec<HirNode> {}
     shadow bad_body: MirBody = spawn MirBody {}
     shadow bad_diags: Vec<Diag> = spawn Vec<Diag> {}
-    atom bad_summary: CompileSummary = run_compiler("forge P { x: int = 0 } pulse main() -> int { return 0 }", bad_toks, bad_nodes, bad_hir, bad_body, bad_diags)
+    atom bad_summary: CompileSummary = run_compiler("nexus Named { name() -> str } pulse main() -> int { return 0 }", bad_toks, bad_nodes, bad_hir, bad_body, bad_diags)
     check("xil: unsupported fails loudly", xil_emit_module(bad_nodes, bad_summary.module, bad_body).error != "")
+    shadow gen_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow gen_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow gen_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow gen_body: MirBody = spawn MirBody {}
+    shadow gen_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom generic_summary: CompileSummary = run_compiler("forge Box<T> { v: T } pulse main() -> int { return 0 }", gen_toks, gen_nodes, gen_hir, gen_body, gen_diags)
+    check("xil: generic forge fails loudly", str_contains(xil_emit_module(gen_nodes, generic_summary.module, gen_body).error, "generic forge"))
+
+    // Codegen forge/enum/probe: struct + tagged union + arm
+    // tests/bindings in the emitted C++.
+    shadow fe_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow fe_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow fe_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow fe_body: MirBody = spawn MirBody {}
+    shadow fe_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom fe_src: str = "forge Todo { title: str = \"\" done: bool = false } enum Lookup { Found(int) Missing } enum Msg { Point(int, str) Quit } pulse find(id: int) -> Lookup { if id == 1 { return Lookup.Found(42) } return Lookup.Missing } pulse main() -> int { shadow t = spawn Todo { title: \"x\" } beam t.title probe find(1) { diverge Lookup.Found(v) -> { beam v } diverge Lookup.Missing -> { beam 0 } } probe Msg.Point(7, \"hi\") { diverge Msg.Point(x, y) -> { beam x } diverge Msg.Quit -> { beam 0 } } return 0 }"
+    atom fe_summary: CompileSummary = run_compiler(fe_src, fe_toks, fe_nodes, fe_hir, fe_body, fe_diags)
+    atom fe_xil: XilResult = xil_emit_module(fe_nodes, fe_summary.module, fe_body)
+    check("xil: forge struct emitted", fe_xil.error == "" && str_contains(fe_xil.code, "struct Todo") && str_contains(fe_xil.code, "bool done = false"))
+    check("xil: spawn literal emitted", str_contains(fe_xil.code, "_xp_r.title ="))
+    check("xil: enum tagged union emitted", str_contains(fe_xil.code, "enum class XpTag") && str_contains(fe_xil.code, "std::variant<long long, std::monostate>") && str_contains(fe_xil.code, "make_Found"))
+    check("xil: variant construction emitted", str_contains(fe_xil.code, "Lookup::make_Found(42)") && str_contains(fe_xil.code, "Lookup::make_Missing()"))
+    check("xil: probe tag test + binding emitted", str_contains(fe_xil.code, ".xp_tag == Lookup::XpTag::Found") && str_contains(fe_xil.code, "v = std::get<0>("))
+    check("xil: multi-field payload binding emitted", str_contains(fe_xil.code, "std::tuple<long long, std::string>") && str_contains(fe_xil.code, "y = std::get<1>(std::get<0>("))
 
     // Incremental cache: key depends on source+path+links,
     // records round-trip, stale keys never replay.
