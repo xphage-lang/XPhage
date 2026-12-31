@@ -62,7 +62,7 @@ Install via xforge or a release archive (see README.md), or build from source as
 |-----------|-------|---------|
 | `.xp` | Single file | All layers in one file |
 | `.xh` | Logic layer | Declarations: `forge`, `nexus`, `pulse`, constants |
-| `.xui` | UI layer | Declarative Fusion UI screens (`fusion Name { ... }`), lowered by the compiler to the Fusion engine builder API; flux-bound `Vision` re-renders via the compiler dependency observer |
+| `.xui` | UI layer | Declarative PhageUI screens (`fusion Name { ... }`), lowered by the compiler to the Fusion engine builder API; flux-bound `Vision` re-renders via the compiler dependency observer |
 | `.xp0` | Execution layer | Entry point + full execution |
 
 ---
@@ -251,7 +251,7 @@ username = "Alice"
 ```
 
 `flux` is the language's only module-level mutable state. (Automatic UI
-re-rendering on assignment belongs to Fusion UI, which is **roadmap**.)
+re-rendering on assignment belongs to PhageUI, which is **roadmap**.)
 
 ### realm (namespaces)
 
@@ -1027,7 +1027,7 @@ Full, measured status: `library/README.md`.
 | Task | `"task"` | OS-thread concurrency: `task_spawn`/`task_join`, bounded int channels, atomic int, closure-guarded mutex, `task_map_int`, Echoes with cooperative cancellation, typed `EchoStr`/`EchoFloat`/`EchoBool` results and `EchoAgg<T>` aggregate results (explicit type argument at spawn; threads, not async/await) |
 | Network | `"net"` | TCP/UDP sockets, HTTP client + server (incl. `url_parse`/`http_get_url`/`https_get_url`, `http_request_follow` redirects, `http_server_serve_concurrent` one-task-per-exchange), TLS/HTTPS (OpenSSL loaded at runtime, verification on by default), WebSocket client/server (RFC 6455, `ws_*`/`wss_*`), HTTP keep-alive connections and a `CookieJar` (RFC 6265 rules), readiness-based async IO; payloads are binary-safe (embedded NULs round-trip); fallible calls return `Result<_, IoError>` |
 | Cryptography | `"crypt"` | **Real in v0.1.1** — SHA-256/512 (SHA-1/MD5 legacy), HMAC-SHA256, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID v4/v7, hex/base64/base32; OpenSSL EVP loaded at runtime, never hand-rolled, loud panic if OpenSSL 3/4 is absent. `argon2_*`/`bcrypt_*`/`hash_blake3` were removed, not declared |
-| Graphics | `"gfx"` | Window + 2D drawing + basic GL triangles over SDL2/OpenGL loaded at runtime (no link dependency; `gfx_available()`/`gfx_last_error()` when SDL2 is absent); packed-int colors, keyboard/mouse, pixel readback, bitmap-font text (`gfx_text`), BMP image load/blit, PCM WAV audio; Vulkan enumeration + compute buffers and offscreen rendering (`gfx_vk_*`, runtime-loaded loader, named error without a driver; embedded or custom SPIR-V compute/fragment shaders, render-target pixel readback; no window swapchain yet). Basic binding, not Fusion UI |
+| Graphics | `"gfx"` | Window + 2D drawing + basic GL triangles over SDL2/OpenGL loaded at runtime (no link dependency; `gfx_available()`/`gfx_last_error()` when SDL2 is absent); packed-int colors, keyboard/mouse, pixel readback, bitmap-font text (`gfx_text`), BMP image load/blit, PCM WAV audio; Vulkan enumeration + compute buffers and offscreen rendering (`gfx_vk_*`, runtime-loaded loader, named error without a driver; embedded or custom SPIR-V compute/fragment shaders, render-target pixel readback; no window swapchain yet). Basic binding, not PhageUI |
 | World | `"world"` | Generational handles (Lysogen Phase 3): `World<T>` slot table + `Handle<T>` (index+generation+world tag), `world_add/get/require/remove/set/update/alive/clear/handles`, stale/foreign handle detection through `Option` or a named panic; XPhage source, identical on every backend |
 | FFI | `"ffi"` | FFI contract guards (Lysogen Phase 6): callback lifetime guard (`ffi_callback_new/fn/revoke/alive/free`, late call after revoke returns -1), runtime length/nonnull checks; extern `contract { ... }` clause checked as XP3017/XP3018 |
 | AI/ML | `"ai"` | **Declared only** — no implementation yet |
@@ -1035,11 +1035,11 @@ Full, measured status: `library/README.md`.
 
 ---
 
-## Fusion UI and declarative `.xui`
+## PhageUI and declarative `.xui`
 
-Fusion UI is XPhage's own GPU UI framework (no JVM, no Compose, no
+PhageUI is XPhage's own GPU UI framework (no JVM, no Compose, no
 HTML), developed in its own repository
-([xphage-lang/fusion-ui](https://github.com/xphage-lang/fusion-ui))
+([xphage-lang/fusion-ui](https://github.com/xphage-lang/PhageUI))
 and not part of the standard library. The compiler lowers
 declarative `.xui` screens natively: a `fusion Name { ... }` block
 with `Scaffold` slots, `Orbit`/`OrbitH`/`Signal`/`Mesh` layout,

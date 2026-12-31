@@ -11,7 +11,7 @@
 // this pass only resolves names, checks types, and validates call
 // arity/argument types — it does not build any IR. Keeping these
 // concerns apart (rather than checking-while-lowering) is what lets
-// Smart Ownership, generics, and Fusion UI-specific checks be added
+// Smart Ownership, generics, and PhageUI-specific checks be added
 // later as their own passes over the same Verified AST, without
 // entangling them with code generation the way an in-lowering check
 // would.

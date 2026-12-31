@@ -85,7 +85,7 @@ enum TokenType {
     ENUM,       // enum type declaration
     CAPSULE,    // capsule [name] { } region block (Lysogen Phase 2)
 
-    // ── Fusion UI Components ─────────────────────────────────
+    // ── PhageUI Components ─────────────────────────────────
     FUSION,     // UI component declaration
     ORBIT,      // Vertical stack
     ORBIT_H,    // Horizontal stack
@@ -372,7 +372,7 @@ struct ASTNode {
 using ASTNodePtr = std::shared_ptr<ASTNode>;
 using Program    = std::vector<ASTNodePtr>;
 
-// Fusion UI node (runtime render tree)
+// PhageUI node (runtime render tree)
 struct FusionNode {
     std::string type;
     std::string id;

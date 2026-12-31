@@ -1,7 +1,7 @@
 #pragma once
 // ============================================================
-// XPhage → Fusion UI Bridge Stub
-// Full implementation: github.com/xphage-lang (Fusion UI, roadmap)
+// XPhage → PhageUI Bridge Stub
+// Full implementation: github.com/xphage-lang (PhageUI, roadmap)
 // ~link "fusion-ui" in your .xp0 to enable
 // ============================================================
 namespace xp::fusion {

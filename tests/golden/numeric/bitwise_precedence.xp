@@ -2,7 +2,7 @@
 //   & ^ | bind tighter than ==/!=, & > ^ > |, shifts looser than
 //   + / - and tighter than &. `a & 1 == 0` is `(a & 1) == 0` —
 //   before this was fixed it parsed as `a & (1 == 0)` on every
-//   backend (found via Fusion UI glyph runs, 2026-12-14).
+//   backend (found via PhageUI glyph runs, 2026-12-14).
 // Expected values worked out by hand.
 pulse main() {
     atom a = 2

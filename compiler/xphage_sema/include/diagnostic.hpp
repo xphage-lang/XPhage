@@ -12,7 +12,7 @@
 //   XP1000-1999  Syntax (lexer/parser)
 //   XP2000-2999  Semantic (name resolution, type checking)
 //   XP3000-3999  Ownership / borrow checking
-//   XP4000-4999  Fusion UI
+//   XP4000-4999  PhageUI
 //   XP5000-5999  XPM (package manager)
 //   XP6000-6999  FFI / extern
 //   XP7000-7999  Performance hints

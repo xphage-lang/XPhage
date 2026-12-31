@@ -197,7 +197,7 @@ public:
     void init_vulkan_pipeline();
     void gpu_compute_matrix(const std::string& matrix_id);
 
-    // Fusion UI
+    // PhageUI
     void init_fusion_engine();
     void render_ui_tree();
 };

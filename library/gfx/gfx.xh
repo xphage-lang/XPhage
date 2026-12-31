@@ -29,7 +29,7 @@
 // all function without a display.
 //
 // Honest scope: this is a basic drawing binding, not a game
-// engine and not Fusion UI (the .xui GPU framework is still
+// engine and not PhageUI (the .xui GPU framework is still
 // roadmap). One window at a time, called from the main task
 // (SDL's requirement). 2D: clear/rect/line/point/circle/present,
 // keyboard + mouse state, pixel readback. 3D: gfx_open_3d plus

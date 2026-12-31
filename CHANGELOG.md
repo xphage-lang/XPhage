@@ -5933,7 +5933,7 @@ RustBelt (POPL 2018) as the mechanized standard not claimed.
   DragonFly and x86_64 BSD/Android builds still use the system
   linker driver.
 - Vulkan has no window surface/swapchain yet (offscreen rendering
-  and compute only), and Fusion UI has no release yet — it ships
+  and compute only), and PhageUI has no release yet — it ships
   when a stable version builds real Android and web apps.
 - `.xui` vocabulary outside the lowering (for example `strand`,
   Canvas/Layer, Toggle/Slider flux bindings) remains a hard
@@ -6985,7 +6985,7 @@ suites verify.
   ARM64 native codegen is echo work.
 - **`ai` and `solver` remain declared-only stubs** (calling one
   is a compile-time error, XP2072 for `ai`); `crypt` is the
-  module that became real in this release. Fusion UI (`.xui`)
+  module that became real in this release. PhageUI (`.xui`)
   remains roadmap.
 - **No async/await runtime or borrow-checker/lifetime proof
   yet** (concurrency is OS threads via `task`, see Added);
@@ -7009,7 +7009,7 @@ suites verify.
   mutex/atomic/channel.
 - Graphics is a basic SDL2/OpenGL binding: one window, main task
   only, no text rendering, image loading, audio, or
-  matrices/camera/shaders/textures; Fusion UI remains roadmap.
+  matrices/camera/shaders/textures; PhageUI remains roadmap.
   Raw pointers (see Added) carry no lifetime tracking and do
   not support assignment through a dereference or structs by
   value in extern signatures (see the FFI matrix in
@@ -7168,7 +7168,7 @@ hidden:
   labelled as such everywhere (`--libs` included) and are not usable
   in this release. Package signatures (Ed25519) are likewise not yet
   implemented; checksums and commit pins are the enforced integrity.
-- **Fusion UI is not built yet.** The `.xui` layer is real in the
+- **PhageUI is not built yet.** The `.xui` layer is real in the
   compiler today; the GPU UI framework that fills it is roadmap.
 - **Smaller known issues:** instance methods on a `char` receiver do
   not compile; chained method calls on call results must be split

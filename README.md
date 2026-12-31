@@ -114,7 +114,7 @@ Every language forces you to choose. XPhage refuses.
 | Python expressiveness | Python (slow, no types) | ✅ f-strings, pipeline `\|>`, pattern matching |
 | Bash system power | Bash (not a real language) | ✅ `os_exec`, `os_env_get`, argv built in |
 | Errors without exceptions | try/catch everywhere | ✅ `Result` + `?` propagation |
-| One UI codebase | Compose + SwiftUI + HTML (3 languages) | 🔜 Fusion UI — on the roadmap |
+| One UI codebase | Compose + SwiftUI + HTML (3 languages) | 🔜 PhageUI — on the roadmap |
 | AI/ML built-in | Python + C++ bindings | 🔜 `ai` module — declared, roadmap |
 | Reactive state | Redux + MobX + hooks chaos | ✅ `flux` + `emit`/`absorb` — one keyword |
 
@@ -127,7 +127,7 @@ XPhage = C++ Speed
        + Rust Safety Model (simpler)
        + Python Expressiveness
        + Bash System Power
-       + Own Cross-Platform GPU UI (Fusion UI, roadmap)
+       + Own Cross-Platform GPU UI (PhageUI, roadmap)
        + AI/ML First-Class (roadmap)
 ```
 
@@ -139,7 +139,7 @@ XPhage enforces separation of concerns at the file level. The compiler validates
 
 ```
 .xh   →  Logic Layer    →  declarations: types, constants, functions
-.xui  →  UI Layer       →  Fusion UI components (roadmap framework)
+.xui  →  UI Layer       →  PhageUI components (roadmap framework)
 .xp0  →  Engine Layer   →  execution, entry point, everything
 .xp   →  Single File    →  all layers in one file (beginner friendly)
 ```
@@ -150,7 +150,7 @@ my-app/
 │   ├── main.xp0        ← entry point + event handlers
 │   ├── models.xh       ← forge structs, nexus interfaces
 │   ├── logic.xh        ← function signatures (API contract)
-│   └── screen.xui      ← Fusion UI layout (roadmap)
+│   └── screen.xui      ← PhageUI layout (roadmap)
 ├── xpm.toml            ← project manifest
 └── xpm.lock            ← pinned dependencies (commit this)
 ```
@@ -243,7 +243,7 @@ emit "increment" {}
 beam counter   // 2
 ```
 
-`flux` is the language's module-level mutable state; `emit`/`absorb` is its event bus. (Automatic UI re-rendering on assignment arrives with Fusion UI.)
+`flux` is the language's module-level mutable state; `emit`/`absorb` is its event bus. (Automatic UI re-rendering on assignment arrives with PhageUI.)
 
 ### System Power
 
@@ -415,9 +415,9 @@ The `crypt` module is implemented: SHA-256/512, HMAC-SHA256, AES-256-GCM, RSA (O
 
 ---
 
-## Fusion UI — Roadmap
+## PhageUI — Roadmap
 
-Fusion UI is XPhage's planned native cross-platform GPU rendering framework — the centrepiece of the roadmap. **The `.xui` layer is real in the compiler today** (layer classification, validation, `split`, sibling discovery, and compiler-native lowering of declarative `fusion` screens to the Fusion engine builder API, with a flux dependency observer re-rendering bound `Vision` text on flux change); the full GPU framework behind it is still future work. The API below is the **target design**; the declarative subset (`fusion`/`Orbit`/`Vision`/`Trigger`/`flux`/`emit`/`absorb`, weave chains) compiles today when the Fusion engine modules are part of the build.
+PhageUI is XPhage's planned native cross-platform GPU rendering framework — the centrepiece of the roadmap. **The `.xui` layer is real in the compiler today** (layer classification, validation, `split`, sibling discovery, and compiler-native lowering of declarative `fusion` screens to the Fusion engine builder API, with a flux dependency observer re-rendering bound `Vision` text on flux change); the full GPU framework behind it is still future work. The API below is the **target design**; the declarative subset (`fusion`/`Orbit`/`Vision`/`Trigger`/`flux`/`emit`/`absorb`, weave chains) compiles today when the Fusion engine modules are part of the build.
 
 **Same `.xui` file → identical pixels everywhere** is the goal:
 
@@ -688,7 +688,7 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 | **Ecosystem** | XPM (package manager), Spore (registry index + validator + site), xforge (toolchain manager) — all written in XPhage | ✅ Shipped in v0.1.0 |
 | **Distribution** | Multiplatform GitHub Releases, checksum-verified installer, per-platform runtime binary | ✅ Shipped in v0.1.0 |
 | **Language completeness** | Closures/function values, `crypt`, OS-thread concurrency (`task`) and basic graphics (`gfx`, incl. Vulkan enumeration/compute/offscreen rendering with custom SPIR-V shaders — no window swapchain yet) land in v0.1.1; a full async/await runtime, signals and `ai` (model runtime) remain; readiness-based async IO and Echoes ship in v0.1.2; WebSocket/keep-alive/cookies, typed Echoes, gfx text/image/audio and fmt/doc/lsp tooling ship in v0.1.3 | 🔜 Roadmap (partial) |
-| **Fusion UI** | GPU backends — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback; the `.xui` layer already exists in the compiler | 🔜 Roadmap |
+| **PhageUI** | GPU backends — Vulkan (Android/Linux), Metal (iOS/macOS), WebGPU (Web), OpenGL fallback; the `.xui` layer already exists in the compiler | 🔜 Roadmap |
 | **NPU/GPU Compute** | `accelerate` keyword, SIMD auto-vectorization, GPU kernels | 🔜 Roadmap |
 | **Bare Metal** | no-std, OS kernel mode, interrupt handlers, hardware registers, page tables | 🔜 Roadmap |
 | **Self-Hosting** | XPhage compiler written in XPhage (the ecosystem tools already are) | 🔜 Roadmap |
@@ -701,9 +701,9 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 | Data processing | ✅ **Ready** — typed collections, JSON, statistics |
 | Backend / networking | 🟡 **Partial** — TCP/UDP + HTTP/HTTPS client and server (OpenSSL), WebSocket, keep-alive, cookies, readiness-based async IO, one OS-thread task per connection via `task`; no event-loop async/await runtime yet |
 | AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
-| Desktop GUI app | 🔜 Roadmap — Fusion UI |
+| Desktop GUI app | 🔜 Roadmap — PhageUI |
 | Web app (WASM) | 🟡 **Partial** — `wasm32-wasi` target + Fusion web demo (software rasteriser frames in the browser); WebGPU path is roadmap |
-| Android / iOS mobile | 🔜 Roadmap — Fusion UI |
+| Android / iOS mobile | 🔜 Roadmap — PhageUI |
 | OS kernel / embedded | 🔜 Roadmap — bare metal |
 
 ---
@@ -769,7 +769,7 @@ xphage-lang/              ← GitHub organization
 └── xforge                ← toolchain manager (written in XPhage)
 ```
 
-Fusion UI will live in its own repository when the framework is built; it does not exist yet.
+PhageUI will live in its own repository when the framework is built; it does not exist yet.
 
 ---
 
@@ -828,7 +828,7 @@ make check BACKEND=xil
 ```
 
 **Areas that need help:**
-- Fusion UI GPU backends (Vulkan / Metal / WebGPU)
+- PhageUI GPU backends (Vulkan / Metal / WebGPU)
 - The async/await runtime (OS-thread concurrency via `task` has landed)
 - `ai` (model runtime) implementation; graphics real-device testing (see [`CONTRIBUTING.md`](CONTRIBUTING.md))
 - Language Server Protocol implementation

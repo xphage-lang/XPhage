@@ -796,7 +796,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
     // the entry may link the stdlib it uses itself. This path
     // previously resolved no ~link at all, so a multi-file library
     // could not rely on the stdlib and every build had to list
-    // modules by hand (Fusion UI workaround). Runs after the
+    // modules by hand (PhageUI workaround). Runs after the
     // user-vs-user duplicate check above; a user declaration that
     // collides with a stdlib one is then caught by semantic
     // analysis, exactly as in compile_xp(). Modules load at most

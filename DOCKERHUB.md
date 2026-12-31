@@ -119,7 +119,7 @@ Every language forces you to choose. XPhage refuses.
 | Python expressiveness | Python (slow, no types) | ✅ f-strings, pipeline `\|>`, pattern matching |
 | Bash system power | Bash (not a real language) | ✅ `os_exec`, `os_env_get`, argv built in |
 | Errors without exceptions | try/catch everywhere | ✅ `Result` + `?` propagation |
-| One UI codebase | Compose + SwiftUI + HTML (3 languages) | 🔜 Fusion UI — on the roadmap |
+| One UI codebase | Compose + SwiftUI + HTML (3 languages) | 🔜 PhageUI — on the roadmap |
 | AI/ML built-in | Python + C++ bindings | 🔜 `ai` module — declared, roadmap |
 | Reactive state | Redux + MobX + hooks chaos | ✅ `flux` + `emit`/`absorb` — one keyword |
 
@@ -211,10 +211,10 @@ docker run --rm -p 8080:8080 -v "$PWD":/workspace aeoncorex/xphage:0.3.4 /worksp
 XPhage is a stable, workable compiler — not claimed as full production-ready. Stated plainly:
 
 - **Concurrency is OS threads, not async/await.** The `task` module (v0.1.1) spawns real threads running closures, with bounded channels, an atomic int and a closure-guarded mutex; Echoes add cooperative cancellation, readiness-based async IO shipped in v0.1.2, and typed Echo results in v0.1.3; there is still no event loop or async/await runtime, and blocking calls block their task. Closures and function values are in, so callbacks and higher-order helpers work.
-- **Graphics is a basic binding.** `gfx` is one window with 2D drawing and basic OpenGL triangles over runtime-loaded SDL2/OpenGL, plus Vulkan device enumeration and a compute buffer. v0.1.3 adds bitmap-font text, BMP image loading and PCM WAV audio — no TrueType/Unicode shaping, PNG/JPEG/MP3/OGG, Vulkan swapchain/rendering, and not Fusion UI.
+- **Graphics is a basic binding.** `gfx` is one window with 2D drawing and basic OpenGL triangles over runtime-loaded SDL2/OpenGL, plus Vulkan device enumeration and a compute buffer. v0.1.3 adds bitmap-font text, BMP image loading and PCM WAV audio — no TrueType/Unicode shaping, PNG/JPEG/MP3/OGG, Vulkan swapchain/rendering, and not PhageUI.
 - **`ai` and `solver` are declared-only** roadmap modules, not implementations. `crypt` is real in v0.1.1 (OpenSSL EVP, loaded at runtime; the image ships OpenSSL 3), as is TLS/HTTPS networking (verification on by default). Password hashing (argon2/bcrypt) and BLAKE3 are not in `crypt`.
 - **The Lysogen backend targets x86_64 and AArch64 Linux** (at parity since v0.1.2, including aggregates, closures and the standard library surface) and supports a subset of the language; unsupported constructs are a hard error naming the construct, never a silent fallback — use the transpiler, XIL or LLVM backend for those.
-- **Fusion UI is roadmap** — the `.xui` layer exists in the compiler, the GPU UI framework does not yet.
+- **PhageUI is roadmap** — the `.xui` layer exists in the compiler, the GPU UI framework does not yet.
 - **Ownership is not yet Rust-level** — `own`/`ref`/`mut_ref` with value semantics, bounds panics, and (v0.1.1) use-after-move / double-mutable-borrow / mutate-through-`ref` errors; place-path borrow checks shipped in v0.1.2 and forwarded-ref provenance checking (XP3005) in v0.1.3, v0.2.4 adds Phase 1 alias/provenance/escape analysis with per-pulse summaries and XP3008, but there is still no full lifetime proof yet. Diagnostics carry stable codes with `xphage --explain XPxxxx` long-form help.
 - **Programs link with the system C++ compiler** — inside this image that is already handled for you; outside it, `g++`/`clang++` is a prerequisite, the same position Rust is in with the system linker.
 
@@ -224,7 +224,7 @@ XPhage is a stable, workable compiler — not claimed as full production-ready. 
 | Data processing | ✅ **Ready** — typed collections, JSON, statistics |
 | Backend / networking | 🟡 **Partial** — blocking TCP/UDP + HTTP/HTTPS client and server (OpenSSL), one OS-thread task per connection via `task`, readiness-based async IO, WebSocket, keep-alive and cookies; no event-loop async/await runtime yet |
 | AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
-| Desktop GUI / mobile / web | 🔜 Roadmap — Fusion UI |
+| Desktop GUI / mobile / web | 🔜 Roadmap — PhageUI |
 
 ---
 

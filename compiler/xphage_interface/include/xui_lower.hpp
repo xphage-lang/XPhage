@@ -3,7 +3,7 @@
 // xui_lower — compiler-native declarative .xui lowering
 // AeonCoreX — github.com/xphage-lang
 //
-// Lowers the declarative Fusion UI vocabulary (vision book
+// Lowers the declarative PhageUI vocabulary (vision book
 // Ch. 16-18 + README Fusion section: `fusion Name { ... }`,
 // Orbit/OrbitH/Signal/Mesh/Scaffold, Vision/Trigger/Input/
 // Toggle/Slider/Image/Spacer/Divider, weave() chains, atom

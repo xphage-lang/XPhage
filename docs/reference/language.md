@@ -41,7 +41,7 @@ not listed here is not part of the working language today.
 Not working today (they appeared in older documents): **`yield`**
 (generators; emits unsupported
 code), **`quantum`** (threads), **`ether`**, **`synapse`**,
-**`matrix`**, **`fusion`** (Fusion UI is an unimplemented roadmap package),
+**`matrix`**, **`fusion`** (PhageUI is an unimplemented roadmap package),
 and **`scan`** as a statement (console input is `io`'s `input()`).
 
 ## Data types
