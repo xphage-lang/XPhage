@@ -520,6 +520,7 @@ int64_t xprt_net_set_timeouts(int64_t fd, int64_t recv_ms, int64_t send_ms);
    ready mask (0 = timeout) or -kind. A nonblocking recv/send/
    accept that would block fails with kind 10 (timed_out). */
 int64_t xprt_net_set_nonblocking(int64_t fd, int64_t on);
+int64_t xprt_net_set_option(int64_t fd, int64_t opt, int64_t val);
 int64_t xprt_net_wait(int64_t fd, int64_t events, int64_t timeout_ms);
 int64_t xprt_net_udp_socket(void);
 int64_t xprt_net_udp_bind(const char* host, int64_t port);
@@ -601,6 +602,16 @@ int64_t xprt_crypt_x25519_shared(const char* our_private_hex, const char* their_
 int64_t xprt_crypt_encode(const char* kind, const char* data);
 int64_t xprt_crypt_decode(const char* kind, const char* data);
 int64_t xprt_crypt_rand_token(int64_t n);
+int64_t xprt_crypt_aes_encrypt_aad(const char* p,const char* k,const char* iv,const char* aad);
+int64_t xprt_crypt_aes_decrypt_aad(const char* c,const char* k,const char* iv,const char* aad);
+int64_t xprt_crypt_chacha_encrypt(const char* p,const char* k,const char* n,const char* aad);
+int64_t xprt_crypt_chacha_decrypt(const char* c,const char* k,const char* n,const char* aad);
+int64_t xprt_crypt_hkdf_sha256(const char* ikm_hex,const char* salt_hex,const char* info,int64_t out_len);
+int64_t xprt_crypt_pbkdf2_sha256(const char* pass,const char* salt_hex,int64_t iter,int64_t out_len);
+int64_t xprt_crypt_scrypt(const char* pass,const char* salt_hex,int64_t n,int64_t r,int64_t p,int64_t out_len);
+int64_t xprt_crypt_hotp(const char* secret_hex,int64_t counter,int64_t digits);
+int64_t xprt_crypt_const_time_eq(const char* a,const char* b);
+int64_t xprt_crypt_hmac_b64url(const char* data,const char* key);
 
 // ── TASK primitives (task stdlib module: OS threads) ────────
 // A spawned task runs a closure box { int64_t (*fn)(void* env);
