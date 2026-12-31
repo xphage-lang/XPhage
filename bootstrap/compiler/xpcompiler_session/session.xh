@@ -4,6 +4,7 @@
 
 forge Session {
     input: str = ""
+    inputs: Vec<str>
     dump_tokens: bool = false
     dump_ast: bool = false
     check_only: bool = true
@@ -16,13 +17,14 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         atom arg: str = args.get(i)
         if arg == "--dump-tokens" {
             session.dump_tokens = true
-        } else if arg == "--dump-ast" {
+        } else { if arg == "--dump-ast" {
             session.dump_ast = true
-        } else if arg == "--check" {
+        } else { if arg == "--check" {
             session.check_only = true
         } else {
-            session.input = arg
-        }
+            if session.input == "" { session.input = arg }
+            session.inputs.push(arg)
+        } } }
         i += 1
     }
     return session
