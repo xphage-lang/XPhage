@@ -1,0 +1,72 @@
+~link "net"
+// Next-level net: encoding, backoff, Retry-After, rate limiter,
+// circuit breaker and SSE -- all deterministic, no sockets
+// except a loopback nodelay/keepalive check.
+pulse main() {
+    beam http_url_encode("a b+c/d?e")
+    beam http_url_decode("a%20b%2Bc")
+    shadow names: Vec<str> = spawn Vec<str> { }
+    shadow values: Vec<str> = spawn Vec<str> { }
+    names.push("q")
+    values.push("x y")
+    names.push("page")
+    values.push("2")
+    beam http_form_encode(names, values)
+    beam http_bearer_header("tok123")
+    beam http_basic_header("user", "pass")
+    beam http_multipart_body("BOUND", names, values)
+    beam net_backoff_ms(0, 100, 1000)
+    beam net_backoff_ms(1, 100, 1000)
+    beam net_backoff_ms(3, 100, 1000)
+    beam net_backoff_ms(9, 100, 1000)
+    beam http_retry_after_ms("Retry-After: 3\r\nContent-Type: text/plain\r\n")
+    beam http_retry_after_ms("Content-Type: text/plain\r\n")
+    shadow rl = rate_limiter_new(2.0, 1.0, 0)
+    beam rate_limiter_allow(rl, 0)
+    beam rate_limiter_allow(rl, 0)
+    beam rate_limiter_allow(rl, 0)
+    beam rate_limiter_allow(rl, 1000)
+    shadow cb = circuit_breaker_new(2, 30000)
+    beam circuit_breaker_allow(cb, 0)
+    beam circuit_breaker_failure(cb, 0)
+    beam circuit_breaker_failure(cb, 0)
+    beam circuit_breaker_allow(cb, 1000)
+    beam circuit_breaker_allow(cb, 30000)
+    beam circuit_breaker_success(cb)
+    beam circuit_breaker_allow(cb, 30000)
+    atom wire = sse_format_event("update", "line1\nline2", "42")
+    beam wire
+    atom events = sse_parse_events(": keep-alive\nid: 42\nevent: update\ndata: line1\ndata: line2\n\nretry: 3000\ndata: plain\n\ndata: partial")
+    beam events.len()
+    beam events.get(0).event
+    beam events.get(0).data
+    beam events.get(0).id
+    beam events.get(1).event
+    beam events.get(1).data
+    beam events.get(1).retry_ms
+    probe tcp_listen("127.0.0.1", 0) {
+        diverge Result.Err(e) -> beam "listen err"
+        diverge Result.Ok(l) -> {
+            probe tcp_listener_port(l) {
+                diverge Result.Err(e) -> beam "port err"
+                diverge Result.Ok(port) -> {
+                    probe tcp_connect("127.0.0.1", port) {
+                        diverge Result.Err(e) -> beam "connect err"
+                        diverge Result.Ok(s) -> {
+                            probe tcp_set_nodelay(s, true) {
+                                diverge Result.Ok(v) -> beam f"nodelay {v}"
+                                diverge Result.Err(e) -> beam "nodelay err"
+                            }
+                            probe tcp_set_keepalive(s, true) {
+                                diverge Result.Ok(v) -> beam f"keepalive {v}"
+                                diverge Result.Err(e) -> beam "keepalive err"
+                            }
+                            tcp_close(s)
+                        }
+                    }
+                }
+            }
+            tcp_listener_close(l)
+        }
+    }
+}
