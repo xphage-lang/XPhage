@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) front-end parity: the full
+  surface grammar the examples and stdlib use (generic/declared/
+  extern pulses, forges/enums, nexus/impl, implicit main,
+  if/elif/else, for/range, probe/diverge, closures, spawn
+  literals, tuples, index, `::` paths, generic calls, `?`,
+  bitwise/shift, numeric suffixes, `flux`), transitive `~link`
+  stdlib name loading and multi-file checking in the driver.
+  Verified: front-end tests pass under stage 0, and xpcompiler
+  checks all shipped examples, every stdlib module and its own
+  source clean. `bootstrap/PARITY.md` tracks the remaining
+  phases (ownership, inference, MIR, codegen, driver parity,
+  stage 2) to full production parity. Stdlib gained identifier
+  scanning (`str_take_ident`/`str_ident_end`/
+  `str_is_ident_start_byte`/`str_is_ident_byte`) for the
+  `~link` loader, with a golden test.
+
 - Fresh `examples/` (hello, basics, forge/enums, collections,
   tasks, crypt, agent, JSON) and `samples/` (tri-modular todo,
   CSV report, bounded agent tool run), all verified against the
