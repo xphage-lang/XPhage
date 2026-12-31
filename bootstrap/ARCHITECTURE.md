@@ -1,0 +1,84 @@
+# xpcompiler architecture
+
+xpcompiler mirrors the file structure of `rustc` — the
+`compiler/rustc_*` crate layout documented in the
+rustc-dev-guide — with XPhage names and XPhage's own
+implementation. Structure is cloned; code is not.
+
+## Pipeline
+
+```
+source
+  -> xpcompiler_lexer        tokens
+  -> xpcompiler_parse        AST            (xpcompiler_ast)
+  -> xpcompiler_resolve      resolved names
+  -> xpcompiler_ast_lowering HIR            (xpcompiler_hir)
+  -> xpcompiler_hir_typeck   typed HIR      (xpcompiler_middle::ty)
+  -> xpcompiler_lint         warnings
+  -> xpcompiler_mir          basic blocks / CFG
+  -> [ownership, codegen]    later phases, added when real
+```
+
+`xpcompiler_interface` orchestrates the pipeline;
+`xpcompiler_driver` is only the binary shell, exactly as
+`rustc_driver` delegates to `rustc_interface`.
+
+## Module map (rustc analogue)
+
+| xpcompiler | rustc | State |
+| --- | --- | --- |
+| `xpcompiler_span` | `rustc_span` | implemented |
+| `xpcompiler_errors` | `rustc_errors` | implemented |
+| `xpcompiler_data_structures` | `rustc_data_structures` | interner, fingerprint |
+| `xpcompiler_lexer` | `rustc_lexer` | implemented |
+| `xpcompiler_ast` | `rustc_ast` | arena AST |
+| `xpcompiler_parse` | `rustc_parse` | recursive descent, core grammar |
+| `xpcompiler_resolve` | `rustc_resolve` | scopes, XP2001 |
+| `xpcompiler_hir` | `rustc_hir` | implemented |
+| `xpcompiler_ast_lowering` | `rustc_ast_lowering` | desugaring |
+| `xpcompiler_middle` | `rustc_middle` | types; TyCtxt analogue grows here |
+| `xpcompiler_hir_typeck` | `rustc_hir_typeck` | stage-0 rules |
+| `xpcompiler_lint` | `rustc_lint` | unused-binding lint |
+| `xpcompiler_mir` | `rustc_middle::mir` | basic blocks |
+| `xpcompiler_const_eval` | `rustc_const_eval` | integer folding |
+| `xpcompiler_query_system` | `rustc_query_system` | dep graph, query cache |
+| `xpcompiler_incremental` | `rustc_incremental` | fingerprint records |
+| `xpcompiler_metadata` | `rustc_metadata` | module summary format |
+| `xpcompiler_target` | `rustc_target` | target specs |
+| `xpcompiler_abi` | `rustc_abi` | type layout |
+| `xpcompiler_session` | `rustc_session` | configuration |
+| `xpcompiler_interface` | `rustc_interface` | pipeline |
+| `xpcompiler_driver` | `rustc_driver` + `rustc` binary | entry point |
+
+Planned, in rustc order, each added only with a real
+implementation: `xpcompiler_expand` (macros),
+`xpcompiler_hir_analysis`, `xpcompiler_infer`,
+`xpcompiler_trait_selection`, `xpcompiler_pattern_analysis`,
+`xpcompiler_mir_build`, `xpcompiler_mir_transform`,
+`xpcompiler_mir_dataflow`, `xpcompiler_borrowck` (ownership
+without lifetime syntax), `xpcompiler_monomorphize`,
+`xpcompiler_codegen_ssa`, `xpcompiler_codegen_llvm`,
+`xpcompiler_codegen_lysogen`, `xpcompiler_query_impl`,
+`xpcompiler_passes`, `xpcompiler_lint_defs`.
+
+## Query system and incremental compilation
+
+Like rustc, compilation is demand-driven: phases ask
+`xpcompiler_query_system` for results by key, dependencies are
+recorded in the dep graph, and `xpcompiler_incremental`
+persists fingerprints so unchanged work is reused (red/green
+marking). Stage-0 implements the graph, cache and fingerprint
+records; providers move behind queries phase by phase.
+
+## Bootstrap stages
+
+Stage 0 (current C++ compiler) builds xpcompiler; stage 1 is
+xpcompiler built by stage 0; stage 2 is xpcompiler built by
+stage 1 — the self-hosting proof, as in rustc's bootstrap.
+
+## References
+
+- Rust Compiler Development Guide — compiler overview and
+  crate structure: https://rustc-dev-guide.rust-lang.org/overview.html
+- nightly-rustc crate index (crate names/layout):
+  https://doc.rust-lang.org/1.101.0/nightly-rustc/index.html
