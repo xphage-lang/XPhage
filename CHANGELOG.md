@@ -25,6 +25,29 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) now compiles the
+  extended numeric types with the main compiler's
+  semantics exact: `decimal` (exact base-10,
+  scale-preserving arithmetic, half-even quantize and
+  34-significant-digit division), `bigint` (arbitrary
+  precision, truncating division, infinite
+  two's-complement bitwise) and the `f32x4`/`f64x2`/
+  `i32x4`/`i64x2` lane vectors (splat or per-lane
+  construction, lane-wise arithmetic, lane read/write,
+  sum/dot/lane_min/lane_max), including construction and
+  cast rules, methods, forge fields, enum payloads,
+  Vec/Map/Set elements and keys, generic arguments and
+  closure captures. No implicit conversion once a sized
+  or extended type is involved (XP2050) -- a flexible
+  literal takes the context type, so `f32 * 3` and
+  `price * 3` type-check -- sized integer arithmetic
+  wraps at its width, shifts mask the count, and
+  XP2051/XP2053/XP2054/XP2056/XP2057/XP2058/XP2077 match
+  the main compiler. Example 10 and the golden
+  extended-decimal/bigint/SIMD and wrap-arithmetic
+  programs compile through xpcompiler to binaries
+  matching the main compiler byte for byte; xpcompiler
+  is not yet self-hosting.
 - xpcompiler (bootstrap compiler) now compiles
   vortex/catch/finally with the main compiler's semantics
   exact: the finally block runs on every exit path --

@@ -236,6 +236,21 @@ pulse mono_builtin_method_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: 
         if method == "to_vec" { return f"Vec<{args.get(0)}>" }
         return ""
     }
+    if recv_ty == "decimal" || recv_ty == "bigint" || recv_ty == "f32x4" || recv_ty == "f64x2" || recv_ty == "i32x4" || recv_ty == "i64x2" {
+        if method == "to_str" { return "str" }
+        if method == "scale" || method == "sign" || method == "bit_len" { return "int" }
+        if method == "is_zero" { return "bool" }
+        if method == "to_float" { return "float" }
+        if method == "to_bigint" { return "bigint" }
+        if method == "pow" || method == "gcd" { return "bigint" }
+        if method == "lane" || method == "sum" || method == "reduce_sum" || method == "dot" {
+            if recv_ty == "f32x4" { return "f32" }
+            if recv_ty == "i32x4" { return "i32" }
+            if recv_ty == "i64x2" { return "int" }
+            return "float"
+        }
+        return recv_ty
+    }
     if recv_ty == "str" {
         if method == "len" || method == "size" { return "int" }
         if method == "is_empty" || method == "contains" || method == "starts_with" || method == "ends_with" {
@@ -254,11 +269,70 @@ pulse mono_builtin_method_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: 
 // Concrete bracket type of an expression ("" if this pass
 // cannot determine it; the caller then relies on other
 // arguments or fails loudly at rewrite).
+// The type a numeric literal suffix names ("" when the
+// literal is flexible), the same suffix rule type checking
+// applies (known suffixes first, a sized suffix needs a
+// digit before it so 0xFF is hex, not 0xF + f).
+pulse mono_literal_suffix(text: str) -> str {
+    shadow known: Vec<str> = spawn Vec<str> {}
+    known.push("decimal")
+    known.push("bigint")
+    known.push("usize")
+    known.push("isize")
+    known.push("byte")
+    shadow k: int = 0
+    while k < known.len() {
+        atom suffix: str = known.get(k)
+        if text.len() > suffix.len() && text.slice(text.len() - suffix.len(), text.len()) == suffix {
+            return suffix
+        }
+        k += 1
+    }
+    shadow sized: Vec<str> = spawn Vec<str> {}
+    sized.push("u64")
+    sized.push("i64")
+    sized.push("u32")
+    sized.push("i32")
+    sized.push("u16")
+    sized.push("i16")
+    sized.push("f64")
+    sized.push("f32")
+    sized.push("u8")
+    sized.push("i8")
+    k = 0
+    while k < sized.len() {
+        atom suffix: str = sized.get(k)
+        if text.len() > suffix.len() && text.slice(text.len() - suffix.len(), text.len()) == suffix {
+            atom before: int = cast(text.byte_at(text.len() - suffix.len() - 1), int)
+            if (before >= 48 && before <= 57) || before == 46 {
+                return suffix
+            }
+        }
+        k += 1
+    }
+    if text.len() > 1 && text.slice(text.len() - 1, text.len()) == "f" {
+        atom before: int = cast(text.byte_at(text.len() - 2), int)
+        if (before >= 48 && before <= 57) || before == 46 {
+            return "f32"
+        }
+    }
+    return ""
+}
+
 pulse mono_expr_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
     if idx < 0 { return "" }
     atom node = nodes.get(idx)
-    if node.kind == ND_INT { return "int" }
-    if node.kind == ND_FLOAT { return "float" }
+    if node.kind == ND_INT {
+        atom suffix: str = mono_literal_suffix(node.text)
+        if suffix != "" { return suffix }
+        return "int"
+    }
+    if node.kind == ND_FLOAT {
+        atom suffix: str = mono_literal_suffix(node.text)
+        if suffix == "decimal" { return "decimal" }
+        if suffix == "f32" { return "f32" }
+        return "float"
+    }
     if node.kind == ND_STR { return "str" }
     if node.kind == ND_BOOL { return "bool" }
     if node.kind == ND_CHAR { return "char" }
@@ -355,6 +429,10 @@ pulse mono_expr_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, expec
     }
     if node.kind == ND_INDEX && node.a >= 0 {
         atom base_ty: str = mono_bare_type(mono_expr_type(ctx, nodes, node.a, ""))
+        if base_ty == "f32x4" { return "f32" }
+        if base_ty == "f64x2" { return "float" }
+        if base_ty == "i32x4" { return "i32" }
+        if base_ty == "i64x2" { return "int" }
         if mono_type_base(base_ty) == "Vec" {
             atom args: Vec<str> = mono_type_args(base_ty)
             if args.len() == 1 { return args.get(0) }
@@ -372,6 +450,9 @@ pulse mono_expr_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, expec
                 return ""
             }
             return enum_name
+        }
+        if callee.kind == ND_IDENT && !mono_is_bound(ctx, callee.text) && (callee.text == "decimal" || callee.text == "bigint" || callee.text == "f32x4" || callee.text == "f64x2" || callee.text == "i32x4" || callee.text == "i64x2") {
+            return callee.text
         }
         if callee.kind == ND_IDENT && !mono_is_bound(ctx, callee.text) {
             atom gen: int = mono_find_generic(ctx, callee.text, ND_PULSE)

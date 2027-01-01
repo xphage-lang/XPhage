@@ -135,10 +135,37 @@ pulse tc_builtin_method(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, recv_ty: int
         if method == "char_len_at" { arity = 1 param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, "int") }
         if method == "slice" { arity = 2 param_tys.push(infer_con(ctx.infer, "int")) param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, "str") }
     }
+    if head == "decimal" {
+        if method == "to_str" { arity = 0 ret_ty = infer_con(ctx.infer, "str") }
+        if method == "scale" || method == "sign" { arity = 0 ret_ty = infer_con(ctx.infer, "int") }
+        if method == "quantize" || method == "set_scale" { arity = 1 param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, "decimal") }
+        if method == "abs" { arity = 0 ret_ty = infer_con(ctx.infer, "decimal") }
+        if method == "is_zero" { arity = 0 ret_ty = infer_con(ctx.infer, "bool") }
+        if method == "to_float" { arity = 0 ret_ty = infer_con(ctx.infer, "float") }
+        if method == "to_bigint" { arity = 0 ret_ty = infer_con(ctx.infer, "bigint") }
+    }
+    if head == "bigint" {
+        if method == "to_str" { arity = 0 ret_ty = infer_con(ctx.infer, "str") }
+        if method == "abs" { arity = 0 ret_ty = infer_con(ctx.infer, "bigint") }
+        if method == "sign" || method == "bit_len" { arity = 0 ret_ty = infer_con(ctx.infer, "int") }
+        if method == "is_zero" { arity = 0 ret_ty = infer_con(ctx.infer, "bool") }
+        if method == "pow" { arity = 1 param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, "bigint") }
+        if method == "gcd" { arity = 1 param_tys.push(infer_con(ctx.infer, "bigint")) ret_ty = infer_con(ctx.infer, "bigint") }
+    }
+    if ty_is_simd_name(head) {
+        atom elem_name: str = ty_simd_elem(head)
+        if method == "lane" { arity = 1 param_tys.push(infer_con(ctx.infer, "int")) ret_ty = infer_con(ctx.infer, elem_name) }
+        if method == "with_lane" { arity = 2 param_tys.push(infer_con(ctx.infer, "int")) param_tys.push(infer_con(ctx.infer, elem_name)) ret_ty = infer_con(ctx.infer, head) }
+        if method == "sum" || method == "reduce_sum" { arity = 0 ret_ty = infer_con(ctx.infer, elem_name) }
+        if method == "dot" { arity = 1 param_tys.push(infer_con(ctx.infer, head)) ret_ty = infer_con(ctx.infer, elem_name) }
+        if method == "lane_min" || method == "lane_max" { arity = 1 param_tys.push(infer_con(ctx.infer, head)) ret_ty = infer_con(ctx.infer, head) }
+        if method == "abs" { arity = 0 ret_ty = infer_con(ctx.infer, head) }
+        if method == "to_str" { arity = 0 ret_ty = infer_con(ctx.infer, "str") }
+    }
     if arity < 0 { return -1 }
     if arg_nodes.len() != arity {
         shadow code: str = "XP2004"
-        if head == "str" { code = "XP2058" }
+        if head == "str" || ty_is_extended_name(head) { code = "XP2058" }
         diag_emit(diags, code, f"`{head}.{method}` takes {arity} argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
     }
     tc_check_args(ctx, nodes, arg_nodes, param_tys, false, diags)
@@ -146,7 +173,7 @@ pulse tc_builtin_method(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, recv_ty: int
 }
 
 pulse tc_is_builtin_head(head: str) -> bool {
-    return head == "Vec" || head == "Map" || head == "Set" || head == "str"
+    return head == "Vec" || head == "Map" || head == "Set" || head == "str" || ty_is_extended_name(head)
 }
 
 // A method call on a receiver value.
@@ -169,9 +196,11 @@ pulse tc_method_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, 
         if builtin >= 0 { return builtin }
         if head == "str" {
             diag_emit(diags, "XP2057", f"`str` has no method `{field_node.text}`", field_node.lo, field_node.hi)
+        } else { if ty_is_extended_name(head) {
+            diag_emit(diags, "XP2057", f"`{head}` has no method `{field_node.text}`", field_node.lo, field_node.hi)
         } else {
             diag_emit(diags, "XP2019", f"`{head}` has no method `{field_node.text}`", field_node.lo, field_node.hi)
-        }
+        } }
         tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
         return infer_unknown(ctx.infer)
     }
@@ -327,19 +356,14 @@ pulse tc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
                     // an integer type or char. An unknown or
                     // parameter source type stays deferred.
                     atom to: str = target_node.text
-                    shadow from_int: bool = from == "int" || from == "i8" || from == "i16" || from == "i32" || from == "i64" || from == "isize" || from == "u8" || from == "u16" || from == "u32" || from == "u64" || from == "usize"
-                    shadow to_int: bool = to == "int" || to == "i8" || to == "i16" || to == "i32" || to == "i64" || to == "isize" || to == "u8" || to == "u16" || to == "u32" || to == "u64" || to == "usize"
                     shadow from_known: bool = from != "" && from != "unknown" && !str_starts_with(from, "?")
                     shadow pi: int = 0
                     while pi < ctx.param_names.len() {
                         if ctx.param_names.get(pi) == from { from_known = false }
                         pi += 1
                     }
-                    if from_known && to == "char" && !from_int && from != "char" {
-                        diag_emit(diags, "XP2056", f"cannot cast `{from}` to `char`", callee.lo, callee.hi)
-                    }
-                    if from == "char" && !to_int && to != "char" && (to == "float" || to == "f32" || to == "f64" || to == "double" || to == "bool" || to == "str") {
-                        diag_emit(diags, "XP2056", f"cannot cast `char` to `{to}`", callee.lo, callee.hi)
+                    if from_known && !tc_cast_allowed(from, to) {
+                        diag_emit(diags, "XP2056", f"cannot cast `{from}` to `{to}`", callee.lo, callee.hi)
                     }
                     return tc_type_text(ctx, target_node.text)
                 }
@@ -369,6 +393,8 @@ pulse tc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
             tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
             return infer_unknown(ctx.infer)
         }
+        atom constructed: int = tc_construct_extended(ctx, nodes, idx, arg_nodes, diags)
+        if constructed >= 0 { return constructed }
         atom pulse_node: int = defs_pulse(ctx.db, callee.text)
         if pulse_node >= 0 {
             shadow none: Vec<str> = spawn Vec<str> {}

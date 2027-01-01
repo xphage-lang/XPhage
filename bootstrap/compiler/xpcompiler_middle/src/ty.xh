@@ -85,8 +85,35 @@ pulse ty_is_float_family(name: str) -> bool {
     return name == "float" || name == "f32"
 }
 
+// Extended numeric types (docs/NUMERIC_TYPES.md): exact
+// decimal, arbitrary-precision bigint, portable 128-bit
+// SIMD lane vectors. Strict like the sized types: no
+// implicit conversion to or from any other numeric type,
+// an unsuffixed literal still takes their type from context.
+pulse ty_is_simd_name(name: str) -> bool {
+    return name == "f32x4" || name == "f64x2" || name == "i32x4" || name == "i64x2"
+}
+
+pulse ty_is_extended_name(name: str) -> bool {
+    return name == "decimal" || name == "bigint" || ty_is_simd_name(name)
+}
+
+pulse ty_simd_elem(name: str) -> str {
+    if name == "f32x4" { return "f32" }
+    if name == "f64x2" { return "float" }
+    if name == "i32x4" { return "i32" }
+    if name == "i64x2" { return "int" }
+    return ""
+}
+
+pulse ty_simd_lanes(name: str) -> int {
+    if name == "f32x4" || name == "i32x4" { return 4 }
+    if name == "f64x2" || name == "i64x2" { return 2 }
+    return 0
+}
+
 pulse ty_is_numeric_name(name: str) -> bool {
-    return ty_is_int_family(name) || ty_is_float_family(name)
+    return ty_is_int_family(name) || ty_is_float_family(name) || ty_is_extended_name(name)
 }
 
 pulse ty_is_primitive_name(name: str) -> bool {

@@ -427,9 +427,7 @@ pulse xil_struct_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBo
     }
     if node.kind == ND_ASSIGN {
         atom want: str = xil_expr_type(ctx, nodes, body, node.a)
-        atom value: str = xil_expr_exp(ctx, nodes, body, node.b, want)
-        atom dest: str = xil_lvalue(ctx, nodes, body, node.a)
-        return f"    {dest} {node.text} {value};\n"
+        return f"    {xil_assign_code(ctx, nodes, body, node.a, \"\", node.text, node.b, want)};\n"
     }
     if node.kind == ND_RETURN {
         if node.a < 0 {

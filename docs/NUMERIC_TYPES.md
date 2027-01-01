@@ -139,7 +139,9 @@ identical semantics.
   `compiler/xphage_codegen_transpiler/include/extended_numeric_preamble.hpp`).
   The XIL, LLVM and Lysogen backends have no representation yet and
   reject a program using them with a named error instead of
-  miscompiling; xpcompiler parity is likewise still to come.
+  miscompiling. xpcompiler's XIL backend implements them
+  with the same semantics (generated-code preamble in
+  `bootstrap/compiler/xpcompiler_codegen_xil/src/numeric*.xh`).
 
 ## Not included
 Unicode tables (`is_alphabetic`, case mapping), numeric *methods* on the

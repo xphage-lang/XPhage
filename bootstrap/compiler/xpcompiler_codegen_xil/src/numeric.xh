@@ -1,0 +1,504 @@
+// xpcompiler_codegen_xil numeric -- sized and extended
+// numeric emission (stage 0: numeric_types.cpp typing plus
+// transpiler_expr.cpp emission, rules in
+// docs/NUMERIC_TYPES.md). The runtime types themselves are
+// the generated-code preambles in numeric_bigint.xh,
+// numeric_decimal.xh and numeric_simd.xh.
+//
+// Sized arithmetic wraps at the type's width: C++ promotes
+// narrow integers to int, so a sized + - * & | ^ result is
+// cast back, shifts mask the count to the width, and
+// integer division/remainder panic on zero (and on
+// INT_MIN / -1) instead of trapping, on every type
+// including int. Float division keeps IEEE behaviour and
+// float % is fmod. decimal/bigint/SIMD operators are the
+// preamble classes' own, with their zero checks. A flex
+// literal (unsuffixed, possibly under unary/binary
+// operators) takes the type its context expects, emitted
+// exact: a decimal/bigint literal parses its written text,
+// never a binary float or a 64-bit integer.
+
+pulse xil_is_simd_type(ty: str) -> bool {
+    atom bare: str = xil_bare_type(ty)
+    return bare == "f32x4" || bare == "f64x2" || bare == "i32x4" || bare == "i64x2"
+}
+
+pulse xil_is_extended_type(ty: str) -> bool {
+    atom bare: str = xil_bare_type(ty)
+    return bare == "decimal" || bare == "bigint" || xil_is_simd_type(bare)
+}
+
+pulse xil_simd_elem_type(ty: str) -> str {
+    atom bare: str = xil_bare_type(ty)
+    if bare == "f32x4" { return "f32" }
+    if bare == "f64x2" { return "float" }
+    if bare == "i32x4" { return "i32" }
+    if bare == "i64x2" { return "int" }
+    return ""
+}
+
+pulse xil_is_sized_int_type(ty: str) -> bool {
+    atom bare: str = xil_bare_type(ty)
+    if bare == "i8" || bare == "i16" || bare == "i32" || bare == "isize" { return true }
+    if bare == "u8" || bare == "u16" || bare == "u32" || bare == "u64" || bare == "usize" { return true }
+    return false
+}
+
+pulse xil_is_int_type(ty: str) -> bool {
+    atom bare: str = xil_bare_type(ty)
+    return bare == "int" || bare == "i64" || xil_is_sized_int_type(bare)
+}
+
+pulse xil_is_float_type(ty: str) -> bool {
+    atom bare: str = xil_bare_type(ty)
+    return bare == "float" || bare == "f64" || bare == "double" || bare == "f32"
+}
+
+pulse xil_is_numeric_type(ty: str) -> bool {
+    return xil_is_int_type(ty) || xil_is_float_type(ty) || xil_is_extended_type(ty)
+}
+
+// The suffix of a numeric literal token, stage 0's
+// spellings (the type checker's tc_literal_suffix rule,
+// restated for emission: known suffixes first, so the
+// digits in front of a word suffix are never eaten).
+pulse xil_literal_suffix(text: str) -> str {
+    if str_ends_with(text, "decimal") && text.len() > 7 { return "decimal" }
+    if str_ends_with(text, "bigint") && text.len() > 6 { return "bigint" }
+    if str_ends_with(text, "usize") && text.len() > 5 { return "usize" }
+    if str_ends_with(text, "isize") && text.len() > 5 { return "isize" }
+    if str_ends_with(text, "byte") && text.len() > 4 { return "byte" }
+    shadow sized: Vec<str> = spawn Vec<str> {}
+    sized.push("i16")
+    sized.push("i32")
+    sized.push("i64")
+    sized.push("u16")
+    sized.push("u32")
+    sized.push("u64")
+    sized.push("f32")
+    sized.push("f64")
+    sized.push("i8")
+    sized.push("u8")
+    shadow i: int = 0
+    while i < sized.len() {
+        atom suffix: str = sized.get(i)
+        if str_ends_with(text, suffix) && text.len() > suffix.len() {
+            atom before: int = cast(text.byte_at(text.len() - suffix.len() - 1), int)
+            if before >= 48 && before <= 57 { return suffix }
+            if before == 46 { return suffix }
+            if text.len() > 2 && text.byte_at(0) == 48u8 && (text.byte_at(1) == 120u8 || text.byte_at(1) == 88u8) && xil_hex_value(before) >= 0 { return suffix }
+        }
+        i += 1
+    }
+    if str_ends_with(text, "f") && text.len() > 1 {
+        atom before: int = cast(text.byte_at(text.len() - 2), int)
+        if before >= 48 && before <= 57 { return "f" }
+    }
+    return ""
+}
+
+// The literal's written body: suffix and digit separators
+// dropped, radix prefix kept.
+pulse xil_literal_body(text: str) -> str {
+    atom suffix: str = xil_literal_suffix(text)
+    shadow body: str = text
+    if suffix != "" { body = text.slice(0, text.len() - suffix.len()) }
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < body.len() {
+        if body.byte_at(i) != 95u8 {
+            out = f"{out}{body.slice(i, i + 1)}"
+        }
+        i += 1
+    }
+    return out
+}
+
+// An integer literal's value as a decimal string, whatever
+// its written radix: exact past u64, for bigint/decimal
+// literals written in hex or binary.
+pulse xil_literal_decimal_value(text: str) -> str {
+    atom body: str = xil_literal_body(text)
+    shadow radix: int = 10
+    shadow start: int = 0
+    if body.len() > 2 && body.byte_at(0) == 48u8 && (body.byte_at(1) == 120u8 || body.byte_at(1) == 88u8) {
+        radix = 16
+        start = 2
+    }
+    if body.len() > 2 && body.byte_at(0) == 48u8 && (body.byte_at(1) == 98u8 || body.byte_at(1) == 66u8) {
+        radix = 2
+        start = 2
+    }
+    if radix == 10 { return body }
+    shadow out: str = "0"
+    shadow i: int = start
+    while i < body.len() {
+        atom digit: int = xil_hex_value(cast(body.byte_at(i), int))
+        if digit < 0 || digit >= radix { return body }
+        shadow carry: int = digit
+        shadow next: str = ""
+        shadow j: int = out.len() - 1
+        while j >= 0 {
+            atom cur: int = (cast(out.byte_at(j), int) - 48) * radix + carry
+            next = f"{cur % 10}{next}"
+            carry = cur / 10
+            j -= 1
+        }
+        while carry > 0 {
+            next = f"{carry % 10}{next}"
+            carry = carry / 10
+        }
+        out = next
+        i += 1
+    }
+    shadow first: int = 0
+    while first + 1 < out.len() && out.byte_at(first) == 48u8 { first += 1 }
+    return out.slice(first, out.len())
+}
+
+// An integer literal emitted at an expected type. A
+// decimal/bigint literal (suffixed, or unsuffixed in that
+// context) parses its exact text; a SIMD context splats
+// it; a float context writes it as a float; a sized
+// context casts the exact value to the width.
+pulse xil_int_literal_typed(text: str, expected: str) -> str {
+    atom suffix: str = xil_literal_suffix(text)
+    shadow ty: str = suffix
+    if ty == "" { ty = xil_bare_type(expected) }
+    if ty == "decimal" {
+        return f"_xp_decimal::parse(\"{xil_literal_decimal_value(text)}\")"
+    }
+    if ty == "bigint" {
+        return f"_xp_bigint::parse(\"{xil_literal_decimal_value(text)}\")"
+    }
+    if xil_is_simd_type(ty) {
+        atom elem: str = xil_simd_elem_type(ty)
+        return f"{xil_cpp_type(ty)}(static_cast<{xil_cpp_type(elem)}>({xil_literal_body(text)}LL))"
+    }
+    if ty == "f32" {
+        return f"{xil_literal_body(text)}.0f"
+    }
+    if ty == "float" || ty == "f64" || ty == "double" {
+        return f"{xil_literal_body(text)}.0"
+    }
+    if xil_is_sized_int_type(ty) || ty == "byte" {
+        shadow sized_ty: str = ty
+        if sized_ty == "byte" { sized_ty = "u8" }
+        return f"static_cast<{xil_cpp_type(sized_ty)}>({xil_literal_body(text)}ULL)"
+    }
+    return xil_int_literal(text)
+}
+
+// A float literal emitted at an expected type: a decimal
+// literal parses its exact written text (scale kept), an
+// f32 context keeps single precision.
+pulse xil_float_literal_typed(text: str, expected: str) -> str {
+    atom suffix: str = xil_literal_suffix(text)
+    shadow ty: str = suffix
+    if ty == "" { ty = xil_bare_type(expected) }
+    if ty == "decimal" {
+        return f"_xp_decimal::parse(\"{xil_literal_body(text)}\")"
+    }
+    if ty == "f32" && suffix == "" {
+        atom body: str = xil_literal_body(text)
+        if str_find(body, ".") < 0 && str_find(body, "e") < 0 && str_find(body, "E") < 0 {
+            return f"{body}.0f"
+        }
+        return f"{body}f"
+    }
+    return xil_float_literal(text)
+}
+
+// A flex literal expression: an unsuffixed literal, or
+// unary/binary arithmetic over flex literals only. It
+// takes the type its context expects, as stage 0 types it.
+pulse xil_is_flex_literal(nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 { return false }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT || node.kind == ND_FLOAT {
+        return xil_literal_suffix(node.text) == ""
+    }
+    if node.kind == ND_UNARY && (node.text == "-" || node.text == "+") {
+        return xil_is_flex_literal(nodes, node.a)
+    }
+    if node.kind == ND_BINARY {
+        if node.text == "+" || node.text == "-" || node.text == "*" || node.text == "/" || node.text == "%" || node.text == "&" || node.text == "|" || node.text == "^" {
+            return xil_is_flex_literal(nodes, node.a) && xil_is_flex_literal(nodes, node.b)
+        }
+    }
+    return false
+}
+
+// The concrete numeric type an operand already has, ""
+// for a flex literal (which takes the other side's type,
+// or the expected type when both sides are flex).
+pulse xil_operand_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    if xil_is_flex_literal(nodes, idx) { return "" }
+    atom ty: str = xil_bare_type(xil_expr_type(ctx, nodes, body, idx))
+    if xil_is_numeric_type(ty) { return ty }
+    return ""
+}
+
+// The shared operand type of a binary operation.
+pulse xil_binary_operand_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    atom left: str = xil_operand_type(ctx, nodes, body, node.a)
+    atom right: str = xil_operand_type(ctx, nodes, body, node.b)
+    if left != "" && right != "" {
+        if (left == "int" && right == "float") || (left == "float" && right == "int") {
+            return "float"
+        }
+        return left
+    }
+    if left != "" { return left }
+    if right != "" { return right }
+    atom want: str = xil_bare_type(expected)
+    if xil_is_numeric_type(want) { return want }
+    if nodes.get(node.a).kind == ND_FLOAT || nodes.get(node.b).kind == ND_FLOAT {
+        return "float"
+    }
+    return "int"
+}
+
+// A binary operation emitted with stage 0's numeric rules
+// (see the file header). Comparisons and logic are plain
+// C++ over operands emitted at the shared type, so a flex
+// literal compares at the other side's width.
+pulse xil_binary_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    atom op: str = node.text
+    if op == "&&" || op == "||" {
+        atom left: str = xil_expr(ctx, nodes, body, node.a)
+        atom right: str = xil_expr(ctx, nodes, body, node.b)
+        return f"({left} {op} {right})"
+    }
+    atom ty: str = xil_binary_operand_type(ctx, nodes, body, idx, expected)
+    if op == "<<" || op == ">>" {
+        shadow left_ty: str = xil_operand_type(ctx, nodes, body, node.a)
+        if left_ty == "" { left_ty = xil_bare_type(expected) }
+        if left_ty == "" || !xil_is_numeric_type(left_ty) { left_ty = "int" }
+        atom left: str = xil_expr_exp(ctx, nodes, body, node.a, left_ty)
+        atom right: str = xil_expr(ctx, nodes, body, node.b)
+        if left_ty == "bigint" {
+            return f"({left} {op} (long long)({right}))"
+        }
+        if op == "<<" {
+            return f"xp_shl<{xil_cpp_type(left_ty)}>({left}, (long long)({right}))"
+        }
+        return f"xp_shr<{xil_cpp_type(left_ty)}>({left}, (long long)({right}))"
+    }
+    atom left: str = xil_expr_exp(ctx, nodes, body, node.a, ty)
+    atom right: str = xil_expr_exp(ctx, nodes, body, node.b, ty)
+    if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+        return f"({left} {op} {right})"
+    }
+    if op == "/" || op == "%" {
+        if xil_is_extended_type(ty) {
+            return f"({left} {op} {right})"
+        }
+        if ty == "f32" {
+            if op == "/" { return f"({left} / {right})" }
+            return f"std::fmod({left}, {right})"
+        }
+        if xil_is_float_type(ty) {
+            if op == "/" { return f"({left} / {right})" }
+            return f"std::fmod({left}, {right})"
+        }
+        if op == "/" {
+            return f"xp_idiv<{xil_cpp_type(ty)}>({left}, {right})"
+        }
+        return f"xp_imod<{xil_cpp_type(ty)}>({left}, {right})"
+    }
+    if xil_is_sized_int_type(ty) || ty == "f32" {
+        return f"static_cast<{xil_cpp_type(ty)}>({left} {op} {right})"
+    }
+    return f"({left} {op} {right})"
+}
+
+// Generated-code helpers for sized arithmetic: division
+// and remainder panic on zero (and INT_MIN / -1), shifts
+// mask the count to the width through the unsigned type.
+pulse xil_numeric_preamble() -> str {
+    shadow out: str = ""
+    out = out + "template <class T> static T xp_idiv(T a, T b) {\n"
+    out = out + "    if (b == T(0)) xp_panic(\"division by zero\");\n"
+    out = out + "    if constexpr (std::is_signed_v<T>)\n"
+    out = out + "        if (a == std::numeric_limits<T>::min() && b == T(-1)) xp_panic(\"division overflow\");\n"
+    out = out + "    return static_cast<T>(a / b);\n"
+    out = out + "}\n"
+    out = out + "template <class T> static T xp_imod(T a, T b) {\n"
+    out = out + "    if (b == T(0)) xp_panic(\"division by zero\");\n"
+    out = out + "    if constexpr (std::is_signed_v<T>)\n"
+    out = out + "        if (a == std::numeric_limits<T>::min() && b == T(-1)) xp_panic(\"division overflow\");\n"
+    out = out + "    return static_cast<T>(a % b);\n"
+    out = out + "}\n"
+    out = out + "template <class T> static T xp_shl(T a, long long n) {\n"
+    out = out + "    using U = std::make_unsigned_t<T>;\n"
+    out = out + "    return static_cast<T>(static_cast<U>(static_cast<U>(a) << (n & (long long)(sizeof(T) * 8 - 1))));\n"
+    out = out + "}\n"
+    out = out + "template <class T> static T xp_shr(T a, long long n) {\n"
+    out = out + "    return static_cast<T>(a >> (n & (long long)(sizeof(T) * 8 - 1)));\n"
+    out = out + "}\n\n"
+    return out
+}
+
+// An assignment statement's code: plain, compound, and
+// the SIMD lane write (lanes are values, so a lane write
+// is a with_lane copy written back, receiver and index
+// evaluated once). Compound division/remainder and shifts
+// take the binary rules above; the other compounds are
+// C++'s own, which wrap at the stored width and are the
+// preamble classes' operators for extended types.
+pulse xil_assign_code(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, target: int, dest_name: str, op: str, value_idx: int, want: str) -> str {
+    if target >= 0 && nodes.get(target).kind == ND_INDEX {
+        atom target_node = nodes.get(target)
+        atom recv_ty: str = xil_bare_type(xil_expr_type(ctx, nodes, body, target_node.a))
+        if xil_is_simd_type(recv_ty) {
+            atom elem: str = xil_simd_elem_type(recv_ty)
+            atom recv: str = xil_expr(ctx, nodes, body, target_node.a)
+            atom index: str = xil_expr(ctx, nodes, body, target_node.b)
+            atom value: str = xil_expr_exp(ctx, nodes, body, value_idx, elem)
+            shadow stored: str = "_xp_rhs"
+            if op != "=" {
+                atom bin_op: str = op.slice(0, op.len() - 1)
+                if bin_op == "/" || bin_op == "%" {
+                    if xil_is_float_type(elem) {
+                        if bin_op == "/" {
+                            stored = "(_xp_v.lane(_xp_i) / _xp_rhs)"
+                        } else {
+                            stored = "std::fmod(_xp_v.lane(_xp_i), _xp_rhs)"
+                        }
+                    } else {
+                        if bin_op == "/" {
+                            stored = f"xp_idiv<{xil_cpp_type(elem)}>(_xp_v.lane(_xp_i), _xp_rhs)"
+                        } else {
+                            stored = f"xp_imod<{xil_cpp_type(elem)}>(_xp_v.lane(_xp_i), _xp_rhs)"
+                        }
+                    }
+                } else {
+                    stored = f"static_cast<{xil_cpp_type(elem)}>(_xp_v.lane(_xp_i) {bin_op} _xp_rhs)"
+                }
+            }
+            return "([&]{ " + f"auto&& _xp_v = ({recv}); auto _xp_i = (long long)({index}); auto _xp_rhs = ({value}); _xp_v = _xp_v.with_lane(_xp_i, {stored}); return _xp_v.lane(_xp_i); " + "}())"
+        }
+    }
+    shadow dest: str = dest_name
+    if dest == "" { dest = xil_lvalue(ctx, nodes, body, target) }
+    if op == "=" {
+        atom value: str = xil_expr_exp(ctx, nodes, body, value_idx, want)
+        return f"{dest} = {value}"
+    }
+    atom bin_op: str = op.slice(0, op.len() - 1)
+    if bin_op == "<<" || bin_op == ">>" {
+        atom value: str = xil_expr(ctx, nodes, body, value_idx)
+        if want == "bigint" {
+            return f"{dest} = ({dest} {bin_op} (long long)({value}))"
+        }
+        if bin_op == "<<" {
+            return f"{dest} = xp_shl<{xil_cpp_type(want)}>({dest}, (long long)({value}))"
+        }
+        return f"{dest} = xp_shr<{xil_cpp_type(want)}>({dest}, (long long)({value}))"
+    }
+    if bin_op == "/" || bin_op == "%" {
+        atom value: str = xil_expr_exp(ctx, nodes, body, value_idx, want)
+        if xil_is_extended_type(want) {
+            return f"{dest} = ({dest} {bin_op} {value})"
+        }
+        if xil_is_float_type(want) {
+            if bin_op == "/" {
+                return f"{dest} = ({dest} / {value})"
+            }
+            return f"{dest} = std::fmod({dest}, {value})"
+        }
+        if bin_op == "/" {
+            return f"{dest} = xp_idiv<{xil_cpp_type(want)}>({dest}, {value})"
+        }
+        return f"{dest} = xp_imod<{xil_cpp_type(want)}>({dest}, {value})"
+    }
+    atom value: str = xil_expr_exp(ctx, nodes, body, value_idx, want)
+    return f"{dest} {op} {value}"
+}
+
+// Extended numeric construction emission: decimal(x) /
+// bigint(x) from str/int/float/bigint, lane vectors from
+// one splat or N lane values at the lane type.
+pulse xil_construct_extended(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom name: str = nodes.get(node.a).text
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = node.b
+    while arg >= 0 {
+        arg_nodes.push(arg)
+        arg = nodes.get(arg).c
+    }
+    if name == "decimal" || name == "bigint" {
+        if arg_nodes.len() != 1 {
+            ctx.error = f"{name} construction with {arg_nodes.len()} arguments"
+            return "0"
+        }
+        atom from: str = xil_bare_type(xil_expr_type(ctx, nodes, body, arg_nodes.get(0)))
+        atom value: str = xil_expr(ctx, nodes, body, arg_nodes.get(0))
+        if from == "str" {
+            return f"{xil_cpp_type(name)}::parse({value})"
+        }
+        if from == "bigint" && name == "decimal" {
+            return f"_xp_decimal({value})"
+        }
+        if xil_is_float_type(from) {
+            return f"_xp_decimal((double)({value}))"
+        }
+        if from == "u64" || from == "usize" {
+            return f"{xil_cpp_type(name)}((unsigned long long)({value}))"
+        }
+        return f"{xil_cpp_type(name)}((long long)({value}))"
+    }
+    atom elem: str = xil_simd_elem_type(name)
+    shadow want: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < arg_nodes.len() {
+        want.push(elem)
+        i += 1
+    }
+    atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, want)
+    shadow joined: str = ""
+    i = 0
+    while i < args.len() {
+        if i > 0 { joined = f"{joined}, " }
+        joined = f"{joined}{args.get(i)}"
+        i += 1
+    }
+    return f"{xil_cpp_type(name)}({joined})"
+}
+
+// An extended numeric method call: the preamble classes'
+// own methods, receiver evaluated once. The method set
+// and arities are the type checker's table (XP2057 /
+// XP2058 there); anything else fails loudly by name here.
+pulse xil_extended_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    atom method: str = callee.text
+    atom recv_ty: str = xil_bare_type(xil_expr_type(ctx, nodes, body, callee.a))
+    shadow want: Vec<str> = spawn Vec<str> {}
+    if method == "quantize" || method == "set_scale" || method == "pow" || method == "lane" {
+        want.push("int")
+    }
+    if method == "gcd" { want.push("bigint") }
+    if method == "dot" || method == "lane_min" || method == "lane_max" {
+        want.push(recv_ty)
+    }
+    if method == "with_lane" {
+        want.push("int")
+        want.push(xil_simd_elem_type(recv_ty))
+    }
+    atom recv: str = xil_expr(ctx, nodes, body, callee.a)
+    atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, want)
+    shadow joined: str = ""
+    shadow i: int = 0
+    while i < args.len() {
+        if i > 0 { joined = f"{joined}, " }
+        joined = f"{joined}{args.get(i)}"
+        i += 1
+    }
+    return "([&]{ " + f"auto&& _xp_n = ({recv}); return _xp_n.{method}({joined}); " + "}())"
+}

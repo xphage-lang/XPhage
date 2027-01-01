@@ -164,6 +164,53 @@ pulse xil_cast_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
         }
         return f"reinterpret_cast<{xil_cpp_type(target)}>((intptr_t)({value}))"
     }
+    // Extended numeric casts (XP2056 in type checking for
+    // the impossible shapes): decimal/bigint convert from
+    // str by parsing, from int/float/bigint/decimal by
+    // construction; an extended value casts to str by its
+    // plain notation, to an integer by truncation toward
+    // zero (saturating at int, wrapping at a sized width,
+    // as int casts wrap), to float through double. A lane
+    // vector casts only to str; construct lanes instead.
+    if target == "decimal" || target == "bigint" {
+        if from == "str" {
+            return f"{xil_cpp_type(target)}::parse({value})"
+        }
+        if from == target { return value }
+        if target == "decimal" && from == "bigint" {
+            return f"_xp_decimal({value})"
+        }
+        if target == "bigint" && from == "decimal" {
+            return f"({value}).to_bigint()"
+        }
+        if xil_is_float_type(from) {
+            return f"_xp_decimal((double)({value}))"
+        }
+        if from == "u64" || from == "usize" {
+            return f"{xil_cpp_type(target)}((unsigned long long)({value}))"
+        }
+        return f"{xil_cpp_type(target)}((long long)({value}))"
+    }
+    if xil_is_extended_type(from) {
+        if target == "str" {
+            return f"xp_str({value})"
+        }
+        if from == "decimal" || from == "bigint" {
+            shadow big: str = value
+            if from == "decimal" { big = f"({value}).to_bigint()" }
+            if target == "int" || target == "i64" || target == "isize" {
+                return f"(long long)({big})"
+            }
+            if xil_is_sized_int_type(target) {
+                return f"static_cast<{xil_cpp_type(target)}>(({big}).low_bits())"
+            }
+            if xil_is_float_type(target) {
+                return f"static_cast<{xil_cpp_type(target)}>((double)({value}))"
+            }
+        }
+        ctx.error = f"cast from {from} to {target}"
+        return "0"
+    }
     if !xil_cast_is_scalar_type(target) {
         ctx.error = f"cast to {target}"
         return "0"

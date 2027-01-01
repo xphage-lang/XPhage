@@ -244,6 +244,8 @@ pulse xil_key_supported_seen(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str, vis
     if bare == "u8" || bare == "i8" || bare == "u16" || bare == "i16" { return true }
     if bare == "u32" || bare == "i32" || bare == "u64" || bare == "i64" { return true }
     if bare == "usize" || bare == "isize" { return true }
+    if bare == "decimal" || bare == "bigint" { return true }
+    if bare == "f32x4" || bare == "f64x2" || bare == "i32x4" || bare == "i64x2" { return true }
     if str_starts_with(bare, "(") && str_ends_with(bare, ")") {
         atom elems: Vec<str> = xil_split_types(bare.slice(1, bare.len() - 1))
         shadow i: int = 0

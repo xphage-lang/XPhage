@@ -32,6 +32,8 @@ pulse own_is_scalar(type_text: str) -> bool {
     if base == "i8" || base == "i16" || base == "i32" || base == "i64" { return true }
     if base == "u8" || base == "u16" || base == "u32" || base == "u64" { return true }
     if base == "f32" || base == "f64" || base == "usize" || base == "isize" { return true }
+    if base == "decimal" || base == "bigint" { return true }
+    if base == "f32x4" || base == "f64x2" || base == "i32x4" || base == "i64x2" { return true }
     return false
 }
 

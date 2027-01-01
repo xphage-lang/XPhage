@@ -138,17 +138,20 @@ pulse lex(source: str, toks: mut_ref Vec<Token>, diags: mut_ref Vec<Diag>) -> in
             if b == 46 && c2 == 46 && c3 == 61 {
                 // ..= inclusive range, three bytes.
                 i += 3
+            } else { if (b == 60 && c2 == 60 && c3 == 61) || (b == 62 && c2 == 62 && c3 == 61) {
+                // <<= >>= compound shifts, three bytes.
+                i += 3
             } else { if (b == 45 && c2 == 62) || (b == 61 && c2 == 61) || (b == 33 && c2 == 61) || (b == 61 && c2 == 62) || (b == 58 && c2 == 58) || (b == 60 && c2 == 60) || (b == 62 && c2 == 62) {
                 i += 2
             } else { if (b == 60 && c2 == 61) || (b == 62 && c2 == 61) || (b == 38 && c2 == 38) {
                 i += 2
             } else { if (b == 124 && c2 == 124) || (b == 43 && c2 == 61) || (b == 45 && c2 == 61) {
                 i += 2
-            } else { if (b == 42 && c2 == 61) || (b == 47 && c2 == 61) || (b == 46 && c2 == 46) {
+            } else { if (b == 42 && c2 == 61) || (b == 47 && c2 == 61) || (b == 37 && c2 == 61) || (b == 38 && c2 == 61) || (b == 124 && c2 == 61) || (b == 94 && c2 == 61) || (b == 46 && c2 == 46) {
                 i += 2
             } else {
                 i += 1
-            } } } } }
+            } } } } } }
             lex_push(toks, TK_PUNCT, source, lo, i)
         } } } } } }
     }

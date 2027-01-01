@@ -63,6 +63,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_trait_selection/src/selection.xh \
        bootstrap/compiler/xpcompiler_trait_selection/src/validate.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/typeck.xh \
+       bootstrap/compiler/xpcompiler_hir_typeck/src/numeric.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/expr.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/call.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/extern.xh \
@@ -94,6 +95,10 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/vortex.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/recursive.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/cast.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/numeric.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/numeric_bigint.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/numeric_decimal.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/numeric_simd.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
@@ -138,7 +143,7 @@ and nexus selection (generic instantiation from arguments,
 explicit type arguments and expected types; bound checking,
 method and associated-function selection, impl validation,
 coherence and the orphan rule -- stage-0 codes XP2002-XP2019,
-XP2022, XP2023, XP2050, XP2056-XP2060, XP2065, XP2069,
+XP2022, XP2023, XP2050-XP2054, XP2056-XP2060, XP2065, XP2069,
 XP2076, XP2077, XP2078),
 ownership checking (XP3001-XP3008, stage-0 codes/messages),
 lint, a real MIR CFG (blocks, terminators, locals;
@@ -175,7 +180,7 @@ stdlib name and a missing module file are XP2071, as
 stage 0; an unresolved package link fails loudly in
 codegen by name.
 
-Code generation covers the subset above -- examples 01-09
+Code generation covers the subset above -- examples 01-10
 and forge/enum/probe/Vec/Map/Set/closure/generic/
 nexus-method/realm/recursive-type programs (recursion
 through Vec/Map/Set or a closure type, Json included; a
@@ -195,14 +200,21 @@ the finally block runs on every exit path (fallthrough,
 catch, return, break, continue, `?`) through an RAII
 guard, `panic` skips it, catch catches C++
 std::exceptions with the variable bound as a str, and a
-transfer escaping finally is XP2079. The
+transfer escaping finally is XP2079. Decimal (exact
+base-10, half-even quantize and 34-digit division),
+bigint and the f32x4/f64x2/i32x4/i64x2 lane vectors
+compile with stage 0's semantics -- no implicit
+conversion once a sized or extended type is involved
+(XP2050), flexible literals taking the context type,
+sized arithmetic wrapping at its width. The
 emitted C++ compiles through `--emit=xil` + a C++ compiler
 (linking `xprt/libxprt.a -pthread -ldl` when a runtime
 pulse is reached, the same link stage 0 performs) to
 binaries whose output, stderr and exit code match stage 0
 exactly -- but xpcompiler cannot yet compile itself to a
 binary: that is the stage-2 goal, gated on the remaining
-codegen coverage (decimal/bigint/SIMD) and driver parity.
+MIR operand lowering, driver parity and the Lysogen/LLVM
+backends.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 

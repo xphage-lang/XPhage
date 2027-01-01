@@ -20,7 +20,9 @@
 // v5: XP2069/XP2076/XP2077 extern-signature diagnostics,
 // FFI contract and raw-pointer type grammar.
 // v6: vortex/catch/finally grammar and XP2079.
-atom INCREMENTAL_VERSION: int = 6
+// v7: decimal/bigint/SIMD typing and XP2050-XP2058 numeric
+// diagnostics; flexible-literal context (wrap_arith).
+atom INCREMENTAL_VERSION: int = 7
 
 forge IncrementalRecord {
     key: str = ""

@@ -43,6 +43,7 @@ pulse realm_is_builtin_name(name: str) -> bool {
     if name == "i8" || name == "i16" || name == "i32" || name == "i64" { return true }
     if name == "f32" || name == "f64" || name == "usize" || name == "isize" { return true }
     if name == "decimal" || name == "bigint" { return true }
+    if name == "f32x4" || name == "f64x2" || name == "i32x4" || name == "i64x2" { return true }
     return false
 }
 

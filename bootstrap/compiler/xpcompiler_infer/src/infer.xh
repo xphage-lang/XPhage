@@ -121,8 +121,13 @@ pulse infer_bind(ctx: mut_ref InferCtx, var_ty: int, target: int) -> bool {
         atom head: str = infer_head(ctx, resolved)
         atom target_node = ctx.tys.get(resolved)
         if target_node.kind == TY_CON {
-            if kind == VAR_INT_LIT && !ty_is_int_family(head) { return false }
-            if kind == VAR_FLOAT_LIT && !ty_is_float_family(head) { return false }
+            // An integer literal also stands where a float,
+            // decimal, bigint or SIMD splat is expected
+            // (atom x: f32 = 3, atom price: decimal = 19,
+            // atom v: f32x4 = 2); a float literal stands
+            // where a decimal is expected, at full precision.
+            if kind == VAR_INT_LIT && !ty_is_int_family(head) && !ty_is_float_family(head) && !ty_is_extended_name(head) { return false }
+            if kind == VAR_FLOAT_LIT && !ty_is_float_family(head) && head != "decimal" { return false }
         }
         if target_node.kind == TY_TUPLE || target_node.kind == TY_FN { return false }
     }

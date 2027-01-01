@@ -5,40 +5,6 @@
 // what pins Option.None, a generic call's return-only
 // parameter and an unannotated closure parameter.
 
-pulse tc_literal_suffix(text: str) -> str {
-    shadow i: int = text.len()
-    while i > 0 {
-        atom b: int = cast(text.byte_at(i - 1), int)
-        atom is_alpha: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-        if !is_alpha { break }
-        i -= 1
-    }
-    // A suffix may carry digits: 0u8, 1.5f32.
-    if i > 0 && i < text.len() {
-        shadow j: int = i
-        while j > 0 {
-            atom b: int = cast(text.byte_at(j - 1), int)
-            if b < 48 || b > 57 { break }
-            j -= 1
-        }
-        if j < i { i = j }
-    }
-    if i == 0 { return "" }
-    return text.slice(i, text.len())
-}
-
-pulse tc_int_literal(ctx: mut_ref TypeCtx, text: str) -> int {
-    atom suffix: str = tc_literal_suffix(text)
-    if ty_is_int_family(suffix) { return infer_con(ctx.infer, suffix) }
-    return infer_new_var(ctx.infer, VAR_INT_LIT)
-}
-
-pulse tc_float_literal(ctx: mut_ref TypeCtx, text: str) -> int {
-    atom suffix: str = tc_literal_suffix(text)
-    if ty_is_float_family(suffix) { return infer_con(ctx.infer, suffix) }
-    return infer_new_var(ctx.infer, VAR_FLOAT_LIT)
-}
-
 // Binary operator result, emitting the mismatch when the
 // operands cannot combine. Comparisons and logic yield
 // bool; arithmetic yields the operand type; a string plus
@@ -56,11 +22,16 @@ pulse tc_binary_result(ctx: mut_ref TypeCtx, op: str, left: int, right: int, nod
         return infer_con(ctx.infer, "bool")
     }
     if op == ".." || op == "..=" {
-        atom int_ty: int = infer_con(ctx.infer, "int")
-        tc_expect(ctx, int_ty, left, node, "range bound", false, diags)
-        atom int_ty2: int = infer_con(ctx.infer, "int")
-        tc_expect(ctx, int_ty2, right, node, "range bound", false, diags)
-        return ty_con1(ctx.infer.tys, "Range", infer_con(ctx.infer, "int"))
+        atom lh: str = infer_head(ctx.infer, left)
+        atom rh: str = infer_head(ctx.infer, right)
+        if ty_is_extended_name(lh) || ty_is_extended_name(rh) {
+            shadow bad: str = lh
+            if !ty_is_extended_name(bad) { bad = rh }
+            diag_emit(diags, "XP2053", f"a range bound must be an integer, found `{bad}`", node.lo, node.hi)
+            return ty_con1(ctx.infer.tys, "Range", infer_con(ctx.infer, "int"))
+        }
+        tc_expect(ctx, left, right, node, "range bounds", false, diags)
+        return ty_con1(ctx.infer.tys, "Range", left)
     }
     atom left_head: str = infer_head(ctx.infer, left)
     atom right_head: str = infer_head(ctx.infer, right)
@@ -72,10 +43,15 @@ pulse tc_binary_result(ctx: mut_ref TypeCtx, op: str, left: int, right: int, nod
         return infer_con(ctx.infer, "str")
     }
     if op == "<<" || op == ">>" {
-        // The shift amount may be any integer-family type.
+        // Shift is defined for integer-family and bigint
+        // left operands; the amount is an int-family count.
+        atom left_head2: str = infer_head(ctx.infer, left)
+        if ty_is_float_family(left_head2) || left_head2 == "decimal" || ty_is_simd_name(left_head2) {
+            diag_emit(diags, "XP2053", f"shift is not defined for the type `{left_head2}`", node.lo, node.hi)
+        }
         atom right_head: str = infer_head(ctx.infer, right)
-        if right_head != "" && !ty_is_int_family(right_head) {
-            diag_emit(diags, "XP2065", f"mismatched types in shift amount: expected an integer type, found `{infer_render(ctx.infer, right)}`", node.lo, node.hi)
+        if right_head != "" && !ty_is_int_family(right_head) && !infer_is_var(ctx.infer, right) {
+            diag_emit(diags, "XP2053", f"a shift count must be an integer, found `{infer_render(ctx.infer, right)}`", node.lo, node.hi)
         }
         if infer_is_var(ctx.infer, right) {
             atom int_ty: int = infer_con(ctx.infer, "int")
@@ -98,6 +74,10 @@ pulse tc_binary_result(ctx: mut_ref TypeCtx, op: str, left: int, right: int, nod
         diag_emit(diags, "XP2055", "operator not defined for `char`: convert with cast(c, int) for arithmetic on the codepoint", node.lo, node.hi)
         return infer_unknown(ctx.infer)
     }
+    if (op == "&" || op == "|" || op == "^") && (ty_is_float_family(left_head) || ty_is_float_family(right_head) || left_head == "decimal" || right_head == "decimal" || ty_is_simd_name(left_head) || ty_is_simd_name(right_head)) {
+        diag_emit(diags, "XP2053", f"bitwise `{op}` is not defined for decimal, float or SIMD types", node.lo, node.hi)
+        return infer_unknown(ctx.infer)
+    }
     if !tc_expect(ctx, left, right, node, "operand", false, diags) {
         return infer_unknown(ctx.infer)
     }
@@ -105,6 +85,9 @@ pulse tc_binary_result(ctx: mut_ref TypeCtx, op: str, left: int, right: int, nod
     if head != "" && !ty_is_numeric_name(head) && !infer_is_unknown(ctx.infer, left) {
         diag_emit(diags, "XP2065", f"arithmetic needs a numeric type, found `{infer_render(ctx.infer, left)}`", node.lo, node.hi)
         return infer_unknown(ctx.infer)
+    }
+    if (left_head == "int" && right_head == "float") || (left_head == "float" && right_head == "int") {
+        return infer_con(ctx.infer, "float")
     }
     return left
 }
@@ -517,8 +500,8 @@ pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expe
 pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: int, diags: mut_ref Vec<Diag>) -> int {
     if idx < 0 || idx >= nodes.len() { return infer_unknown(ctx.infer) }
     atom node = nodes.get(idx)
-    if node.kind == ND_INT { return tc_int_literal(ctx, node.text) }
-    if node.kind == ND_FLOAT { return tc_float_literal(ctx, node.text) }
+    if node.kind == ND_INT { return tc_int_literal(ctx, node, expected, false, diags) }
+    if node.kind == ND_FLOAT { return tc_float_literal(ctx, node, diags) }
     if node.kind == ND_STR {
         tc_check_fstring_propagate(ctx, node, diags)
         return infer_con(ctx.infer, "str")
@@ -545,7 +528,12 @@ pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
         if node.text == "?" {
             return tc_propagate_expr(ctx, nodes, idx, diags)
         }
-        atom operand: int = tc_expr(ctx, nodes, node.a, -1, diags)
+        shadow operand: int = -1
+        if nodes.get(node.a).kind == ND_INT && (node.text == "-" || node.text == "+") {
+            operand = tc_int_literal(ctx, nodes.get(node.a), expected, node.text == "-", diags)
+        } else {
+            operand = tc_expr(ctx, nodes, node.a, expected, diags)
+        }
         if node.text == "!" {
             atom bool_ty: int = infer_con(ctx.infer, "bool")
             tc_expect(ctx, bool_ty, operand, node, "operand", false, diags)
@@ -559,11 +547,19 @@ pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
             diag_emit(diags, "XP2055", "operator not defined for `char`", node.lo, node.hi)
             return infer_unknown(ctx.infer)
         }
+        if node.text == "~" && (ty_is_float_family(head) || head == "decimal" || ty_is_simd_name(head)) {
+            diag_emit(diags, "XP2053", f"bitwise `~` is not defined for the type `{head}`", node.lo, node.hi)
+            return infer_unknown(ctx.infer)
+        }
         return operand
     }
     if node.kind == ND_BINARY {
-        atom left: int = tc_expr(ctx, nodes, node.a, -1, diags)
-        atom right: int = tc_expr(ctx, nodes, node.b, -1, diags)
+        shadow operand_expected: int = expected
+        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "<<" || node.text == ">>" || node.text == ".." || node.text == "..=" {
+            operand_expected = -1
+        }
+        atom left: int = tc_expr(ctx, nodes, node.a, operand_expected, diags)
+        atom right: int = tc_expr(ctx, nodes, node.b, operand_expected, diags)
         return tc_binary_result(ctx, node.text, left, right, node, diags)
     }
     if node.kind == ND_FIELD { return tc_field_expr(ctx, nodes, idx, expected, diags) }
@@ -575,13 +571,16 @@ pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
         atom int_ty: int = infer_con(ctx.infer, "int")
         tc_expect(ctx, int_ty, index_ty, nodes.get(node.b), "index", false, diags)
         atom head: str = infer_head(ctx.infer, recv_ty)
+        if ty_is_simd_name(head) {
+            return infer_con(ctx.infer, ty_simd_elem(head))
+        }
         if head == "Vec" {
             atom recv_node = ctx.infer.tys.get(infer_resolve(ctx.infer, recv_ty))
             if recv_node.args.len() == 1 { return recv_node.args.get(0) }
             return infer_unknown(ctx.infer)
         }
         if head != "" && !infer_is_var(ctx.infer, recv_ty) {
-            diag_emit(diags, "XP2059", f"[] indexing is only supported on Vec; receiver has type `{infer_render(ctx.infer, recv_ty)}`", node.lo, node.hi)
+            diag_emit(diags, "XP2059", f"[] indexing is only supported on Vec and SIMD lane vectors; receiver has type `{infer_render(ctx.infer, recv_ty)}`", node.lo, node.hi)
         }
         return infer_unknown(ctx.infer)
     }

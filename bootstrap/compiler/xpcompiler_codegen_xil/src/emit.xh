@@ -232,6 +232,12 @@ pulse xil_cpp_type(ty: str) -> str {
     if ty == "i32" { return "int" }
     if ty == "u64" || ty == "usize" { return "unsigned long long" }
     if ty == "i64" || ty == "isize" { return "long long" }
+    if ty == "decimal" { return "_xp_decimal" }
+    if ty == "bigint" { return "_xp_bigint" }
+    if ty == "f32x4" { return "_xp_f32x4" }
+    if ty == "f64x2" { return "_xp_f64x2" }
+    if ty == "i32x4" { return "_xp_i32x4" }
+    if ty == "i64x2" { return "_xp_i64x2" }
     if ty.len() > 0 && ty.byte_at(0) == 42u8 {
         // Raw pointer: *mut T / *const T / *T.
         shadow inner: str = str_trim(ty.slice(1, ty.len()))
@@ -325,6 +331,8 @@ pulse xil_type_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool
     if bare == "u8" || bare == "i8" || bare == "u16" || bare == "i16" { return true }
     if bare == "u32" || bare == "i32" || bare == "u64" || bare == "i64" { return true }
     if bare == "usize" || bare == "isize" { return true }
+    if bare == "decimal" || bare == "bigint" { return true }
+    if bare == "f32x4" || bare == "f64x2" || bare == "i32x4" || bare == "i64x2" { return true }
     if bare.len() > 0 && bare.byte_at(0) == 42u8 {
         // Raw pointer to a scalar/void/forge pointee.
         shadow inner: str = str_trim(bare.slice(1, bare.len()))
@@ -486,6 +494,7 @@ pulse xil_default(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> str {
     if xil_find_type(ctx, nodes, xil_bare_type(ty)) >= 0 {
         return f"{xil_cpp_name(xil_bare_type(ty))}" + "{}"
     }
+    if xil_is_extended_type(ty) { return "{}" }
     if xil_vec_elem(ty) != "" { return "{}" }
     if xil_map_args(ty).len() == 2 { return "{}" }
     if xil_set_elem(ty) != "" { return "{}" }
@@ -591,8 +600,17 @@ pulse xil_is_bound_name(ctx: ref XilCtx, body: ref MirBody, name: str) -> bool {
 pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
     if idx < 0 { return "int" }
     atom node = nodes.get(idx)
-    if node.kind == ND_INT { return "int" }
-    if node.kind == ND_FLOAT { return "float" }
+    if node.kind == ND_INT {
+        atom suffix: str = xil_literal_suffix(node.text)
+        if suffix != "" && suffix != "f" { return suffix }
+        return "int"
+    }
+    if node.kind == ND_FLOAT {
+        atom suffix: str = xil_literal_suffix(node.text)
+        if suffix == "decimal" { return "decimal" }
+        if suffix == "f32" || suffix == "f" { return "f32" }
+        return "float"
+    }
     if node.kind == ND_STR { return "str" }
     if node.kind == ND_CHAR { return "char" }
     if node.kind == ND_BOOL { return "bool" }
@@ -626,6 +644,9 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
         atom left: str = xil_expr_type(ctx, nodes, body, node.a)
         if left == "str" { return "str" }
         atom right: str = xil_expr_type(ctx, nodes, body, node.b)
+        if right == "str" { return "str" }
+        atom operand_ty: str = xil_binary_operand_type(ctx, nodes, body, idx, ctx.expected)
+        if operand_ty != "" { return operand_ty }
         if right == "float" { return "float" }
         return left
     }
@@ -657,6 +678,9 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
             }
             return "int"
         }
+        if xil_is_extended_type(nodes.get(node.a).text) && !xil_is_bound_name(ctx, body, nodes.get(node.a).text) {
+            return nodes.get(node.a).text
+        }
         atom ret: str = xil_sig_ret(ctx, nodes.get(node.a).text)
         if ret != "" { return ret }
         return "int"
@@ -686,6 +710,8 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
     if node.kind == ND_INDEX && node.a >= 0 {
         atom elem: str = xil_vec_elem(xil_expr_type(ctx, nodes, body, node.a))
         if elem != "" { return elem }
+        atom lane_elem: str = xil_simd_elem_type(xil_expr_type(ctx, nodes, body, node.a))
+        if lane_elem != "" { return lane_elem }
         return "int"
     }
     if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
@@ -732,6 +758,28 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
                 if callee.text == "remove" { return "int" }
                 if callee.text == "clear" { return "void" }
                 if callee.text == "to_vec" { return f"Vec<{set_elem}>" }
+            }
+            // Extended numeric methods (numeric.xh): the
+            // preamble classes' own, typed as stage 0 types
+            // them (quantize decimal, pow bigint, dot lane).
+            atom recv_ty: str = xil_bare_type(xil_expr_type(ctx, nodes, body, callee.a))
+            if xil_is_extended_type(recv_ty) {
+                if callee.text == "to_str" { return "str" }
+                if callee.text == "scale" || callee.text == "sign" || callee.text == "bit_len" { return "int" }
+                if callee.text == "is_zero" { return "bool" }
+                if callee.text == "quantize" || callee.text == "set_scale" || callee.text == "abs" {
+                    if recv_ty == "decimal" || recv_ty == "bigint" { return recv_ty }
+                    return recv_ty
+                }
+                if callee.text == "to_float" { return "float" }
+                if callee.text == "to_bigint" { return "bigint" }
+                if callee.text == "pow" || callee.text == "gcd" { return "bigint" }
+                if callee.text == "lane" || callee.text == "sum" || callee.text == "reduce_sum" || callee.text == "dot" {
+                    return xil_simd_elem_type(recv_ty)
+                }
+                if callee.text == "with_lane" || callee.text == "lane_min" || callee.text == "lane_max" {
+                    return recv_ty
+                }
             }
             // str builtin methods (same table): byte_at is a
             // u8, char_at a char (a Unicode scalar, cast.xh),
@@ -1119,10 +1167,10 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
     atom expected: str = ctx.expected
     ctx.expected = ""
     if node.kind == ND_INT {
-        return xil_int_literal(node.text)
+        return xil_int_literal_typed(node.text, expected)
     }
     if node.kind == ND_FLOAT {
-        return xil_float_literal(node.text)
+        return xil_float_literal_typed(node.text, expected)
     }
     if node.kind == ND_BOOL {
         return node.text
@@ -1170,9 +1218,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             ctx.error = f"operator {node.text} on a closure value"
             return "0"
         }
-        atom left: str = xil_expr(ctx, nodes, body, node.a)
-        atom right: str = xil_expr(ctx, nodes, body, node.b)
-        return f"({left} {node.text} {right})"
+        return xil_binary_expr(ctx, nodes, body, idx, expected)
     }
     if node.kind == ND_UNARY {
         if node.text == "?" {
@@ -1182,7 +1228,12 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             ctx.error = f"operator {node.text} on a closure value"
             return "0"
         }
-        atom operand: str = xil_expr(ctx, nodes, body, node.a)
+        shadow operand_ty: str = xil_operand_type(ctx, nodes, body, node.a)
+        if operand_ty == "" { operand_ty = xil_bare_type(expected) }
+        atom operand: str = xil_expr_exp(ctx, nodes, body, node.a, operand_ty)
+        if (node.text == "-" || node.text == "~") && (xil_is_sized_int_type(operand_ty) || operand_ty == "f32") {
+            return f"static_cast<{xil_cpp_type(operand_ty)}>({node.text}{operand})"
+        }
         return f"({node.text}{operand})"
     }
     if node.kind == ND_FIELD {
@@ -1210,6 +1261,11 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             atom recv: str = xil_expr(ctx, nodes, body, node.a)
             atom index: str = xil_expr(ctx, nodes, body, node.b)
             return "([&]{ " + f"auto&& _xp_v = {recv}; auto _xp_i = (long long)({index}); if (_xp_i < 0 || _xp_i >= (long long)_xp_v.size()) xp_panic(\"Vec.get: index out of range\"); return _xp_v[(size_t)_xp_i]; " + "}())"
+        }
+        if xil_is_simd_type(xil_expr_type(ctx, nodes, body, node.a)) {
+            atom recv: str = xil_expr(ctx, nodes, body, node.a)
+            atom index: str = xil_expr(ctx, nodes, body, node.b)
+            return "([&]{ " + f"auto&& _xp_v = ({recv}); return _xp_v.lane((long long)({index})); " + "}())"
         }
         // [] indexing is Vec-only in stage 0 (XP2059 for Map,
         // Set, str and everything else): fail loudly by type
@@ -1282,6 +1338,12 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         }
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_set_elem(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) != "" {
             return xil_set_method(ctx, nodes, body, idx)
+        }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_is_extended_type(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) {
+            return xil_extended_method(ctx, nodes, body, idx)
+        }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && xil_is_extended_type(nodes.get(node.a).text) && !xil_is_bound_name(ctx, body, nodes.get(node.a).text) {
+            return xil_construct_extended(ctx, nodes, body, idx)
         }
         // Call through a closure value (local/parameter/global,
         // forge field, Vec index/get, call result, immediate
@@ -1589,12 +1651,16 @@ pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stm
         } else { if stmt.target >= 0 {
             want = xil_expr_type(ctx, nodes, body, stmt.target)
         } }
-        shadow value: str = "1"
-        if stmt.expr >= 0 { value = xil_expr_exp(ctx, nodes, body, stmt.expr, want) }
-        shadow dest: str = stmt.dest
-        if dest != "" { dest = xil_renamed(ctx, dest) }
-        if dest == "" { dest = xil_lvalue(ctx, nodes, body, stmt.target) }
-        return f"    {dest} {stmt.op} {value};\n"
+        if stmt.expr < 0 {
+            // The for-range increment: dest += 1, plain.
+            shadow dest: str = stmt.dest
+            if dest != "" { dest = xil_renamed(ctx, dest) }
+            if dest == "" { dest = xil_lvalue(ctx, nodes, body, stmt.target) }
+            return f"    {dest} {stmt.op} 1;\n"
+        }
+        shadow dest_name: str = ""
+        if stmt.dest != "" { dest_name = xil_renamed(ctx, stmt.dest) }
+        return f"    {xil_assign_code(ctx, nodes, body, stmt.target, dest_name, stmt.op, stmt.expr, want)};\n"
     }
     if stmt.kind == "beam" {
         if stmt.expr < 0 { return "    std::cout << \"\\n\";\n" }
@@ -2159,7 +2225,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
         }
         item = top.c
     }
-    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cmath>\n#include <cstdint>\n#include <cstdlib>\n#include <exception>\n#include <functional>\n#include <iostream>\n#include <limits>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
+    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <charconv>\n#include <climits>\n#include <cmath>\n#include <cstdint>\n#include <cstring>\n#include <cstdlib>\n#include <exception>\n#include <functional>\n#include <iomanip>\n#include <iostream>\n#include <limits>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <type_traits>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
     code = f"{code}{xil_container_preamble()}"
     code = f"{code}template <class T> struct xp_try_return " + "{ T value; };\n\n"
     // Finally guard (vortex.xh): the cleanup lambda runs
@@ -2179,6 +2245,10 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     code = f"{code}static std::string xp_str(unsigned int v) " + "{ return std::to_string(v); }\n"
     code = f"{code}static std::string xp_str(double v) " + "{ std::ostringstream os; os << v; return os.str(); }\n"
     code = f"{code}{xil_cast_preamble()}"
+    code = f"{code}{xil_numeric_preamble()}"
+    code = f"{code}{xil_bigint_preamble()}"
+    code = f"{code}{xil_decimal_preamble()}"
+    code = f"{code}{xil_simd_preamble()}"
     if ctx.needs_task_box == 1 {
         code = f"{code}{xil_task_box_preamble()}"
     }

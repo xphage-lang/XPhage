@@ -616,7 +616,7 @@ pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
     }
     atom expr: int = p_parse_expr(p, toks, nodes, diags, 1)
     atom next = p_peek(p, toks)
-    if next.text == "=" || next.text == "+=" || next.text == "-=" || next.text == "*=" || next.text == "/=" || next.text == "%=" || next.text == "|=" || next.text == "&=" {
+    if next.text == "=" || next.text == "+=" || next.text == "-=" || next.text == "*=" || next.text == "/=" || next.text == "%=" || next.text == "|=" || next.text == "&=" || next.text == "^=" || next.text == "<<=" || next.text == ">>=" {
         p_bump(p, toks)
         atom node: int = ast_new(nodes, ND_ASSIGN, next.text, next.lo, next.hi)
         ast_set_a(nodes, node, expr)
@@ -685,7 +685,7 @@ pulse p_parse_diverge(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
         } else {
             atom expr: int = p_parse_expr(p, toks, nodes, diags, 1)
             atom next = p_peek(p, toks)
-            if next.text == "=" || next.text == "+=" || next.text == "-=" || next.text == "*=" || next.text == "/=" || next.text == "%=" || next.text == "|=" || next.text == "&=" {
+            if next.text == "=" || next.text == "+=" || next.text == "-=" || next.text == "*=" || next.text == "/=" || next.text == "%=" || next.text == "|=" || next.text == "&=" || next.text == "^=" || next.text == "<<=" || next.text == ">>=" {
                 p_bump(p, toks)
                 atom assign: int = ast_new(nodes, ND_ASSIGN, next.text, next.lo, next.hi)
                 ast_set_a(nodes, assign, expr)

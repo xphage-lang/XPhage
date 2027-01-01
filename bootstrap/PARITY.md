@@ -10,7 +10,7 @@ proves it -- never on a claim.
 
 - Front-end test suite (`bootstrap/tests/front_end_test.xp0`)
   passes under the stage-0 compiler.
-- xpcompiler checks all 9 shipped examples clean.
+- xpcompiler checks all 10 shipped examples clean.
 - xpcompiler checks every stdlib module (`library/*/*.xh`,
   31 modules) clean, with inferred types, not just names.
 - xpcompiler checks its own source (all `bootstrap/compiler/**`
@@ -302,7 +302,47 @@ proves it -- never on a claim.
   after finally is one XP1000 here where stage 0
   cascades, and a top-level vortex beside pulse main
   runs the global initialisers here where stage 0 leaks
-  a C++ error. Unsupported
+  a C++ error. Extended numeric types emit
+  (hir_typeck/numeric.xh, codegen_xil/numeric*.xh):
+  decimal (exact base-10, scale-preserving add/sub/mul,
+  division exact at the preferred scale or half-even to
+  34 significant digits, truncating remainder, half-even
+  quantize/set_scale), bigint (arbitrary precision,
+  truncating division, infinite two's-complement bitwise,
+  arithmetic right shift) and the f32x4/f64x2/i32x4/i64x2
+  lane vectors (splat or per-lane construction, lane-wise
+  arithmetic, all-lanes equality, lexicographic ordering,
+  lane read/write, sum/dot/lane_min/lane_max) with stage
+  0's method sets, construction and cast rules. No
+  implicit conversion once a sized or extended type is
+  involved (XP2050); a flexible literal takes the context
+  type (f32 * 3, price * 3, a literal argument, return or
+  Vec element), the legacy int/float pair still mixes,
+  sized integer arithmetic wraps at its width, shifts
+  mask the count to the width, integer division/remainder
+  by zero and the extended panic paths (lane index,
+  parse text, negative pow/shift, quantize scale) panic
+  with stage 0's messages and exit 101. XP2051 (literal
+  out of sized range), XP2053 (bitwise/shift/range on a
+  type that has none), XP2054 (float literal with an
+  integer suffix), XP2056 (impossible cast), XP2057/
+  XP2058 (extended method/arity, construction arity) and
+  XP2077 (extended type in an extern signature) match
+  stage 0. Decimal/bigint/SIMD values work as forge
+  fields, enum payloads, Vec/Map/Set elements and keys,
+  generic arguments, closure captures and f-string/beam
+  values. Gate: example 10, the golden extended_decimal/
+  extended_bigint/extended_simd/wrap_arith programs and
+  decimal/bigint/SIMD operation, construction, cast,
+  compound-assignment, container, generic, closure and
+  panic probes byte-identical to stage 0, examples 01-09
+  re-gated, and the XP2050-XP2058/XP2077 diagnostics
+  matching stage 0 code for code. Stage 0 limits
+  xpcompiler does not reproduce: .abs() on an extended
+  value, cast of a decimal/bigint to a sized integer or
+  f32, f32 remainder, bigint compound shift, and a
+  generic call over a SIMD value work here where stage 0
+  leaks a C++ error. Unsupported
   constructs (unresolved package `~link`, tuple/list
   spawn, enum discriminants, by-value recursive
   definitions, unsupported types at any use site) fail
@@ -352,10 +392,12 @@ XP2012 bound not satisfied, XP2013 generic argument mismatch,
 XP2015 missing method, XP2016 unknown nexus, XP2017 signature
 mismatch, XP2018 extra method, XP2019 no such method/field/
 variant, XP2022 duplicate impl, XP2023 orphan impl, XP2042
-`?` on a non-Result/Option, XP2050 sized numeric mismatch,
-XP2052 unsigned negation, XP2055 char arithmetic, XP2056
-char cast, XP2057/
-XP2058 str methods, XP2059 indexing, XP2060 closure
+`?` on a non-Result/Option, XP2050 sized/extended numeric
+mismatch, XP2051 literal out of sized range, XP2052
+unsigned negation, XP2053 bitwise/shift/range on a type
+that has none, XP2054 float literal with an integer
+suffix, XP2055 char arithmetic, XP2056 char/extended cast,
+XP2057/XP2058 str and extended-numeric methods, XP2059 indexing, XP2060 closure
 parameter, XP2065 mismatched types, XP2069 extern pulse
 as a closure value, XP2076 extern closure shape, XP2077
 extern type with no C ABI layout, XP2078 iterating a
@@ -390,16 +432,16 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 ## Next phases, in order
 
-1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
-   then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): decimal/bigint/SIMD parity. Gate per construct: examples using it compile to
-   binaries that run with the same output as stage 0.
-2. **MIR operand lowering + transforms**: expressions to
+1. **MIR operand lowering + transforms**: expressions to
    operands/temporaries, move-path dataflow for borrowck
    XP3009-XP3021.
-3. **Driver parity**: `build`, `--backend=`, `--target=`,
+2. **Driver parity**: `build`, `--backend=`, `--target=`,
    `--emit=`, `fmt`, `doc`, `lsp`, `repl`, `split`, `--explain`,
    `--libs`, `--version` -- same flags, same output shape.
+3. **Backends** (`xpcompiler_codegen_lysogen` -- own
+   backend, no LLVM dependency -- then LLVM): the XIL
+   backend's coverage in the other stage-0 backends, gate
+   per construct against stage 0.
 4. **Stage 2**: xpcompiler compiles xpcompiler; the stage-2
    binary passes the same front-end tests and checks the same
    corpus. Only then does it replace the C++ compiler.

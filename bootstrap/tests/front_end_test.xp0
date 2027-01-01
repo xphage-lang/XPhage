@@ -604,6 +604,40 @@ pulse main() -> int {
     atom closure_vortex_xil: XilResult = emit_of("pulse main() -> int { atom f = |x: int| -> int { vortex { if x > 0 { return x } } finally { beam \"fin\" } return 0 } return f(1) }")
     check("xil: closure vortex emitted", closure_vortex_xil.error == "" && str_contains(closure_vortex_xil.code, "xp_finally_guard<decltype(_xp_finally_fn_"))
 
+
+    // Extended numeric types (hir_typeck/numeric.xh,
+    // codegen_xil/numeric*.xh): decimal is exact base-10
+    // (scale-preserving, half-even quantize and division),
+    // bigint arbitrary precision, f32x4/f64x2/i32x4/i64x2
+    // lane vectors. No implicit conversion once a sized or
+    // extended type is involved (XP2050); a flexible literal
+    // takes the context type -- f32 * 3, price * 3 -- and
+    // the legacy int/float pair still mixes. Sized integer
+    // arithmetic wraps at its width and shifts mask the
+    // count (wrap_arith).
+    check("decimal/bigint/SIMD program is clean", run_front_end("pulse main() -> int { atom price: decimal = 19.99 beam price * 3 beam 0.1decimal + 0.2decimal beam 2bigint.pow(64) atom v = f32x4(1.0, 2.0, 3.0, 4.0) beam v.dot(v) beam v[0] return 0 }") == 0)
+    check("wrap_arith program is clean", run_front_end("pulse main() -> int { atom a: u8 = 200 beam a + 55 atom x: f32 = 0.1 beam x * 3 beam x % 2 shadow h: u32 = 7 h <<= 33 beam h return 0 }") == 0)
+    check("int/float legacy mixing is clean", run_front_end("pulse main() -> int { atom n: int = 2 atom x: float = 1.5 beam n + x beam n < x return 0 }") == 0)
+    check("XP2050 decimal plus int variable", count_code("pulse main() -> int { atom a: decimal = 1decimal atom b: int = 2 beam a + b return 0 }", "XP2050") == 1)
+    check("XP2050 SIMD lane type mismatch", count_code("pulse main() -> int { beam f32x4(1.0) + i32x4(1) return 0 }", "XP2050") == 1)
+    check("XP2050 float lane literal in int vector", count_code("pulse main() -> int { beam i32x4(1.0, 2, 3, 4) return 0 }", "XP2050") == 1)
+    check("XP2051 literal out of sized range", count_code("pulse main() -> int { beam 256u8 return 0 }", "XP2051") == 1)
+    check("XP2053 bitwise on decimal", count_code("pulse main() -> int { beam 1decimal & 2decimal return 0 }", "XP2053") == 1)
+    check("XP2053 shift of SIMD", count_code("pulse main() -> int { beam f32x4(1.0) << 1 return 0 }", "XP2053") == 1)
+    check("XP2053 bigint shift count", count_code("pulse main() -> int { beam 1bigint << 1bigint return 0 }", "XP2053") == 1)
+    check("XP2053 decimal range bound", count_code("pulse main() -> int { for i in 1decimal..3decimal { beam i } return 0 }", "XP2053") == 1)
+    check("XP2054 float literal bigint suffix", count_code("pulse main() -> int { beam 1.5bigint return 0 }", "XP2054") == 1)
+    check("XP2056 cast float to bigint", count_code("pulse main() -> int { beam cast(1.5, bigint) return 0 }", "XP2056") == 1)
+    check("XP2056 cast to SIMD", count_code("pulse main() -> int { beam cast(1, f32x4) return 0 }", "XP2056") == 1)
+    check("XP2057 decimal has no such method", count_code("pulse main() -> int { beam 1decimal.foo() return 0 }", "XP2057") == 1)
+    check("XP2058 decimal method arity", count_code("pulse main() -> int { beam 1decimal.quantize() return 0 }", "XP2058") == 1)
+    check("XP2058 SIMD construction arity", count_code("pulse main() -> int { beam f32x4(1.0, 2.0, 3.0) return 0 }", "XP2058") == 1)
+    check("XP2077 extern decimal parameter", count_code("extern \"C\" pulse f(x: decimal) -> int pulse main() -> int { return 0 }", "XP2077") == 1)
+    atom numeric_xil: XilResult = emit_of("pulse main() -> int { atom price: decimal = 19.99 beam price * 3 beam 2bigint.pow(64) atom v = f32x4(1.0, 2.0, 3.0, 4.0) beam v return 0 }")
+    check("xil: extended numeric emitted", numeric_xil.error == "" && str_contains(numeric_xil.code, "_xp_decimal::parse(\"19.99\")") && str_contains(numeric_xil.code, "_xp_bigint") && str_contains(numeric_xil.code, "_xp_f32x4"))
+    atom wrap_xil: XilResult = emit_of("pulse main() -> int { atom a: u8 = 200 beam a + 55 atom x: f32 = 0.1 beam x * 3 return 0 }")
+    check("xil: sized wrap and f32 literal context", wrap_xil.error == "" && str_contains(wrap_xil.code, "static_cast<unsigned char>") && str_contains(wrap_xil.code, "3.0f"))
+
     if failures > 0 {
         beam f"{failures} test(s) failed"
         return 1

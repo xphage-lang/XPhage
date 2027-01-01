@@ -1,0 +1,333 @@
+// xpcompiler_hir_typeck/numeric -- sized and extended
+// numeric typing (stage 0: compiler/xphage_sema/src/
+// numeric_types.cpp, rules in docs/NUMERIC_TYPES.md).
+//
+// The strict types (sized integers, f32, char, decimal,
+// bigint, SIMD lanes) never convert implicitly: a mismatch
+// is XP2050 and `cast(x, T)` converts explicitly. The one
+// legacy exception is int <-> float mixing with no strict
+// type involved, which stage 0 keeps. An unsuffixed literal
+// is flexible: it takes the type its context expects
+// (declaration, parameter, return, field, the other
+// operand) and must fit a sized integer type (XP2051); a
+// float literal cannot carry an integer suffix (XP2054).
+// Bitwise/shift on decimal, float or SIMD lanes is XP2053,
+// an unknown extended method XP2057, a wrong argument
+// count XP2058, an impossible cast XP2056, and an extended
+// type in an extern signature XP2077 (extern.xh, where no
+// extended name has a C ABI layout).
+
+// The suffix of a numeric literal token ("u8" in 0u8, "f32"
+// in 1.5f32, "decimal" in 19.99decimal), "" when unsuffixed.
+pulse tc_literal_suffix(text: str) -> str {
+    // Known suffixes first, longest spelling wins: the
+    // digit backtrack a sized suffix needs (0u8, 1.5f32)
+    // must not eat the literal's own digits in front of a
+    // word suffix (3decimal, 19.99decimal).
+    if str_ends_with(text, "decimal") && text.len() > 7 { return "decimal" }
+    if str_ends_with(text, "bigint") && text.len() > 6 { return "bigint" }
+    if str_ends_with(text, "usize") && text.len() > 5 { return "usize" }
+    if str_ends_with(text, "isize") && text.len() > 5 { return "isize" }
+    if str_ends_with(text, "byte") && text.len() > 4 { return "byte" }
+    shadow sized: Vec<str> = spawn Vec<str> {}
+    sized.push("i16")
+    sized.push("i32")
+    sized.push("i64")
+    sized.push("u16")
+    sized.push("u32")
+    sized.push("u64")
+    sized.push("f32")
+    sized.push("f64")
+    sized.push("i8")
+    sized.push("u8")
+    shadow i: int = 0
+    while i < sized.len() {
+        atom suffix: str = sized.get(i)
+        if str_ends_with(text, suffix) && text.len() > suffix.len() {
+            atom before: int = cast(text.byte_at(text.len() - suffix.len() - 1), int)
+            if before >= 48 && before <= 57 { return suffix }
+            if before == 46 { return suffix }
+            if text.len() > 2 && text.byte_at(0) == 48u8 && (text.byte_at(1) == 120u8 || text.byte_at(1) == 88u8) && tc_hex_value(before) >= 0 { return suffix }
+        }
+        i += 1
+    }
+    if str_ends_with(text, "f") && text.len() > 1 {
+        atom before: int = cast(text.byte_at(text.len() - 2), int)
+        if before >= 48 && before <= 57 { return "f" }
+    }
+    // An unknown word suffix (1foo): report the alpha tail;
+    // no rule below accepts it, as stage 0 rejects it.
+    shadow j: int = text.len()
+    while j > 0 {
+        atom b: int = cast(text.byte_at(j - 1), int)
+        atom is_alpha: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !is_alpha { break }
+        j -= 1
+    }
+    if j == 0 || j == text.len() { return "" }
+    return text.slice(j, text.len())
+}
+
+// The literal's digits with suffix and separators dropped,
+// radix prefix kept ("0xFF", "0b1010", "1000", "19.99").
+pulse tc_literal_body(text: str) -> str {
+    atom suffix: str = tc_literal_suffix(text)
+    shadow body: str = text
+    if suffix != "" { body = text.slice(0, text.len() - suffix.len()) }
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < body.len() {
+        if body.byte_at(i) != 95u8 {
+            out = f"{out}{body.slice(i, i + 1)}"
+        }
+        i += 1
+    }
+    return out
+}
+
+// One hex digit's value, -1 when not a hex digit.
+pulse tc_hex_value(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+// A non-negative decimal integer string times a small
+// factor plus a small addend, exact at any length: the
+// radix conversion below never passes through a machine
+// integer, so a bigint literal past u64 stays exact.
+pulse tc_decimal_mul_add(digits: str, mul: int, add: int) -> str {
+    shadow carry: int = add
+    shadow out: str = ""
+    shadow i: int = digits.len() - 1
+    while i >= 0 {
+        atom cur: int = (cast(digits.byte_at(i), int) - 48) * mul + carry
+        out = f"{cur % 10}{out}"
+        carry = cur / 10
+        i -= 1
+    }
+    while carry > 0 {
+        out = f"{carry % 10}{out}"
+        carry = carry / 10
+    }
+    shadow start: int = 0
+    while start + 1 < out.len() && out.byte_at(start) == 48u8 { start += 1 }
+    return out.slice(start, out.len())
+}
+
+// An integer literal's value as a decimal string, whatever
+// its written radix ("" when the body is not an integer).
+pulse tc_literal_decimal_value(text: str) -> str {
+    atom body: str = tc_literal_body(text)
+    if body.len() > 2 && body.byte_at(0) == 48u8 && (body.byte_at(1) == 120u8 || body.byte_at(1) == 88u8) {
+        shadow out: str = "0"
+        shadow i: int = 2
+        while i < body.len() {
+            atom digit: int = tc_hex_value(cast(body.byte_at(i), int))
+            if digit < 0 { return "" }
+            out = tc_decimal_mul_add(out, 16, digit)
+            i += 1
+        }
+        return out
+    }
+    if body.len() > 2 && body.byte_at(0) == 48u8 && (body.byte_at(1) == 98u8 || body.byte_at(1) == 66u8) {
+        shadow out: str = "0"
+        shadow i: int = 2
+        while i < body.len() {
+            atom b: int = cast(body.byte_at(i), int)
+            if b != 48 && b != 49 { return "" }
+            out = tc_decimal_mul_add(out, 2, b - 48)
+            i += 1
+        }
+        return out
+    }
+    shadow i: int = 0
+    while i < body.len() {
+        atom b: int = cast(body.byte_at(i), int)
+        if b < 48 || b > 57 { return "" }
+        i += 1
+    }
+    shadow start: int = 0
+    while start + 1 < body.len() && body.byte_at(start) == 48u8 { start += 1 }
+    return body.slice(start, body.len())
+}
+
+// Decimal-string comparison: -1, 0 or 1.
+pulse tc_decimal_cmp(a: str, b: str) -> int {
+    if a.len() != b.len() {
+        if a.len() < b.len() { return -1 }
+        return 1
+    }
+    if a == b { return 0 }
+    if a < b { return -1 }
+    return 1
+}
+
+// The largest magnitude an integer literal may have for a
+// type: the unsigned maximum, the signed maximum (one
+// more when negated, for -128i8), and for `int` the legacy
+// u64 maximum (hex literals up to 2^64-1 wrap, as before).
+pulse tc_int_literal_limit(ty: str, negated: bool) -> str {
+    if ty == "u8" || ty == "byte" { return "255" }
+    if ty == "i8" {
+        if negated { return "128" }
+        return "127"
+    }
+    if ty == "u16" { return "65535" }
+    if ty == "i16" {
+        if negated { return "32768" }
+        return "32767"
+    }
+    if ty == "u32" { return "4294967295" }
+    if ty == "i32" {
+        if negated { return "2147483648" }
+        return "2147483647"
+    }
+    if ty == "u64" || ty == "usize" || ty == "int" || ty == "i64" || ty == "isize" {
+        if ty == "u64" || ty == "usize" || ty == "int" {
+            return "18446744073709551615"
+        }
+        if negated { return "9223372036854775808" }
+        return "9223372036854775807"
+    }
+    return ""
+}
+
+// XP2051 when the literal does not fit the sized type its
+// suffix or its context gives it. decimal/bigint literals
+// are exact at any magnitude and never reach here.
+pulse tc_check_int_literal_range(node: ref Node, ty: str, negated: bool, diags: mut_ref Vec<Diag>) -> int {
+    atom limit: str = tc_int_literal_limit(ty, negated)
+    if limit == "" { return 0 }
+    atom value: str = tc_literal_decimal_value(node.text)
+    if value == "" { return 0 }
+    shadow shown: str = value
+    if negated && value != "0" { shown = f"-{value}" }
+    if negated && (ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" || ty == "byte") && value != "0" {
+        diag_emit(diags, "XP2051", f"literal `{shown}` is out of range for type `{ty}`", node.lo, node.hi)
+        return 1
+    }
+    if tc_decimal_cmp(value, limit) > 0 {
+        diag_emit(diags, "XP2051", f"literal `{shown}` is out of range for type `{ty}`", node.lo, node.hi)
+        return 1
+    }
+    return 0
+}
+
+pulse tc_int_literal(ctx: mut_ref TypeCtx, node: ref Node, expected: int, negated: bool, diags: mut_ref Vec<Diag>) -> int {
+    atom suffix: str = tc_literal_suffix(node.text)
+    if suffix == "decimal" || suffix == "bigint" {
+        return infer_con(ctx.infer, suffix)
+    }
+    if ty_is_int_family(suffix) {
+        tc_check_int_literal_range(node, ty_canon_name(suffix), negated, diags)
+        return infer_con(ctx.infer, suffix)
+    }
+    if expected >= 0 {
+        atom head: str = infer_head(ctx.infer, expected)
+        if ty_is_int_family(head) {
+            tc_check_int_literal_range(node, head, negated, diags)
+        }
+    }
+    return infer_new_var(ctx.infer, VAR_INT_LIT)
+}
+
+pulse tc_float_literal(ctx: mut_ref TypeCtx, node: ref Node, diags: mut_ref Vec<Diag>) -> int {
+    atom suffix: str = tc_literal_suffix(node.text)
+    if suffix == "decimal" {
+        return infer_con(ctx.infer, "decimal")
+    }
+    if ty_is_float_family(suffix) {
+        return infer_con(ctx.infer, suffix)
+    }
+    if ty_is_int_family(suffix) || suffix == "bigint" || ty_is_simd_name(suffix) {
+        diag_emit(diags, "XP2054", f"a float literal cannot have the integer suffix `{suffix}`", node.lo, node.hi)
+        return infer_con(ctx.infer, suffix)
+    }
+    return infer_new_var(ctx.infer, VAR_FLOAT_LIT)
+}
+
+// Whether a cast between two known type names is one stage
+// 0 accepts. The char rules and the extended rules are
+// XP2056; an unknown or parameter source stays deferred
+// (the caller filters those before asking).
+pulse tc_cast_allowed(from: str, to: str) -> bool {
+    shadow from_int: bool = ty_is_int_family(from)
+    shadow to_int: bool = ty_is_int_family(to)
+    if to == "char" {
+        return from_int || from == "char"
+    }
+    if from == "char" {
+        return to_int || to == "char"
+    }
+    if ty_is_extended_name(from) || ty_is_extended_name(to) {
+        if from == to { return true }
+        if to == "decimal" {
+            return (ty_is_numeric_name(from) && !ty_is_simd_name(from)) || from == "str"
+        }
+        if to == "bigint" {
+            return from_int || from == "decimal" || from == "str"
+        }
+        if ty_is_simd_name(to) {
+            return false
+        }
+        if from == "decimal" || from == "bigint" {
+            return to_int || ty_is_float_family(to) || to == "str" || to == "decimal" || to == "bigint"
+        }
+        if ty_is_simd_name(from) {
+            return to == "str"
+        }
+        return false
+    }
+    return true
+}
+
+// Extended numeric construction: decimal(x) / bigint(x) /
+// f32x4(lanes...) / f32x4(splat), when the callee names an
+// extended type and no binding shadows it (the caller has
+// checked). Returns the constructed type, or -1 when the
+// callee is not an extended type name. Argument shapes are
+// checked here so a wrong shape is a diagnostic with stage
+// 0's code, never a C++ error: XP2058 arity, XP2050 a lane
+// or construction argument of the wrong type.
+pulse tc_construct_extended(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, arg_nodes: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
+    atom call_node = nodes.get(call_idx)
+    atom callee = nodes.get(call_node.a)
+    atom name: str = callee.text
+    if !ty_is_extended_name(name) { return -1 }
+    if name == "decimal" || name == "bigint" {
+        if arg_nodes.len() != 1 {
+            diag_emit(diags, "XP2058", f"`{name}` construction takes 1 argument, found {arg_nodes.len()}", callee.lo, callee.hi)
+            tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+            return infer_con(ctx.infer, name)
+        }
+        atom arg_ty: int = tc_expr(ctx, nodes, arg_nodes.get(0), -1, diags)
+        atom head: str = infer_head(ctx.infer, arg_ty)
+        shadow ok: bool = head == "" || head == "str" || ty_is_int_family(head)
+        if name == "decimal" && (ty_is_float_family(head) || head == "bigint") {
+            ok = true
+        }
+        if infer_is_var(ctx.infer, arg_ty) || infer_is_unknown(ctx.infer, arg_ty) {
+            ok = true
+        }
+        if !ok {
+            diag_emit(diags, "XP2050", f"mismatched types in `{name}` construction: found `{infer_render(ctx.infer, arg_ty)}`", nodes.get(arg_nodes.get(0)).lo, nodes.get(arg_nodes.get(0)).hi)
+        }
+        return infer_con(ctx.infer, name)
+    }
+    atom lanes: int = ty_simd_lanes(name)
+    if arg_nodes.len() != 1 && arg_nodes.len() != lanes {
+        diag_emit(diags, "XP2058", f"`{name}` construction takes 1 (splat) or {lanes} lane arguments, found {arg_nodes.len()}", callee.lo, callee.hi)
+        tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+        return infer_con(ctx.infer, name)
+    }
+    atom elem_ty: int = infer_con(ctx.infer, ty_simd_elem(name))
+    shadow i: int = 0
+    while i < arg_nodes.len() {
+        atom arg_ty: int = tc_expr(ctx, nodes, arg_nodes.get(i), elem_ty, diags)
+        tc_expect(ctx, elem_ty, arg_ty, nodes.get(arg_nodes.get(i)), "lane argument", false, diags)
+        i += 1
+    }
+    return infer_con(ctx.infer, name)
+}

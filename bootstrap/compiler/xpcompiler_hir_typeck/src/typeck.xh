@@ -97,6 +97,16 @@ pulse tc_expect(ctx: mut_ref TypeCtx, expected: int, actual: int, node: ref Node
     atom expected_text: str = infer_render(ctx.infer, expected)
     atom actual_text: str = infer_render(ctx.infer, actual)
     if infer_unify(ctx.infer, expected, actual) { return true }
+    // Legacy int <-> float mixing with no strict type
+    // involved stays legal, as stage 0 keeps it; a generic
+    // argument disagreeing is still XP2013 below.
+    if !generic {
+        atom eh: str = infer_head(ctx.infer, expected)
+        atom ah: str = infer_head(ctx.infer, actual)
+        if (eh == "int" && ah == "float") || (eh == "float" && ah == "int") {
+            return true
+        }
+    }
     shadow code: str = "XP2065"
     atom expected_head: str = infer_head(ctx.infer, expected)
     atom actual_head: str = infer_head(ctx.infer, actual)
@@ -257,8 +267,13 @@ pulse tc_stmt(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_r
         shadow elem_ty: int = -1
         atom iter_node = nodes.get(node.a)
         if iter_node.kind == ND_BINARY && (iter_node.text == ".." || iter_node.text == "..=") {
-            tc_expr(ctx, nodes, node.a, -1, diags)
-            elem_ty = infer_con(ctx.infer, "int")
+            atom range_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
+            atom range_node = ctx.infer.tys.get(infer_resolve(ctx.infer, range_ty))
+            if range_node.args.len() == 1 {
+                elem_ty = range_node.args.get(0)
+            } else {
+                elem_ty = infer_con(ctx.infer, "int")
+            }
         } else {
             atom iter_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
             atom resolved: int = infer_resolve(ctx.infer, iter_ty)
