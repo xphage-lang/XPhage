@@ -27,11 +27,17 @@ pulse mirdf_collect_uses(nodes: ref Vec<Node>, idx: int, uses: mut_ref Vec<str>)
     // out (a parameter shadowing a local over-approximates,
     // which is safe for liveness).
     if node.kind == ND_FOR {
-        // Header condition of a range loop: reads the loop
-        // variable and the range end.
-        if !vec_contains(uses, node.text) { uses.push(node.text) }
-        if node.a >= 0 && nodes.get(node.a).kind == ND_BINARY {
+        // Header condition: a range loop reads the loop
+        // variable and the range end; an iterable loop reads
+        // its iterable and index temps.
+        if node.a >= 0 && nodes.get(node.a).kind == ND_BINARY && (nodes.get(node.a).text == ".." || nodes.get(node.a).text == "..=") {
+            if !vec_contains(uses, node.text) { uses.push(node.text) }
             mirdf_collect_uses(nodes, nodes.get(node.a).b, uses)
+        } else {
+            atom iter_temp: str = f"_xp_for_iter_{idx}"
+            atom idx_temp: str = f"_xp_for_idx_{idx}"
+            if !vec_contains(uses, iter_temp) { uses.push(iter_temp) }
+            if !vec_contains(uses, idx_temp) { uses.push(idx_temp) }
         }
         return uses.len()
     }
@@ -171,11 +177,24 @@ pulse mir_dataflow(nodes: ref Vec<Node>, body: ref MirBody) -> MirDataflow {
                     atom ti: int = mirdf_local_index(body, b.owner, stmt.op)
                     if ti >= 0 { next_live.set(ti, 1) }
                 }
+                if stmt.kind == "for_elem" {
+                    // for_elem defines the loop variable and
+                    // reads the iterable + index temps; its
+                    // expr is the ND_FOR node, not a value read
+                    // (the iterable was evaluated in the init
+                    // block, once).
+                    atom di: int = mirdf_local_index(body, b.owner, stmt.dest)
+                    if di >= 0 { next_live.set(di, 0) }
+                    atom ti: int = mirdf_local_index(body, b.owner, stmt.op)
+                    if ti >= 0 { next_live.set(ti, 1) }
+                    atom ii: int = mirdf_local_index(body, b.owner, f"_xp_for_idx_{stmt.expr}")
+                    if ii >= 0 { next_live.set(ii, 1) }
+                }
                 if stmt.dest != "" && stmt.op == "=" {
                     atom di: int = mirdf_local_index(body, b.owner, stmt.dest)
                     if di >= 0 { next_live.set(di, 0) }
                 }
-                if stmt.expr >= 0 && stmt.kind != "bind" {
+                if stmt.expr >= 0 && stmt.kind != "bind" && stmt.kind != "for_elem" {
                     shadow uses: Vec<str> = spawn Vec<str> {}
                     mirdf_collect_uses(nodes, stmt.expr, uses)
                     shadow ui: int = 0
@@ -185,7 +204,7 @@ pulse mir_dataflow(nodes: ref Vec<Node>, body: ref MirBody) -> MirDataflow {
                         ui += 1
                     }
                 }
-                if stmt.dest != "" && stmt.op != "=" {
+                if stmt.dest != "" && stmt.op != "=" && stmt.kind != "bind" && stmt.kind != "for_elem" {
                     atom di: int = mirdf_local_index(body, b.owner, stmt.dest)
                     if di >= 0 { next_live.set(di, 1) }
                 }

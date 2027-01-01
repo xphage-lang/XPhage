@@ -250,6 +250,30 @@ pulse main() -> int {
     check("xil: probe tag test + binding emitted", str_contains(fe_xil.code, ".xp_tag == Lookup::XpTag::Found") && str_contains(fe_xil.code, "v = std::get<0>("))
     check("xil: multi-field payload binding emitted", str_contains(fe_xil.code, "std::tuple<long long, std::string>") && str_contains(fe_xil.code, "y = std::get<1>(std::get<0>("))
 
+    // Codegen Vec<T>: container type, methods with the panic
+    // contract, index assignment, for-in temps, f-string
+    // method interpolation in the emitted C++.
+    shadow vec_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow vec_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow vec_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow vec_body: MirBody = spawn MirBody {}
+    shadow vec_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom vec_src: str = "pulse main() -> int { shadow v: Vec<int> = spawn Vec<int> {} v.push(3) v.push(4) v[0] = 9 shadow total: int = 0 for x in v { total += x } beam f\"{v.get(1)} {total}\" beam v.pop() return 0 }"
+    atom vec_summary: CompileSummary = run_compiler(vec_src, vec_toks, vec_nodes, vec_hir, vec_body, vec_diags)
+    atom vec_xil: XilResult = xil_emit_module(vec_nodes, vec_summary.module, vec_body)
+    check("xil: vec container emitted", vec_xil.error == "" && str_contains(vec_xil.code, "std::vector<long long> v"))
+    check("xil: vec push/pop emitted", str_contains(vec_xil.code, "_xp_v.push_back(3)") && str_contains(vec_xil.code, "Vec.pop: empty Vec"))
+    check("xil: vec get panic contract emitted", str_contains(vec_xil.code, "Vec.get: index out of range") && str_contains(vec_xil.code, "std::exit(101)"))
+    check("xil: vec index assignment emitted", str_contains(vec_xil.code, "Vec.set: index out of range"))
+    check("xil: vec for-in emitted", str_contains(vec_xil.code, "_xp_for_iter_") && str_contains(vec_xil.code, "_xp_for_idx_"))
+    shadow map_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow map_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow map_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow map_body: MirBody = spawn MirBody {}
+    shadow map_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom map_summary: CompileSummary = run_compiler("pulse main() -> int { shadow m: Map<str, int> = spawn Map<str, int> {} return 0 }", map_toks, map_nodes, map_hir, map_body, map_diags)
+    check("xil: map still fails loudly", xil_emit_module(map_nodes, map_summary.module, map_body).error != "")
+
     // Incremental cache: key depends on source+path+links,
     // records round-trip, stale keys never replay.
     shadow no_libs: Vec<str> = spawn Vec<str> {}

@@ -16,9 +16,14 @@
 // enums (tagged union mirroring stage 0's shape: XpTag tag +
 // std::variant payload + make_<Variant> constructors) and
 // probe/diverge (enum patterns with payload bindings,
-// literal/wildcard patterns). Anything else (generic
-// forge/enum/pulse, nexus/impl, closures, containers, ~link,
-// methods other than len, tuple/list spawn) fails loudly with
+// literal/wildcard patterns) and Vec<T> containers (spawn,
+// push/get/at/set/pop/first/last/remove_at/len/size/is_empty/
+// clear/reserve, indexing and index assignment, for-in
+// iteration, Vec fields/payloads/parameters/returns, nested
+// Vecs -- stage 0's bounds/empty panic contract and messages
+// exactly). Anything else (generic forge/enum/pulse,
+// nexus/impl, closures, Map/Set, ~link, other methods,
+// tuple/list spawn) fails loudly with
 // the construct named -- never a silent wrong binary.
 // Coverage grows phase by phase toward stage-0 parity; see
 // bootstrap/PARITY.md.
@@ -35,6 +40,17 @@ forge XilCtx {
     sig_rets: Vec<str>
     // ND_FORGE / ND_ENUM declaration node indices, source order.
     type_decls: Vec<int>
+}
+
+// Element type of a Vec<T> type text ("" when not a Vec).
+// Nested Vecs keep their inner text whole: Vec<Vec<int>>
+// yields "Vec<int>".
+pulse xil_vec_elem(ty: str) -> str {
+    atom bare: str = xil_bare_type(ty)
+    if str_starts_with(bare, "Vec<") && str_ends_with(bare, ">") {
+        return str_trim(bare.slice(4, bare.len() - 1))
+    }
+    return ""
 }
 
 pulse xil_cpp_type(ty: str) -> str {
@@ -61,6 +77,10 @@ pulse xil_cpp_type(ty: str) -> str {
     }
     if str_starts_with(ty, "own ") {
         return xil_cpp_type(ty.slice(4, ty.len()))
+    }
+    atom elem: str = xil_vec_elem(ty)
+    if elem != "" {
+        return f"std::vector<{xil_cpp_type(elem)}>"
     }
     return ty
 }
@@ -97,10 +117,11 @@ pulse xil_bare_type(ty: str) -> str {
     return ty
 }
 
-// Types this backend can emit today. Anything else (Vec/Map/Set,
-// generic instantiations, tuple/pulse types, names from a
-// ~link-ed module) is a loud error at the use site, never an
-// invalid C++ type leaked to the C++ compiler.
+// Types this backend can emit today. Anything else (Map/Set,
+// other generic instantiations, tuple/pulse types, names from
+// a ~link-ed module) is a loud error at the use site, never an
+// invalid C++ type leaked to the C++ compiler. Vec<T> is
+// supported exactly when T is, recursively.
 pulse xil_type_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool {
     atom bare: str = xil_bare_type(ty)
     if bare == "int" || bare == "float" || bare == "double" || bare == "f64" || bare == "f32" { return true }
@@ -108,6 +129,8 @@ pulse xil_type_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool
     if bare == "u8" || bare == "i8" || bare == "u16" || bare == "i16" { return true }
     if bare == "u32" || bare == "i32" || bare == "u64" || bare == "i64" { return true }
     if bare == "usize" || bare == "isize" { return true }
+    atom elem: str = xil_vec_elem(bare)
+    if elem != "" { return xil_type_supported(ctx, nodes, elem) }
     return xil_find_type(ctx, nodes, bare) >= 0
 }
 
@@ -210,6 +233,7 @@ pulse xil_default(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> str {
     if xil_find_type(ctx, nodes, xil_bare_type(ty)) >= 0 {
         return f"{xil_bare_type(ty)}" + "{}"
     }
+    if xil_vec_elem(ty) != "" { return "{}" }
     atom cpp: str = xil_cpp_type(ty)
     if cpp == "std::string" { return "\"\"" }
     if cpp == "bool" { return "false" }
@@ -237,7 +261,11 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
     if node.kind == ND_IDENT {
         atom local: str = mir_local_ty(body, ctx.owner, node.text)
         if local != "" { return local }
-        return mir_local_ty(body, "", node.text)
+        atom global_ty: str = mir_local_ty(body, "", node.text)
+        if global_ty != "" { return global_ty }
+        // Inferred binding (atom v = make(), probe payload,
+        // loop variable): type from its defining statement.
+        return xil_binding_type(ctx, nodes, body, node.text, "")
     }
     if node.kind == ND_BINARY {
         if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "&&" || node.text == "||" {
@@ -273,11 +301,28 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
         }
         return "int"
     }
+    if node.kind == ND_INDEX && node.a >= 0 {
+        atom elem: str = xil_vec_elem(xil_expr_type(ctx, nodes, body, node.a))
+        if elem != "" { return elem }
+        return "int"
+    }
     if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
-        if nodes.get(node.a).text == "len" { return "int" }
         atom callee = nodes.get(node.a)
+        if callee.text == "len" || callee.text == "size" { return "int" }
         if callee.a >= 0 && nodes.get(callee.a).kind == ND_IDENT && xil_is_enum(ctx, nodes, nodes.get(callee.a).text) {
             return nodes.get(callee.a).text
+        }
+        // Vec<T> builtin methods (the tc_builtin_method table):
+        // element-returning, int, bool and void shapes.
+        if callee.a >= 0 {
+            atom elem: str = xil_vec_elem(xil_expr_type(ctx, nodes, body, callee.a))
+            if elem != "" {
+                if callee.text == "get" || callee.text == "at" || callee.text == "set" { return elem }
+                if callee.text == "pop" || callee.text == "first" || callee.text == "last" { return elem }
+                if callee.text == "remove_at" { return elem }
+                if callee.text == "is_empty" { return "bool" }
+                if callee.text == "push" || callee.text == "clear" || callee.text == "reserve" { return "void" }
+            }
         }
     }
     return "int"
@@ -298,23 +343,36 @@ pulse xil_bind_type(ctx: ref XilCtx, nodes: ref Vec<Node>, stmt: MirStmt) -> str
 // type when written, else the type of the let/probe/bind
 // statement that defines it.
 pulse xil_binding_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, name: str, declared: str) -> str {
-    if declared != "" { return declared }
+    // A binding owns its value: an inferred type that names a
+    // borrowed place (ref Vec<int> parameter iterated into a
+    // temp) declares as the bare value type, never a reference
+    // local that goto/assignment would break.
+    if declared != "" { return xil_bare_type(declared) }
     shadow si: int = 0
     while si < body.stmts.len() {
         atom stmt = body.stmts.get(si)
+        if stmt.dest == name && stmt.kind == "for_elem" {
+            // Loop variable: element type of the iterable temp.
+            atom iter_ty: str = xil_binding_type(ctx, nodes, body, stmt.op, mir_local_ty(body, ctx.owner, stmt.op))
+            atom elem: str = xil_vec_elem(iter_ty)
+            if elem != "" { return elem }
+        }
         if stmt.dest == name && stmt.kind == "bind" {
             atom ty: str = xil_bind_type(ctx, nodes, stmt)
             if ty != "" { return ty }
         }
         if stmt.dest == name && (stmt.kind == "let" || stmt.kind == "probe") && stmt.expr >= 0 {
-            return xil_expr_type(ctx, nodes, body, stmt.expr)
+            if nodes.get(stmt.expr).kind == ND_IDENT && nodes.get(stmt.expr).text == name {
+                return "int"
+            }
+            return xil_bare_type(xil_expr_type(ctx, nodes, body, stmt.expr))
         }
         si += 1
     }
     return "int"
 }
 
-pulse xil_string_literal(ctx: mut_ref XilCtx, text: str) -> str {
+pulse xil_string_literal(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, text: str) -> str {
     // Plain "..." stays a C++ string literal verbatim.
     if !str_starts_with(text, "f\"") {
         return f"std::string({text})"
@@ -322,9 +380,12 @@ pulse xil_string_literal(ctx: mut_ref XilCtx, text: str) -> str {
     // f"...{expr}..." -> sequential appends in a lambda, so
     // interpolations evaluate left to right exactly as stage 0
     // evaluates them (a `+` chain would leave the order of
-    // side-effecting interpolations to the C++ compiler). The
-    // interpolated source is an expression in the same surface
-    // syntax C++ shares for idents/calls/arithmetic/fields.
+    // side-effecting interpolations to the C++ compiler). Each
+    // interpolated expression is lexed/parsed with xpcompiler's
+    // own front end (appended to a copy of the arena, so type
+    // declaration indices stay valid) and emitted through
+    // xil_expr -- verbatim source would leak XPhage-only syntax
+    // (Vec methods, spawn) into the C++.
     atom inner: str = text.slice(2, text.len() - 1)
     shadow out: str = "([&]() -> std::string { std::string _xp_s; "
     shadow i: int = 0
@@ -342,7 +403,17 @@ pulse xil_string_literal(ctx: mut_ref XilCtx, text: str) -> str {
                 j += 1
             }
             atom expr_src: str = inner.slice(i + 1, j - 1)
-            out = f"{out}_xp_s += xp_str({expr_src}); "
+            shadow arena: Vec<Node> = nodes
+            shadow toks: Vec<Token> = spawn Vec<Token> {}
+            shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+            lex(expr_src, toks, diags)
+            shadow parser: Parser = spawn Parser { pos: 0 }
+            atom expr_idx: int = p_parse_expr(parser, toks, arena, diags, 0)
+            if diags.len() > 0 || expr_idx < 0 {
+                ctx.error = "f-string interpolation " + expr_src
+                return "\"\""
+            }
+            out = f"{out}_xp_s += xp_str({xil_expr(ctx, arena, body, expr_idx)}); "
             i = j
             lit_start = j
         } else {
@@ -354,6 +425,69 @@ pulse xil_string_literal(ctx: mut_ref XilCtx, text: str) -> str {
     }
     out = f"{out}return _xp_s; " + "}())"
     return out
+}
+
+// Argument list of a call node, emitted left to right.
+pulse xil_args(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, first: int) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    shadow arg: int = first
+    while arg >= 0 {
+        out.push(xil_expr(ctx, nodes, body, arg))
+        arg = nodes.get(arg).c
+    }
+    return out
+}
+
+// Vec<T> builtin method call. The receiver is bound once
+// (auto&&) inside a lambda so a temporary receiver
+// (make().get(0), nested.get(0).get(1)) is evaluated exactly
+// once and mutations land on the real place for ident/field
+// receivers. Bounds/empty behaviour is stage 0's contract on
+// every backend: panic with the exact message, exit 101 --
+// never an out-of-range abort, never a silent default. The
+// (long long) index cast keeps a negative index negative
+// instead of wrapping it to a huge size_t.
+pulse xil_vec_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    atom method: str = callee.text
+    atom recv: str = xil_expr(ctx, nodes, body, callee.a)
+    atom args: Vec<str> = xil_args(ctx, nodes, body, node.b)
+    atom bind: str = f"auto&& _xp_v = {recv}; "
+    if method == "push" && args.len() == 1 {
+        return "([&]{ " + f"{bind}_xp_v.push_back({args.get(0)}); " + "}())"
+    }
+    if (method == "get" || method == "at") && args.len() == 1 {
+        return "([&]{ " + f"{bind}auto _xp_i = (long long)({args.get(0)}); if (_xp_i < 0 || _xp_i >= (long long)_xp_v.size()) xp_panic(\"Vec.get: index out of range\"); return _xp_v[(size_t)_xp_i]; " + "}())"
+    }
+    if method == "set" && args.len() == 2 {
+        return "([&]{ " + f"{bind}auto _xp_i = (long long)({args.get(0)}); if (_xp_i < 0 || _xp_i >= (long long)_xp_v.size()) xp_panic(\"Vec.set: index out of range\"); auto _xp_pv = {args.get(1)}; _xp_v[(size_t)_xp_i] = _xp_pv; return _xp_pv; " + "}())"
+    }
+    if method == "pop" && args.len() == 0 {
+        return "([&]{ " + f"{bind}if (_xp_v.empty()) xp_panic(\"Vec.pop: empty Vec\"); auto _xp_pv = _xp_v.back(); _xp_v.pop_back(); return _xp_pv; " + "}())"
+    }
+    if method == "first" && args.len() == 0 {
+        return "([&]{ " + f"{bind}if (_xp_v.empty()) xp_panic(\"Vec.first: empty Vec\"); return _xp_v.front(); " + "}())"
+    }
+    if method == "last" && args.len() == 0 {
+        return "([&]{ " + f"{bind}if (_xp_v.empty()) xp_panic(\"Vec.last: empty Vec\"); return _xp_v.back(); " + "}())"
+    }
+    if method == "remove_at" && args.len() == 1 {
+        return "([&]{ " + f"{bind}auto _xp_i = (long long)({args.get(0)}); if (_xp_i < 0 || _xp_i >= (long long)_xp_v.size()) xp_panic(\"Vec.remove_at: index out of range\"); auto _xp_pv = _xp_v[(size_t)_xp_i]; _xp_v.erase(_xp_v.begin() + _xp_i); return _xp_pv; " + "}())"
+    }
+    if method == "clear" && args.len() == 0 {
+        return "([&]{ " + f"{bind}_xp_v.clear(); " + "}())"
+    }
+    if method == "reserve" && args.len() == 1 {
+        // Capacity only, never length; a non-positive request
+        // is a no-op (never a huge size_t wrap).
+        return "([&]{ " + f"{bind}auto _xp_n = (long long)({args.get(0)}); if (_xp_n > 0) _xp_v.reserve((size_t)_xp_n); " + "}())"
+    }
+    if method == "is_empty" && args.len() == 0 {
+        return "([&]{ " + f"{bind}return _xp_v.empty(); " + "}())"
+    }
+    ctx.error = f"Vec method {method}"
+    return "0"
 }
 
 pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
@@ -380,7 +514,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         return node.text
     }
     if node.kind == ND_STR {
-        return xil_string_literal(ctx, node.text)
+        return xil_string_literal(ctx, nodes, body, node.text)
     }
     if node.kind == ND_IDENT {
         return node.text
@@ -420,6 +554,14 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         return xil_spawn_expr(ctx, nodes, body, idx)
     }
     if node.kind == ND_INDEX {
+        // Vec indexing is Vec.get: bounds-checked, stage 0's
+        // panic contract. Other indexables (str) keep the
+        // direct subscript they had.
+        if xil_vec_elem(xil_expr_type(ctx, nodes, body, node.a)) != "" {
+            atom recv: str = xil_expr(ctx, nodes, body, node.a)
+            atom index: str = xil_expr(ctx, nodes, body, node.b)
+            return "([&]{ " + f"auto&& _xp_v = {recv}; auto _xp_i = (long long)({index}); if (_xp_i < 0 || _xp_i >= (long long)_xp_v.size()) xp_panic(\"Vec.get: index out of range\"); return _xp_v[(size_t)_xp_i]; " + "}())"
+        }
         atom base: str = xil_expr(ctx, nodes, body, node.a)
         atom index: str = xil_expr(ctx, nodes, body, node.b)
         return f"{base}[{index}]"
@@ -444,12 +586,19 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             }
             return f"{out})"
         }
-        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).text == "len" {
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && (nodes.get(node.a).text == "len" || nodes.get(node.a).text == "size") {
             atom base: str = xil_expr(ctx, nodes, body, nodes.get(node.a).a)
             return f"((long long)({base}).size())"
         }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_vec_elem(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) != "" {
+            return xil_vec_method(ctx, nodes, body, idx)
+        }
         if node.a < 0 || nodes.get(node.a).kind != ND_IDENT {
-            ctx.error = "method call"
+            shadow what: str = "method call"
+            if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
+                what = f"method call {nodes.get(node.a).text}"
+            }
+            ctx.error = what
             return "0"
         }
         shadow out: str = f"{nodes.get(node.a).text}("
@@ -480,6 +629,15 @@ pulse xil_spawn_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     if node.text == "[]" {
         ctx.error = "list literal spawn"
         return "0"
+    }
+    atom vec_elem: str = xil_vec_elem(node.text)
+    if vec_elem != "" {
+        xil_check_type(ctx, nodes, node.text)
+        if node.a >= 0 {
+            ctx.error = f"Vec spawn with fields {node.text}"
+            return "0"
+        }
+        return f"{xil_cpp_type(node.text)}()"
     }
     if str_contains(node.text, "<") {
         ctx.error = f"container/generic spawn {node.text}"
@@ -577,6 +735,29 @@ pulse xil_probe_test(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, arm: int, temp: 
     return f"({temp} == std::string(\"{pattern}\"))"
 }
 
+// Assignment target place: ident, field chain, or Vec index
+// (bounds-checked reference, Vec.set's panic contract -- an
+// index assignment is a set). Anything else fails loudly.
+pulse xil_lvalue(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    if idx < 0 {
+        ctx.error = "assignment target"
+        return "0"
+    }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT { return node.text }
+    if node.kind == ND_FIELD {
+        atom base: str = xil_lvalue(ctx, nodes, body, node.a)
+        return f"{base}.{node.text}"
+    }
+    if node.kind == ND_INDEX && xil_vec_elem(xil_expr_type(ctx, nodes, body, node.a)) != "" {
+        atom recv: str = xil_expr(ctx, nodes, body, node.a)
+        atom index: str = xil_expr(ctx, nodes, body, node.b)
+        return "([&]() -> auto& { " + f"auto&& _xp_v = {recv}; auto _xp_i = (long long)({index}); if (_xp_i < 0 || _xp_i >= (long long)_xp_v.size()) xp_panic(\"Vec.set: index out of range\"); return _xp_v[(size_t)_xp_i]; " + "}())"
+    }
+    ctx.error = f"assignment target kind {ast_kind_name(node.kind)}"
+    return "0"
+}
+
 pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stmt: MirStmt) -> str {
     if stmt.kind == "probe" {
         // Scrutinee evaluated once into its temp local.
@@ -589,11 +770,19 @@ pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stm
         if stmt.expr < 0 { return "" }
         return f"    {stmt.dest} = {xil_expr(ctx, nodes, body, stmt.expr)};\n"
     }
+    if stmt.kind == "let_zero" {
+        return f"    {stmt.dest} = 0;\n"
+    }
+    if stmt.kind == "for_elem" {
+        // Loop variable takes the next element by value (copy),
+        // as stage 0 iterates.
+        return f"    {stmt.dest} = {stmt.op}[(size_t)_xp_for_idx_{stmt.expr}];\n"
+    }
     if stmt.kind == "assign" {
         shadow value: str = "1"
         if stmt.expr >= 0 { value = xil_expr(ctx, nodes, body, stmt.expr) }
         shadow dest: str = stmt.dest
-        if dest == "" { dest = xil_expr(ctx, nodes, body, stmt.target) }
+        if dest == "" { dest = xil_lvalue(ctx, nodes, body, stmt.target) }
         return f"    {dest} {stmt.op} {value};\n"
     }
     if stmt.kind == "beam" {
@@ -661,13 +850,26 @@ pulse xil_emit_pulse(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
                     cond = xil_probe_test(ctx, nodes, b.cond, b.aux)
                 } else { if b.cond >= 0 && nodes.get(b.cond).kind == ND_FOR {
                     atom loop = nodes.get(b.cond)
-                    shadow op: str = "<"
-                    shadow hi: str = "0"
-                    if loop.a >= 0 && nodes.get(loop.a).kind == ND_BINARY {
+                    if loop.a >= 0 && nodes.get(loop.a).kind == ND_BINARY && (nodes.get(loop.a).text == ".." || nodes.get(loop.a).text == "..=") {
+                        shadow op: str = "<"
                         if nodes.get(loop.a).text == "..=" { op = "<=" }
-                        hi = xil_expr(ctx, nodes, body, nodes.get(loop.a).b)
+                        atom hi: str = xil_expr(ctx, nodes, body, nodes.get(loop.a).b)
+                        cond = f"({loop.text} {op} {hi})"
+                    } else {
+                        // for-in over a Vec: index temp against
+                        // the iterable temp's length. Mutation
+                        // during iteration is XP3008-rejected
+                        // before codegen, so the live length is
+                        // the stage-0 semantics.
+                        atom iter_name: str = f"_xp_for_iter_{b.cond}"
+                        atom iter_ty: str = xil_binding_type(ctx, nodes, body, iter_name, mir_local_ty(body, pulse_name, iter_name))
+                        if xil_vec_elem(iter_ty) == "" {
+                            ctx.error = f"for-in over {iter_ty}"
+                            cond = "false"
+                        } else {
+                            cond = f"(_xp_for_idx_{b.cond} < (long long){iter_name}.size())"
+                        }
                     }
-                    cond = f"({loop.text} {op} {hi})"
                 } else {
                     cond = xil_expr(ctx, nodes, body, b.cond)
                 } }
@@ -859,7 +1061,10 @@ pulse xil_type_ready(ctx: ref XilCtx, nodes: ref Vec<Node>, decl: int, emitted: 
         }
         shadow di: int = 0
         while di < deps.len() {
-            atom dep: str = xil_bare_type(deps.get(di))
+            // Unwrap Vec<...> layers: a Vec<Forge> field needs
+            // Forge complete before the enclosing definition.
+            shadow dep: str = xil_bare_type(deps.get(di))
+            while xil_vec_elem(dep) != "" { dep = xil_vec_elem(dep) }
             if xil_find_type(ctx, nodes, dep) >= 0 && !vec_contains(emitted, dep) {
                 return false
             }
@@ -941,7 +1146,8 @@ pulse xil_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> X
         } } } }
         item = node.c
     }
-    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <iostream>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <variant>\n\n"
+    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <cstdlib>\n#include <iostream>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <variant>\n#include <vector>\n\n"
+    code = f"{code}[[noreturn]] static void xp_panic(const std::string& msg) " + "{ std::cerr << \"panic: \" << msg << std::endl; std::exit(101); }\n\n"
     code = f"{code}static std::string xp_str(const std::string& v) " + "{ return v; }\n"
     code = f"{code}static std::string xp_str(bool v) " + "{ return v ? \"true\" : \"false\"; }\n"
     code = f"{code}static std::string xp_str(char v) " + "{ return std::string(1, v); }\n"

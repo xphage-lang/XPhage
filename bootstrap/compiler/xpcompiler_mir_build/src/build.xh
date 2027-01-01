@@ -140,13 +140,32 @@ pulse mirb_stmt(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, idx: int) -> int
         // variable is a local initialised from lo; the header
         // branch condition is this ND_FOR node (codegen renders
         // i < hi / i <= hi from it, as stage 0 does).
-        mir_add_local(ctx.body, node.text, "int", ctx.owner, 0)
-        atom init_block: int = mirb_ensure_block(ctx)
-        shadow init_expr: int = -1
-        if node.a >= 0 && nodes.get(node.a).kind == ND_BINARY {
-            init_expr = nodes.get(node.a).a
+        // Iterable form: for x in vec. The iterable is
+        // evaluated once into a temp (named by AST index, so
+        // nested loops never collide), an index temp walks it,
+        // and the body block first binds the loop variable from
+        // the temp (for_elem) -- mutation during iteration is
+        // XP3008-rejected in borrowck, so no snapshot is taken.
+        shadow is_range: int = 0
+        if node.a >= 0 && nodes.get(node.a).kind == ND_BINARY && (nodes.get(node.a).text == ".." || nodes.get(node.a).text == "..=") {
+            is_range = 1
         }
-        mir_emit(ctx.body, init_block, "let", node.text, "=", init_expr, node.lo)
+        atom iter_temp: str = f"_xp_for_iter_{idx}"
+        atom idx_temp: str = f"_xp_for_idx_{idx}"
+        if is_range == 1 {
+            mir_add_local(ctx.body, node.text, "int", ctx.owner, 0)
+        } else {
+            mir_add_local(ctx.body, iter_temp, "", ctx.owner, 0)
+            mir_add_local(ctx.body, idx_temp, "int", ctx.owner, 0)
+            mir_add_local(ctx.body, node.text, "", ctx.owner, 0)
+        }
+        atom init_block: int = mirb_ensure_block(ctx)
+        if is_range == 1 {
+            mir_emit(ctx.body, init_block, "let", node.text, "=", nodes.get(node.a).a, node.lo)
+        } else {
+            mir_emit(ctx.body, init_block, "let", iter_temp, "=", node.a, node.lo)
+            mir_emit(ctx.body, init_block, "let_zero", idx_temp, "=", -1, node.lo)
+        }
         atom header: int = mir_new_block(ctx.body, ctx.owner)
         atom body_block: int = mir_new_block(ctx.body, ctx.owner)
         atom incr_block: int = mir_new_block(ctx.body, ctx.owner)
@@ -154,6 +173,9 @@ pulse mirb_stmt(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, idx: int) -> int
         mirb_goto(ctx, header)
         mir_terminate(ctx.body, header, "branch", body_block, exit_block, idx)
         ctx.current = body_block
+        if is_range == 0 {
+            mir_emit(ctx.body, body_block, "for_elem", node.text, iter_temp, idx, node.lo)
+        }
         ctx.break_to.push(exit_block)
         ctx.continue_to.push(incr_block)
         mirb_block_stmts(ctx, nodes, node.b)
@@ -161,7 +183,11 @@ pulse mirb_stmt(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, idx: int) -> int
         ctx.continue_to.pop()
         if ctx.current >= 0 { mirb_goto(ctx, incr_block) }
         ctx.current = incr_block
-        mir_emit(ctx.body, incr_block, "assign", node.text, "+=", -1, node.lo)
+        if is_range == 1 {
+            mir_emit(ctx.body, incr_block, "assign", node.text, "+=", -1, node.lo)
+        } else {
+            mir_emit(ctx.body, incr_block, "assign", idx_temp, "+=", -1, node.lo)
+        }
         mirb_goto(ctx, header)
         ctx.current = exit_block
         return ctx.current

@@ -12,17 +12,19 @@
 // arena until a later phase lowers it to operands.
 
 forge MirStmt {
-    // let | assign | expr | beam | probe | bind
+    // let | assign | expr | beam | probe | bind | let_zero | for_elem
     kind: str = ""
     // Binding written by let/assign/probe/bind ("" otherwise).
     // probe writes the scrutinee temp, bind writes one payload
     // binding of a diverge arm.
     dest: str = ""
     // Assignment operator for assign ("=", "+=", ...). For bind,
-    // the probe scrutinee temp the payload is read from.
+    // the probe scrutinee temp the payload is read from; for
+    // for_elem, the iterable temp the element is read from.
     op: str = ""
     // AST index of the value/operand expression, -1 if none.
-    // For bind, the ND_DIVERGE arm whose payload is bound.
+    // For bind, the ND_DIVERGE arm whose payload is bound; for
+    // for_elem, the ND_FOR node (its index names the temps).
     expr: int = -1
     // AST index of an assignment target place, -1 if dest names it.
     // For bind, the payload field index within the variant.

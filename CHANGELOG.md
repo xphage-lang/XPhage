@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) XIL code generation now
+  covers `Vec<T>` containers: spawn, the builtin method set
+  (push/get/at/set/pop/first/last/remove_at/len/size/
+  is_empty/clear/reserve), bounds-checked indexing and index
+  assignment, for-in iteration, Vec forge fields, enum
+  payloads, borrowed/value parameters and returns, and
+  nested Vecs, with stage 0's exact bounds/empty panic
+  messages and exit code. F-string interpolations are now
+  parsed and emitted as expressions, so method calls
+  interpolate correctly. Map/Set, generics, closures and
+  `~link` bodies still fail loudly by name in `--emit=xil`.
+
 - Stdlib `proptest` module (31st module): property-based
   testing in XPhage source over `math`'s explicit-state
   splitmix64 `Rng` -- seeded generators (int/bool/float/
