@@ -26,6 +26,17 @@ of the release notes, not an afterthought.
 ### Added
 
 - xpcompiler (bootstrap compiler) XIL codegen now compiles
+  nexus/impl methods: impl methods and inherited nexus
+  default methods desugar to pulses with an explicit
+  receiver (`mut_ref self` when the body mutates through
+  `self`, so the mutation is visible to the caller exactly
+  as the main compiler; `ref self` otherwise), associated
+  functions take no receiver, generic impls specialise per
+  receiver type, and nexus-bound dispatch resolves per
+  specialization. Realm declarations and `~link` codegen
+  still fail loudly by name; xpcompiler is not yet
+  self-hosting.
+- xpcompiler (bootstrap compiler) XIL codegen now compiles
   generic forge/enum/pulse declarations: a new
   `xpcompiler_monomorphize` module specialises them
   demand-driven (one concrete copy per set of type
@@ -33,7 +44,7 @@ of the release notes, not an afterthought.
   inferring type arguments from explicit arguments, call
   arguments and expected types, including nested generics,
   generic containers, generic calls in f-strings and probe
-  scrutinees. Nexus/impl and `~link` codegen still fails
+  scrutinees. `~link` codegen still fails
   loudly by name; xpcompiler is not yet self-hosting.
 - xpcompiler (bootstrap compiler) XIL codegen now compiles
   closures: `pulse(...) -> ...` types, lambda literals with

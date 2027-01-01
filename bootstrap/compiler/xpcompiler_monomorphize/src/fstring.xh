@@ -6,10 +6,22 @@
 // Interpolations without generic uses keep their original
 // text untouched.
 
-pulse mono_expr_has_generic(ctx: ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> bool {
+pulse mono_expr_has_generic(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> bool {
     if idx < 0 || idx >= nodes.len() { return false }
     atom node = nodes.get(idx)
     if node.kind == ND_CALL && node.generics != "" { return true }
+    // A user method/associated call must desugar here too:
+    // rendered back as the plain pulse call codegen emits.
+    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
+        atom callee = nodes.get(node.a)
+        if callee.assoc == 1 { return true }
+        if callee.a >= 0 {
+            atom recv_ty: str = mono_expr_type(ctx, nodes, callee.a, "")
+            if recv_ty != "" && mono_method_ret_type(ctx, recv_ty, callee.text, 0) != "" {
+                return true
+            }
+        }
+    }
     if node.kind == ND_SPAWN && node.text != "()" && node.text != "[]" {
         atom base: str = mono_type_base(node.text)
         if base != "" && mono_find_generic(ctx, base, 0) >= 0 { return true }
@@ -72,6 +84,10 @@ pulse mono_render_expr(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> 
         return f"({node.text}{mono_render_expr(ctx, nodes, node.a)})"
     }
     if node.kind == ND_FIELD {
+        if node.assoc == 1 {
+            mono_fail(ctx, f"associated access {node.text} in f-string interpolation")
+            return "0"
+        }
         return f"{mono_render_expr(ctx, nodes, node.a)}.{node.text}"
     }
     if node.kind == ND_INDEX {

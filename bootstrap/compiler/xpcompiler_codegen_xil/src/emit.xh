@@ -998,6 +998,23 @@ pulse xil_set_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     return "0"
 }
 
+// Whether an expression names a place a C++ reference can
+// bind to: a binding, or a field chain rooted at one.
+// Calls, spawns, literals and Vec indexing produce values.
+pulse xil_is_place(nodes: ref Vec<Node>, idx: int) -> bool {
+    shadow cur: int = idx
+    while cur >= 0 {
+        atom node = nodes.get(cur)
+        if node.kind == ND_IDENT { return true }
+        if node.kind == ND_FIELD && node.assoc == 0 {
+            cur = node.a
+        } else {
+            return false
+        }
+    }
+    return false
+}
+
 pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
     if idx < 0 { return "0" }
     atom node = nodes.get(idx)
@@ -1180,14 +1197,41 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         }
         atom params: Vec<str> = xil_sig_params(ctx, nodes.get(node.a).text)
         atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, params)
-        shadow out: str = f"::{nodes.get(node.a).text}("
+        // A mut_ref argument that is not a place (a mutating
+        // method on a temporary receiver, desugared to a
+        // mut_ref self argument) cannot bind to a C++
+        // reference directly: bind it to a lambda-local
+        // first, in argument order, exactly as stage 0's
+        // const member function accepts the temporary.
+        shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+        shadow arg: int = node.b
+        while arg >= 0 {
+            arg_nodes.push(arg)
+            arg = nodes.get(arg).c
+        }
+        shadow temps: str = ""
+        shadow joined: str = ""
         shadow i: int = 0
         while i < args.len() {
-            if i > 0 { out = f"{out}, " }
-            out = f"{out}{args.get(i)}"
+            if i > 0 { joined = f"{joined}, " }
+            shadow want: str = ""
+            if i < params.len() { want = params.get(i) }
+            if str_starts_with(want, "mut_ref ") && i < arg_nodes.len() && !xil_is_place(nodes, arg_nodes.get(i)) {
+                temps = f"{temps}auto _xp_tmp{i} = {args.get(i)}; "
+                joined = f"{joined}_xp_tmp{i}"
+            } else {
+                joined = f"{joined}{args.get(i)}"
+            }
             i += 1
         }
-        return f"{out})"
+        if temps != "" {
+            atom ret: str = xil_sig_ret(ctx, nodes.get(node.a).text)
+            if ret == "void" || ret == "" {
+                return "([&]() { " + f"{temps}::{nodes.get(node.a).text}({joined}); " + "}())"
+            }
+            return f"([&]() -> {xil_cpp_type(ret)} " + "{ " + f"{temps}return ::{nodes.get(node.a).text}({joined}); " + "}())"
+        }
+        return f"::{nodes.get(node.a).text}({joined})"
     }
     ctx.error = f"expression kind {ast_kind_name(node.kind)}"
     return "0"

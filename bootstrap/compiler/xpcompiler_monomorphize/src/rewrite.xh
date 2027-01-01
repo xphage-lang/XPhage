@@ -281,9 +281,83 @@ pulse mono_rewrite_spawn_fields(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, 
     return 0
 }
 
+// Target type text of an associated call `Type::f(...)`:
+// Self inside a method body, a type parameter bound by the
+// specialization being rewritten, or a plain type name.
+// "" when the base is a value (not an associated call).
+pulse mono_assoc_target(ctx: ref MonoCtx, nodes: ref Vec<Node>, callee: int) -> str {
+    atom base = nodes.get(nodes.get(callee).a)
+    if base.kind != ND_IDENT { return "" }
+    if base.text == "Self" {
+        return mono_substitute_type(ctx.self_ty, ctx.subst_names, ctx.subst_tys)
+    }
+    atom substituted: str = mono_subst_get(ctx.subst_names, ctx.subst_tys, base.text)
+    if substituted != "" { return substituted }
+    if mono_is_bound(ctx, base.text) { return "" }
+    return base.text
+}
+
+// Rewrite a method/associated call into a call of its
+// desugared pulse (methods.xh), receiver prepended, then
+// let the ordinary pulse-call path infer and instantiate.
+// Explicit type arguments naming only the method's own
+// parameters are dropped: the receiver and arguments
+// determine the impl parameters, and inference binds the
+// rest exactly as for a generic pulse call.
+pulse mono_rewrite_method_call(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int, expected: str, entry: int, recv: int) -> str {
+    atom node = nodes.get(idx)
+    if node.generics != "" {
+        atom given: Vec<str> = mono_explicit_args(node.generics)
+        atom params: Vec<str> = mono_split_newline(ctx.meth_params.get(entry))
+        if given.len() != params.len() {
+            shadow cleared = nodes.get(idx)
+            cleared.generics = ""
+            nodes.set(idx, cleared)
+        }
+    }
+    shadow callee = nodes.get(node.a)
+    callee.kind = ND_IDENT
+    callee.text = ctx.meth_pulses.get(entry)
+    callee.a = -1
+    callee.assoc = 0
+    nodes.set(node.a, callee)
+    if recv >= 0 {
+        shadow recv_node = nodes.get(recv)
+        recv_node.c = node.b
+        nodes.set(recv, recv_node)
+        shadow updated = nodes.get(idx)
+        updated.b = recv
+        nodes.set(idx, updated)
+    }
+    return mono_rewrite_call(ctx, nodes, idx, expected)
+}
+
 pulse mono_rewrite_call(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int, expected: str) -> str {
     atom node = nodes.get(idx)
     atom callee = nodes.get(node.a)
+    // Associated call Type::f(...) / Self::f(...) / T::f(...)
+    // through a nexus bound: desugared pulse, no receiver.
+    // Enum variants written with :: fall through below.
+    if callee.kind == ND_FIELD && callee.assoc == 1 && callee.a >= 0 {
+        atom target: str = mono_assoc_target(ctx, nodes, node.a)
+        if target != "" {
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow tys: Vec<str> = spawn Vec<str> {}
+            atom entry: int = mono_find_method(ctx, target, callee.text, 1, names, tys)
+            if entry >= 0 {
+                return mono_rewrite_method_call(ctx, nodes, idx, expected, entry, -1)
+            }
+            if !mono_is_enum_name(ctx, mono_type_base(mono_bare_type(target))) && mono_type_base(mono_bare_type(target)) == "" {
+                // A plain type with no such associated
+                // function: name it instead of emitting a
+                // field access on a type.
+                if mono_has_field(ctx, target, callee.text) == false && mono_find_generic(ctx, target, 0) < 0 {
+                    mono_fail(ctx, f"associated function {target}::{callee.text}")
+                    return ""
+                }
+            }
+        }
+    }
     // Enum variant construction.
     if callee.kind == ND_FIELD && callee.a >= 0 && nodes.get(callee.a).kind == ND_IDENT && mono_is_enum_name(ctx, nodes.get(callee.a).text) && !mono_is_bound(ctx, nodes.get(callee.a).text) {
         atom enum_name: str = nodes.get(callee.a).text
@@ -355,8 +429,23 @@ pulse mono_rewrite_call(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
         nodes.set(idx, call_node)
     }
     // Method call: builtin containers type their arguments;
-    // user methods are the nexus/impl phase.
+    // a user method (nexus/impl, desugared in methods.xh)
+    // rewrites to its pulse with the receiver prepended.
+    // Builtin container/str methods and closure fields keep
+    // their existing paths.
     if callee.kind == ND_FIELD && callee.a >= 0 {
+        atom recv_hint: str = mono_expr_type(ctx, nodes, callee.a, "")
+        if recv_hint != "" && mono_builtin_method_type(ctx, nodes, idx) == "" {
+            // A method shadows a same-named closure field,
+            // exactly as stage 0 resolves t.run(...) to the
+            // impl method over the field.
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow tys: Vec<str> = spawn Vec<str> {}
+            atom entry: int = mono_find_method(ctx, recv_hint, callee.text, 0, names, tys)
+            if entry >= 0 {
+                return mono_rewrite_method_call(ctx, nodes, idx, expected, entry, callee.a)
+            }
+        }
         atom recv_ty: str = mono_rewrite_expr(ctx, nodes, callee.a, "")
         atom bare: str = mono_bare_type(recv_ty)
         shadow want: Vec<str> = spawn Vec<str> {}
@@ -603,7 +692,13 @@ pulse mono_rewrite_pulse_body(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, id
         param = nodes.get(param).c
         i += 1
     }
+    // Inside a desugared method body, Self::f() resolves
+    // against the impl target (substituted for a generic
+    // specialization by mono_assoc_target).
+    atom saved_self_ty: str = ctx.self_ty
+    ctx.self_ty = mono_method_self_ty(ctx, node.text)
     mono_rewrite_block(ctx, nodes, node.b, ret_ty)
+    ctx.self_ty = saved_self_ty
     mono_scope_truncate(ctx, ctx.global_count)
     return 0
 }
@@ -728,13 +823,21 @@ pulse monomorphize_module(nodes: mut_ref Vec<Node>, module: int) -> MonoResult {
     nodes.set(ctx.module, module_node)
     result.module = ctx.module
     // Clone top-level items; generic declarations become
-    // templates outside the concrete module.
+    // templates outside the concrete module, and nexus/impl
+    // declarations desugar into method pulses (methods.xh)
+    // instead of entering the concrete module themselves.
     shadow plain_items: Vec<int> = spawn Vec<int> {}
+    shadow nexus_items: Vec<int> = spawn Vec<int> {}
+    shadow impl_items: Vec<int> = spawn Vec<int> {}
     shadow item: int = nodes.get(module).a
     while item >= 0 {
         atom cloned: int = mono_clone_root(nodes, item)
         atom node = nodes.get(cloned)
-        if (node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM) && node.generics != "" {
+        if node.kind == ND_NEXUS {
+            nexus_items.push(cloned)
+        } else { if node.kind == ND_IMPL {
+            impl_items.push(cloned)
+        } else { if (node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM) && node.generics != "" {
             ctx.gen_names.push(node.text)
             ctx.gen_nodes.push(cloned)
             ctx.gen_kinds.push(node.kind)
@@ -742,9 +845,10 @@ pulse monomorphize_module(nodes: mut_ref Vec<Node>, module: int) -> MonoResult {
         } else {
             mono_append_item(ctx, nodes, cloned)
             plain_items.push(cloned)
-        }
+        } } }
         item = nodes.get(item).c
     }
+    mono_collect_methods(ctx, nodes, nexus_items, impl_items, plain_items)
     // ~link stdlib bodies are a later phase; name that
     // phase, not the first generic type it would have
     // provided (Option<int> from ~link "core").

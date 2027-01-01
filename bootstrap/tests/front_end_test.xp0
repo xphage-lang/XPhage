@@ -223,7 +223,7 @@ pulse main() -> int {
     shadow bad_hir: Vec<HirNode> = spawn Vec<HirNode> {}
     shadow bad_body: MirBody = spawn MirBody {}
     shadow bad_diags: Vec<Diag> = spawn Vec<Diag> {}
-    atom bad_summary: CompileSummary = run_compiler("nexus Named { name() -> str } pulse main() -> int { return 0 }", bad_toks, bad_nodes, bad_hir, bad_body, bad_diags)
+    atom bad_summary: CompileSummary = run_compiler("extern \"C\" pulse puts(s: str) -> int pulse main() -> int { return 0 }", bad_toks, bad_nodes, bad_hir, bad_body, bad_diags)
     check("xil: unsupported fails loudly", xil_emit_module(bad_nodes, bad_summary.module, bad_body).error != "")
     shadow gen_toks: Vec<Token> = spawn Vec<Token> {}
     shadow gen_nodes: Vec<Node> = spawn Vec<Node> {}
@@ -348,6 +348,34 @@ pulse main() -> int {
     shadow ut_diags: Vec<Diag> = spawn Vec<Diag> {}
     atom ut_summary: CompileSummary = run_compiler("pulse main() -> int { atom f = |x| x + 1 return f(1) }", ut_toks, ut_nodes, ut_hir, ut_body, ut_diags)
     check("xil: untyped closure parameter fails loudly", str_contains(xil_emit_module(ut_nodes, ut_summary.module, ut_body).error, "closure parameter x__xpmono"))
+
+    // Codegen nexus/impl: methods desugar to pulses with an
+    // explicit receiver (mut_ref when the body mutates
+    // through self, ref otherwise), nexus defaults are
+    // inherited per impl, associated functions take no
+    // receiver, and a generic bound dispatches per
+    // specialization. Unknown associated functions fail
+    // loudly by name.
+    shadow nx_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nx_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow nx_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow nx_body: MirBody = spawn MirBody {}
+    shadow nx_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom nx_src: str = "nexus Animal { speak() -> str shout() -> str { return f\"{self.speak()}!\" } } forge Dog { n: str = \"\" } forge Counter { n: int = 0 } impl Animal for Dog { speak() -> str { return \"Woof\" } } impl Counter { pulse make(n: int) -> Self { return spawn Self { n: n } } inc() -> int { self.n += 1 return self.n } } pulse describe<T: Animal>(a: T) -> str { return a.shout() } pulse main() -> int { atom d = spawn Dog {} shadow c = Counter::make(41) beam describe(d) beam c.inc() beam c.n return 0 }"
+    atom nx_summary: CompileSummary = run_compiler(nx_src, nx_toks, nx_nodes, nx_hir, nx_body, nx_diags)
+    atom nx_xil: XilResult = xil_emit_module(nx_nodes, nx_summary.module, nx_body)
+    check("xil: nexus method desugared", nx_xil.error == "" && str_contains(nx_xil.code, "xp_m_Animal_Dog_speak(const Dog& self"))
+    check("xil: nexus default inherited", str_contains(nx_xil.code, "xp_m_Animal_Dog_shout(const Dog& self") && str_contains(nx_xil.code, "xp_m_Animal_Dog_speak(self"))
+    check("xil: mutating method takes mut_ref self", str_contains(nx_xil.code, "xp_m_inherent_Counter_inc(Counter& self"))
+    check("xil: associated function has no receiver", str_contains(nx_xil.code, "xp_a_inherent_Counter_make(long long n") && str_contains(nx_xil.code, "::xp_a_inherent_Counter_make(41)"))
+    check("xil: bound dispatch specialized", str_contains(nx_xil.code, "describe__Dog") && str_contains(nx_xil.code, "::xp_m_Animal_Dog_shout("))
+    shadow ua_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow ua_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow ua_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow ua_body: MirBody = spawn MirBody {}
+    shadow ua_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom ua_summary: CompileSummary = run_compiler("forge P { x: int = 0 } pulse main() -> int { atom a = P::nothing() return a.x }", ua_toks, ua_nodes, ua_hir, ua_body, ua_diags)
+    check("xil: unknown associated function fails loudly", str_contains(xil_emit_module(ua_nodes, ua_summary.module, ua_body).error, "associated function P::nothing"))
 
     // Incremental cache: key depends on source+path+links,
     // records round-trip, stale keys never replay.

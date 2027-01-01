@@ -322,6 +322,23 @@ pulse mono_expr_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, expec
         }
         atom builtin: str = mono_builtin_method_type(ctx, nodes, idx)
         if builtin != "" { return builtin }
+        // User method / associated call (desugared in
+        // methods.xh): return type from the impl registry.
+        if callee.kind == ND_FIELD && callee.a >= 0 {
+            if callee.assoc == 1 {
+                atom target: str = mono_assoc_target(ctx, nodes, node.a)
+                if target != "" {
+                    atom ret: str = mono_method_ret_type(ctx, target, callee.text, 1)
+                    if ret != "" { return ret }
+                }
+            } else {
+                atom recv_ty: str = mono_expr_type(ctx, nodes, callee.a, "")
+                if recv_ty != "" {
+                    atom ret: str = mono_method_ret_type(ctx, recv_ty, callee.text, 0)
+                    if ret != "" { return ret }
+                }
+            }
+        }
         atom callee_ty: str = mono_expr_type(ctx, nodes, node.a, "")
         if mono_is_closure_type(callee_ty) {
             return mono_closure_ret(callee_ty)

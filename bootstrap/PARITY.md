@@ -105,10 +105,25 @@ proves it -- never on a claim.
   calls in f-strings and probe scrutinees) likewise
   byte-identical, except the two golden files that use
   `~link "core"`, which stop loudly at the `~link` phase.
-  Unsupported constructs (nexus/impl
-  declarations, `~link`,
-  tuple/list spawn, enum discriminants, recursive forge/enum
-  definitions, other methods, unsupported types at any use
+  Nexus/impl methods desugar in `xpcompiler_monomorphize`
+  to pulses with an explicit receiver -- `mut_ref self`
+  when the body mutates through `self` (directly, through
+  another mutating method, or by passing `self` onward, so
+  the mutation is visible to the caller exactly as stage
+  0), `ref self` otherwise, no receiver for associated
+  functions -- with nexus default methods inherited per
+  impl (`Self` and nexus parameters substituted), generic
+  impls as generic pulse templates specialised per receiver
+  type, and bound dispatch resolved per specialization;
+  method gate programs (the golden nexus files plus
+  mutating-self visibility, temporary receivers, primitive
+  impls, default override, `Self::` associated calls,
+  method calls in f-strings, explicit-`self` closure
+  factories, method-over-closure-field shadowing) likewise
+  byte-identical. Realm declarations are not parsed yet and
+  stop loudly in the front end. Unsupported constructs
+  (`~link`, tuple/list spawn, enum discriminants, recursive
+  forge/enum definitions, unsupported types at any use
   site) fail loudly by name. Example 03 still stops at its
   `~link "core"` line (Result/Option are generic stdlib
   enums), so it is not yet a codegen gate.
@@ -187,8 +202,8 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): nexus/impl methods, `~link`
-   stdlib bodies. Gate per construct: examples using it compile to
+   dependency -- then LLVM): `~link`
+   stdlib bodies, realm declarations. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.
 2. **MIR operand lowering + transforms**: expressions to
    operands/temporaries, move-path dataflow for borrowck

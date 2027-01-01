@@ -20,7 +20,7 @@ source
   -> xpcompiler_lint         warnings
   -> xpcompiler_mir_build    MIR CFG (xpcompiler_mir)
   -> xpcompiler_mir_dataflow reachability + liveness
-  -> xpcompiler_monomorphize generic declarations ->
+  -> xpcompiler_monomorphize generics + nexus/impl ->
                              concrete specializations
   -> xpcompiler_codegen_xil  MIR -> goto C++ (--emit=xil)
 ```
@@ -51,7 +51,7 @@ source
 | `xpcompiler_mir` | `rustc_middle::mir` | blocks, terminators, locals |
 | `xpcompiler_mir_build` | `rustc_mir_build` | structured flow -> CFG |
 | `xpcompiler_mir_dataflow` | `rustc_mir_dataflow` | reachability, liveness |
-| `xpcompiler_monomorphize` | `rustc_monomorphize` | demand-driven generic specialization |
+| `xpcompiler_monomorphize` | `rustc_monomorphize` | demand-driven generic specialization, nexus/impl method desugaring |
 | `xpcompiler_codegen_xil` | `rustc_codegen_*` | MIR -> goto C++, scalar + forge/enum/probe/generic subset |
 | `xpcompiler_const_eval` | `rustc_const_eval` | integer folding |
 | `xpcompiler_query_system` | `rustc_query_system` | dep graph, query cache |

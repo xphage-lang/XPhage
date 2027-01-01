@@ -1,0 +1,374 @@
+// xpcompiler_monomorphize/methods -- nexus/impl lowering.
+//
+// A method is a pulse with an explicit receiver, so this
+// pass desugars every impl method (and every nexus default
+// method an impl inherits) into a plain pulse before
+// monomorphisation proper:
+//
+//   impl Animal for Dog { speak() -> str { ... } }
+//     => pulse xp_m_Animal_Dog_speak(self: ref Dog) -> str
+//   impl<T> Box<T> { get() -> T { ... } }
+//     => pulse xp_m_inherent_Box_T_get<T>(self: ref Box<T>) -> T
+//
+// Generic impls become generic pulse templates, so the
+// demand-driven specialization in rewrite.xh instantiates
+// exactly the methods actually called, per receiver type --
+// the same static dispatch stage 0 performs (its transpiler
+// emits C++ member functions; the observable behaviour is
+// the contract, not the shape). Call sites rewrite in
+// mono_rewrite_call: `recv.m(args)` becomes the desugared
+// pulse with the receiver prepended, `Type::f(args)` the
+// associated pulse with no receiver. A generic pulse whose
+// type parameter is bound by a nexus therefore dispatches
+// correctly in each specialization, where the receiver type
+// is concrete.
+//
+// Receiver semantics mirror stage 0: a method that mutates
+// through `self` (directly, through another mutating method
+// on self, or by passing self where mutation may happen)
+// takes `mut_ref Self`, so the mutation is visible to the
+// caller exactly as stage 0's const_cast member functions
+// make it; a non-mutating method takes `ref Self`, so it
+// stays callable through a read-only borrow (stage 0
+// XP3003 rejects only the mutating case). Associated
+// functions (written with `pulse`, no self parameter) take
+// no receiver at all.
+
+pulse mono_sanitize(text: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if mono_is_ident_byte(b) {
+            out = f"{out}{text.slice(i, i + 1)}"
+        } else {
+            out = f"{out}_"
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse mono_method_pulse_name(nexus_name: str, target: str, name: str, assoc: int) -> str {
+    shadow owner: str = nexus_name
+    if owner == "" { owner = "inherent" }
+    shadow kind: str = "m"
+    if assoc == 1 { kind = "a" }
+    return f"xp_{kind}_{mono_sanitize(owner)}_{mono_sanitize(target)}_{name}"
+}
+
+// Find the desugared method for a concrete receiver/target
+// bracket type. The impl target is a pattern (Box<T>);
+// unification binds the impl parameters into the out
+// substitution. -1 when no impl provides the method.
+pulse mono_find_method(ctx: ref MonoCtx, target: str, name: str, assoc: int, subst_names: mut_ref Vec<str>, subst_tys: mut_ref Vec<str>) -> int {
+    atom bare: str = mono_bare_type(mono_bracket_type(ctx, target))
+    shadow i: int = 0
+    while i < ctx.meth_names.len() {
+        if ctx.meth_names.get(i) == name && ctx.meth_assoc.get(i) == assoc {
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow tys: Vec<str> = spawn Vec<str> {}
+            atom params: Vec<str> = mono_split_newline(ctx.meth_params.get(i))
+            if mono_unify(ctx, ctx.meth_targets.get(i), bare, params, names, tys) {
+                shadow j: int = 0
+                while j < names.len() {
+                    subst_names.push(names.get(j))
+                    subst_tys.push(tys.get(j))
+                    j += 1
+                }
+                return i
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Return type (bracket form) of a method call on a concrete
+// target, "" when no impl provides it. Used for expression
+// typing before the call itself is rewritten.
+pulse mono_method_ret_type(ctx: ref MonoCtx, target: str, name: str, assoc: int) -> str {
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow tys: Vec<str> = spawn Vec<str> {}
+    atom entry: int = mono_find_method(ctx, target, name, assoc, names, tys)
+    if entry < 0 { return "" }
+    return mono_substitute_type(ctx.meth_rets.get(entry), names, tys)
+}
+
+// Whether an expression subtree is rooted at `self`.
+pulse mono_rooted_at_self(nodes: ref Vec<Node>, idx: int) -> bool {
+    shadow cur: int = idx
+    while cur >= 0 {
+        atom node = nodes.get(cur)
+        if node.kind == ND_IDENT { return node.text == "self" }
+        if node.kind == ND_FIELD || node.kind == ND_INDEX {
+            cur = node.a
+        } else {
+            return false
+        }
+    }
+    return false
+}
+
+// One scan of a method body for mutation through self:
+// assignment to self or a place under it, a call to a
+// method on self that is already known mutating, or self
+// passed as a plain call argument (the callee may take it
+// by mut_ref; stage 0's XP3003 draws the same line).
+// Returns 1 when this scan proves mutation.
+pulse mono_body_mutates_self(ctx: ref MonoCtx, nodes: ref Vec<Node>, idx: int, target: str) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_ASSIGN && mono_rooted_at_self(nodes, node.a) {
+        return 1
+    }
+    if node.kind == ND_CALL && node.a >= 0 {
+        atom callee = nodes.get(node.a)
+        if callee.kind == ND_FIELD && callee.assoc == 0 && callee.a >= 0 && nodes.get(callee.a).kind == ND_IDENT && nodes.get(callee.a).text == "self" {
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow tys: Vec<str> = spawn Vec<str> {}
+            atom entry: int = mono_find_method(ctx, target, callee.text, 0, names, tys)
+            if entry >= 0 && ctx.meth_mutating.get(entry) == 1 {
+                return 1
+            }
+        }
+        shadow arg: int = node.b
+        while arg >= 0 {
+            if nodes.get(arg).kind == ND_IDENT && nodes.get(arg).text == "self" {
+                return 1
+            }
+            arg = nodes.get(arg).c
+        }
+    }
+    if mono_body_mutates_self(ctx, nodes, node.a, target) == 1 { return 1 }
+    if mono_body_mutates_self(ctx, nodes, node.b, target) == 1 { return 1 }
+    if mono_body_mutates_self(ctx, nodes, node.c, target) == 1 { return 1 }
+    return 0
+}
+
+// Desugar one impl/default method into a pulse node and
+// register it. subst_names/subst_tys carry the nexus type
+// parameters for a default method (empty for an impl's own
+// method); Self always substitutes to the impl target.
+pulse mono_add_method(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, nexus_name: str, target: str, impl_generics: str, method_idx: int, subst_names: ref Vec<str>, subst_tys: ref Vec<str>) -> int {
+    atom method = nodes.get(method_idx)
+    shadow assoc: int = 0
+    if trait_method_is_assoc(nodes, method_idx) { assoc = 1 }
+    atom pulse_idx: int = mono_clone_root(nodes, method_idx)
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow tys: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < subst_names.len() {
+        names.push(subst_names.get(i))
+        tys.push(subst_tys.get(i))
+        i += 1
+    }
+    names.push("Self")
+    tys.push(target)
+    mono_substitute_subtree(nodes, pulse_idx, names, tys)
+    // Generic parameters: the impl's, then the method's own.
+    shadow params: Vec<str> = mono_generic_params(impl_generics)
+    atom own_params: Vec<str> = mono_generic_params(method.generics)
+    i = 0
+    while i < own_params.len() {
+        shadow seen: int = 0
+        shadow j: int = 0
+        while j < params.len() {
+            if params.get(j) == own_params.get(i) { seen = 1 }
+            j += 1
+        }
+        if seen == 0 { params.push(own_params.get(i)) }
+        i += 1
+    }
+    shadow generics_text: str = ""
+    if params.len() > 0 {
+        generics_text = "<"
+        i = 0
+        while i < params.len() {
+            if i > 0 { generics_text = f"{generics_text}," }
+            generics_text = f"{generics_text}{params.get(i)}"
+            i += 1
+        }
+        generics_text = f"{generics_text}>"
+    }
+    atom pulse_name: str = mono_method_pulse_name(nexus_name, target, method.text, assoc)
+    shadow decl = nodes.get(pulse_idx)
+    decl.text = pulse_name
+    decl.generics = generics_text
+    decl.assoc = 0
+    nodes.set(pulse_idx, decl)
+    // Receiver: prepend `self` unless associated or the
+    // method already declares an explicit self parameter.
+    // The qualifier (ref/mut_ref) is fixed after the
+    // mutating fixpoint in mono_collect_methods; the bare
+    // target is the placeholder until then.
+    if assoc == 0 {
+        shadow has_self: int = 0
+        shadow param: int = nodes.get(pulse_idx).a
+        while param >= 0 {
+            if nodes.get(param).text == "self" {
+                has_self = 1
+                shadow pdecl = nodes.get(param)
+                pdecl.aux = target
+                nodes.set(param, pdecl)
+            }
+            param = nodes.get(param).c
+        }
+        if has_self == 0 {
+            atom self_param: int = ast_new(nodes, ND_PARAM, "self", method.lo, method.hi)
+            shadow sdecl = nodes.get(self_param)
+            sdecl.aux = target
+            sdecl.c = nodes.get(pulse_idx).a
+            nodes.set(self_param, sdecl)
+            shadow updated = nodes.get(pulse_idx)
+            updated.a = self_param
+            nodes.set(pulse_idx, updated)
+        }
+    }
+    // Argument/return patterns for call-site typing.
+    shadow arg_tys: Vec<str> = spawn Vec<str> {}
+    shadow param: int = nodes.get(pulse_idx).a
+    shadow first: int = 1
+    while param >= 0 {
+        if assoc == 0 && first == 1 {
+            first = 0
+        } else {
+            shadow ty: str = nodes.get(param).aux
+            if ty == "" { ty = "int" }
+            arg_tys.push(ty)
+        }
+        param = nodes.get(param).c
+    }
+    shadow ret: str = nodes.get(pulse_idx).aux
+    if ret == "" { ret = "void" }
+    ctx.meth_pulses.push(pulse_name)
+    ctx.meth_targets.push(mono_canon_type(target))
+    ctx.meth_names.push(method.text)
+    ctx.meth_assoc.push(assoc)
+    ctx.meth_nexus.push(nexus_name)
+    ctx.meth_params.push(mono_join_newline(params))
+    ctx.meth_arg_tys.push(mono_join_newline(arg_tys))
+    ctx.meth_rets.push(ret)
+    ctx.meth_mutating.push(0)
+    ctx.meth_nodes.push(pulse_idx)
+    return pulse_idx
+}
+
+// Collect every nexus/impl declaration: desugar impl
+// methods plus inherited nexus defaults, decide the
+// receiver qualifier by fixpoint, then register each
+// desugared pulse as a plain item or a generic template,
+// exactly like a hand-written pulse.
+pulse mono_collect_methods(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, nexus_items: ref Vec<int>, impl_items: ref Vec<int>, plain_items: mut_ref Vec<int>) -> int {
+    shadow i: int = 0
+    while i < impl_items.len() {
+        atom impl_node = nodes.get(impl_items.get(i))
+        atom nexus_text: str = impl_node.text
+        shadow nexus_base: str = mono_type_base(nexus_text)
+        if nexus_base == "" { nexus_base = nexus_text }
+        atom target: str = impl_node.aux
+        // The impl's own methods first.
+        shadow provided: Vec<str> = spawn Vec<str> {}
+        shadow method: int = impl_node.a
+        while method >= 0 {
+            shadow none_names: Vec<str> = spawn Vec<str> {}
+            shadow none_tys: Vec<str> = spawn Vec<str> {}
+            mono_add_method(ctx, nodes, nexus_base, target, impl_node.generics, method, none_names, none_tys)
+            provided.push(nodes.get(method).text)
+            method = nodes.get(method).c
+        }
+        // Inherited defaults: nexus methods with a body the
+        // impl does not override, with the nexus parameters
+        // bound by the impl's nexus type arguments.
+        if nexus_base != "" {
+            shadow ni: int = 0
+            while ni < nexus_items.len() {
+                atom nexus_node = nodes.get(nexus_items.get(ni))
+                if nexus_node.text == nexus_base {
+                    atom nexus_params: Vec<str> = mono_generic_params(nexus_node.generics)
+                    atom nexus_args: Vec<str> = mono_type_args(nexus_text)
+                    shadow dmethod: int = nexus_node.a
+                    while dmethod >= 0 {
+                        atom dnode = nodes.get(dmethod)
+                        shadow overridden: int = 0
+                        shadow pi: int = 0
+                        while pi < provided.len() {
+                            if provided.get(pi) == dnode.text { overridden = 1 }
+                            pi += 1
+                        }
+                        if dnode.b >= 0 && overridden == 0 {
+                            mono_add_method(ctx, nodes, nexus_base, target, impl_node.generics, dmethod, nexus_params, nexus_args)
+                        }
+                        dmethod = dnode.c
+                    }
+                }
+                ni += 1
+            }
+        }
+        i += 1
+    }
+    // Mutating fixpoint: a default that calls a mutating
+    // required method mutates too, however deep the chain.
+    shadow changed: int = 1
+    while changed == 1 {
+        changed = 0
+        i = 0
+        while i < ctx.meth_nodes.len() {
+            if ctx.meth_assoc.get(i) == 0 && ctx.meth_mutating.get(i) == 0 {
+                atom body: int = nodes.get(ctx.meth_nodes.get(i)).b
+                if body >= 0 && mono_body_mutates_self(ctx, nodes, body, ctx.meth_targets.get(i)) == 1 {
+                    ctx.meth_mutating.set(i, 1)
+                    changed = 1
+                }
+            }
+            i += 1
+        }
+    }
+    // Fix the receiver qualifier and register.
+    i = 0
+    while i < ctx.meth_nodes.len() {
+        atom pulse_idx: int = ctx.meth_nodes.get(i)
+        if ctx.meth_assoc.get(i) == 0 {
+            shadow qual: str = "ref"
+            if ctx.meth_mutating.get(i) == 1 { qual = "mut_ref" }
+            shadow param: int = nodes.get(pulse_idx).a
+            while param >= 0 {
+                if nodes.get(param).text == "self" {
+                    shadow pdecl = nodes.get(param)
+                    pdecl.aux = f"{qual} {ctx.meth_targets.get(i)}"
+                    nodes.set(param, pdecl)
+                }
+                param = nodes.get(param).c
+            }
+        }
+        atom node = nodes.get(pulse_idx)
+        if node.generics != "" {
+            ctx.gen_names.push(node.text)
+            ctx.gen_nodes.push(pulse_idx)
+            ctx.gen_kinds.push(ND_PULSE)
+            ctx.gen_params.push(ctx.meth_params.get(i))
+        } else {
+            mono_append_item(ctx, nodes, pulse_idx)
+            plain_items.push(pulse_idx)
+        }
+        i += 1
+    }
+    return ctx.meth_nodes.len()
+}
+
+// Target pattern of a desugared method pulse by name (the
+// specialization base for a generic method), "" for an
+// ordinary pulse. Lets mono_rewrite_pulse_body bind Self.
+pulse mono_method_self_ty(ctx: ref MonoCtx, pulse_name: str) -> str {
+    shadow base: str = pulse_name
+    atom spec: int = mono_find_spec(ctx, pulse_name)
+    if spec >= 0 { base = ctx.spec_bases.get(spec) }
+    shadow i: int = 0
+    while i < ctx.meth_pulses.len() {
+        if ctx.meth_pulses.get(i) == base {
+            return ctx.meth_targets.get(i)
+        }
+        i += 1
+    }
+    return ""
+}

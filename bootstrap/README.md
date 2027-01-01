@@ -77,6 +77,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/types.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/clone.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/context.xh \
+       bootstrap/compiler/xpcompiler_monomorphize/src/methods.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/infer.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/fstring.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/rewrite.xh \

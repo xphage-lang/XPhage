@@ -77,6 +77,27 @@ forge MonoCtx {
     rename_counter: int = 0
     subst_names: Vec<str>
     subst_tys: Vec<str>
+    // Nexus/impl methods desugared to plain pulses
+    // (methods.xh): synthesized pulse name, target pattern
+    // (Box<T>), method name, associated flag, nexus name
+    // ("" when inherent), generic parameter names and
+    // argument/return type patterns (newline-joined,
+    // Self already substituted by the target), mutating
+    // flag (self is mut_ref, else ref) and the synthesized
+    // pulse node.
+    meth_pulses: Vec<str>
+    meth_targets: Vec<str>
+    meth_names: Vec<str>
+    meth_assoc: Vec<int>
+    meth_nexus: Vec<str>
+    meth_params: Vec<str>
+    meth_arg_tys: Vec<str>
+    meth_rets: Vec<str>
+    meth_mutating: Vec<int>
+    meth_nodes: Vec<int>
+    // Target pattern of the method body being rewritten
+    // ("" outside one), so Self::f() resolves.
+    self_ty: str = ""
 }
 
 pulse mono_fail(ctx: mut_ref MonoCtx, message: str) -> int {

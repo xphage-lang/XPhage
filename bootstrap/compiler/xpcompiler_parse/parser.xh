@@ -141,6 +141,12 @@ pulse p_parse_postfix(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
             p_bump(p, toks)
             atom name = p_bump(p, toks)
             atom node: int = ast_new(nodes, ND_FIELD, name.text, tok.lo, name.hi)
+            // `::` is associated access (Type::f), `.` is
+            // receiver/field access: codegen must tell them
+            // apart, so the field node carries assoc = 1.
+            shadow adecl = nodes.get(node)
+            adecl.assoc = 1
+            nodes.set(node, adecl)
             ast_set_a(nodes, node, expr)
             expr = node
         } else { if tok.text == "<" {
@@ -748,10 +754,11 @@ pulse p_parse_nexus(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<
     return node
 }
 
-// impl [<generics>] [Nexus for] Type { methods }
+// impl [<generics>] [Nexus[<args>] for] Type { methods }
 // Inherent impls name only the type; nexus impls name the
-// nexus and the target. text is the nexus ("" when inherent),
-// aux the target type text, generics the impl parameters.
+// nexus and the target. text is the nexus with any type
+// arguments ("Foo<int>", "" when inherent), aux the target
+// type text, generics the impl parameters.
 pulse p_parse_impl(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
     atom kw = p_bump(p, toks)
     shadow generics: str = p_parse_generics(p, toks)
@@ -760,7 +767,7 @@ pulse p_parse_impl(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
     shadow nexus_name: str = ""
     shadow target: str = ""
     if p_eat(p, toks, "for") {
-        nexus_name = name.text
+        nexus_name = f"{name.text}{name_generics}"
         target = p_parse_type(p, toks)
     } else {
         target = f"{name.text}{name_generics}"
