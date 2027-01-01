@@ -638,6 +638,30 @@ pulse main() -> int {
     atom wrap_xil: XilResult = emit_of("pulse main() -> int { atom a: u8 = 200 beam a + 55 atom x: f32 = 0.1 beam x * 3 return 0 }")
     check("xil: sized wrap and f32 literal context", wrap_xil.error == "" && str_contains(wrap_xil.code, "static_cast<unsigned char>") && str_contains(wrap_xil.code, "3.0f"))
 
+    // Driver parity (session command parsing, --explain
+    // table, --libs listing): stage-0 spelling and shape.
+    atom build_args: Vec<str> = spawn Vec<str> {}
+    build_args.push("xpcompiler") build_args.push("build")
+    build_args.push("examples/01_hello.xp") build_args.push("-o")
+    build_args.push("hello")
+    atom build_session: Session = session_from_args(build_args)
+    check("driver: build command parsed", build_session.command == "build" && build_session.output == "hello" && build_session.inputs.len() == 1)
+    atom version_args: Vec<str> = spawn Vec<str> {}
+    version_args.push("xpcompiler") version_args.push("-vV")
+    atom version_session: Session = session_from_args(version_args)
+    check("driver: -vV parsed", version_session.command == "version" && version_session.verbose)
+    atom explain_args: Vec<str> = spawn Vec<str> {}
+    explain_args.push("xpcompiler") explain_args.push("--explain=XP3001")
+    atom explain_session: Session = session_from_args(explain_args)
+    check("driver: --explain= parsed", explain_session.command == "explain" && explain_session.explain_code == "XP3001")
+    atom unknown_args: Vec<str> = spawn Vec<str> {}
+    unknown_args.push("xpcompiler") unknown_args.push("--fmt")
+    check("driver: unknown option is loud", session_from_args(unknown_args).command == "unknown")
+    check("explain: XP3001 text present", str_starts_with(explain_text("XP3001"), "error[XP3001]: use of moved value"))
+    check("explain: unknown code is empty", explain_text("XP9999") == "")
+    check("explain: code list covers XP3021", explain_codes().len() == 79)
+    check("libs: listing names all modules", str_contains(libs_listing(), "~link \"proptest\"") && str_contains(libs_listing(), "DECLARED ONLY"))
+
     if failures > 0 {
         beam f"{failures} test(s) failed"
         return 1

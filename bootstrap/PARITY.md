@@ -435,9 +435,13 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 1. **MIR operand lowering + transforms**: expressions to
    operands/temporaries, move-path dataflow for borrowck
    XP3009-XP3021.
-2. **Driver parity**: `build`, `--backend=`, `--target=`,
-   `--emit=`, `fmt`, `doc`, `lsp`, `repl`, `split`, `--explain`,
-   `--libs`, `--version` -- same flags, same output shape.
+2. **Driver parity** (partly done): `build` (with `-o`,
+   `$CXX`, xprt runtime linking), `--emit=xil`, `--explain`
+   (79 codes, byte-identical to stage 0), `--libs`,
+   `--version`/`-vV` and `--help` match stage 0's spelling
+   and output shape; unknown options fail loudly. Still
+   to port: `--backend=`, `--target=`, the other `--emit=`
+   forms, `fmt`, `doc`, `lsp`, `repl`, `split`.
 3. **Backends** (`xpcompiler_codegen_lysogen` -- own
    backend, no LLVM dependency -- then LLVM): the XIL
    backend's coverage in the other stage-0 backends, gate

@@ -1,0 +1,40 @@
+// xpcompiler_session -- the `--libs` listing. Descriptions
+// ported from stage 0's table in
+// compiler/xphage_linker/src/linker.cpp (which must match
+// library/README.md); declared-only modules stay labelled.
+
+pulse libs_listing() -> str {
+    shadow out: str = "\n  XPhage Standard Library Modules\n  ─────────────────────────────────\n"
+    out = out + "  ~link \"core\"\n    Option/Result helpers, Ordering/cmp, Default/Clone, checked numeric helpers, minimal fmt; XPhage source in library/core\n    link: (none)\n\n"
+    out = out + "  ~link \"io\"\n    file/dir/path/console I/O, Result<_, IoError>; XPhage source in library/io\n    link: (none)\n\n"
+    out = out + "  ~link \"math\"\n    libm trig/exp/log/pow/sqrt, Vec2/Vec3 ops, statistics on Vec<float>, explicit-state Rng; XPhage source in library/math\n    link: -lm\n\n"
+    out = out + "  ~link \"string\"\n    search/slice/case/trim/split/join/replace, Result-returning parsing; XPhage source in library/string\n    link: (none)\n\n"
+    out = out + "  ~link \"collections\"\n    typed generic helpers over builtin Vec/Map/Set; XPhage source in library/collections\n    link: (none)\n\n"
+    out = out + "  ~link \"algo\"\n    algorithms: merge sort/bounds/quickselect, prefix sums, binary heap/priority queue, union-find, graph BFS/DFS/topo/Dijkstra, KMP search; XPhage source in library/algo\n    link: (none)\n\n"
+    out = out + "  ~link \"json\"\n    JSON parse/serialize, Result<Json, JsonError>; XPhage source in library/json\n    link: (none)\n\n"
+    out = out + "  ~link \"net\"\n    TCP/UDP sockets + minimal HTTP/1.0 client, Result<_, IoError>; XPhage source in library/net\n    link: (none)\n\n"
+    out = out + "  ~link \"os\"\n    platform/env/process/argv/UTC time; XPhage source in library/os\n    link: (none)\n\n"
+    out = out + "  ~link \"crypt\"\n    hash/HMAC, AES-256-GCM, RSA OAEP/PSS, Ed25519, X25519, secure random, UUID, hex/base64/base32; XPhage source in library/crypt\n    link: (none)\n\n"
+    out = out + "  ~link \"task\"\n    spawn/join OS-thread tasks from pulse() -> int closures, bounded int channels, atomic int, closure-guarded mutex; XPhage source in library/task\n    link: (none)\n\n"
+    out = out + "  ~link \"gfx\"\n    window + 2D drawing + basic GL triangles via runtime-loaded SDL2 (no link-time dependency); XPhage source in library/gfx\n    link: (none)\n\n"
+    out = out + "  ~link \"csv\"\n    RFC 4180 CSV parse/stringify + header records, Result<_, str>; XPhage source in library/csv\n    link: (none)\n\n"
+    out = out + "  ~link \"regex\"\n    regular expressions: Thompson NFA (Pike VM) in XPhage, captures, classes, flags i/m/s, linear-time matching; library/regex\n    link: (none)\n\n"
+    out = out + "  ~link \"datetime\"\n    UTC DateTime/Duration, ISO 8601 parse/format, fixed offsets, strftime-style format; XPhage source in library/datetime\n    link: (none)\n\n"
+    out = out + "  ~link \"world\"\n    generational handles: World<T> slot table + Handle<T> (index+generation+world tag), stale/foreign handle detection; XPhage source in library/world\n    link: (none)\n\n"
+    out = out + "  ~link \"process\"\n    argv subprocesses: proc_run/proc_spawn/communicate/wait/try_wait/kill, stdin feed, separate stdout/stderr capture, timeout; POSIX only; XPhage source in library/process\n    link: (none)\n\n"
+    out = out + "  ~link \"clock\"\n    monotonic Instant, elapsed/deadline arithmetic, precise sleep (at-least, EINTR-resumed); XPhage source in library/clock\n    link: (none)\n\n"
+    out = out + "  ~link \"filelock\"\n    advisory whole-file locks between processes: shared/exclusive, try (contention is Ok(None)), timeout, probe; XPhage source in library/filelock\n    link: (none)\n\n"
+    out = out + "  ~link \"signal\"\n    OS signals as pollable counters (watch/pending/take/wait_timeout, shutdown pair, ignore/default/raise); no handler callbacks; XPhage source in library/signal\n    link: (none)\n\n"
+    out = out + "  ~link \"mmap\"\n    memory-mapped files with bounds-checked byte access (open_read/open_read_write/create, get/set, slice windows, flush/close); no raw pointer escapes; POSIX only, Windows/WASI Err(other); XPhage source in library/mmap\n    link: (none)\n\n"
+    out = out + "  ~link \"proptest\"\n    property-based testing: seeded generators, greedy shrinking to a smaller counterexample, seed replay; XPhage source in library/proptest\n    link: (none)\n\n"
+    out = out + "  ~link \"glob\"\n    shell-style path patterns: fnmatch name match, segment path match with **, brace alternation, character classes, sorted filesystem expansion; XPhage source in library/glob\n    link: (none)\n\n"
+    out = out + "  ~link \"agent\"\n    capability-safe agent primitives: capability tokens, schema-typed tools, budget contract, replayable trace; XPhage source in library/agent\n    link: (none)\n\n"
+    out = out + "  ~link \"ffi\"\n    FFI contract guards: callback lifetime guard (revoke -> late calls return -1), runtime length/nonnull checks; XPhage source in library/ffi\n    link: (none)\n\n"
+    out = out + "  ~link \"bytes\"\n    binary encoding: ByteBuffer/ByteReader, endian fields, LEB128 varints + zigzag, length-prefixed framing, CRC-32/FNV-1a; XPhage source in library/bytes\n    link: (none)\n\n"
+    out = out + "  ~link \"toml\"\n    TOML 1.0 parse/serialize: tables, arrays of tables, dotted keys, datetimes, Result<Toml, TomlError>; XPhage source in library/toml\n    link: (none)\n\n"
+    out = out + "  ~link \"semver\"\n    Semantic Versioning 2.0.0: strict parse, precedence compare, ^/~/wildcard constraints; XPhage source in library/semver\n    link: (none)\n\n"
+    out = out + "  ~link \"diagnostics\"\n    source maps + compiler-style diagnostic rendering: byte span -> line/col, caret snippet, stage-0 block and xpcompiler one-line formats; XPhage source in library/diagnostics\n    link: (none)\n\n"
+    out = out + "  ~link \"ai\"\n    DECLARED ONLY — signatures, no implementation yet (needs a model runtime); library/ai\n    link: (none)\n\n"
+    out = out + "  ~link \"solver\"\n    DECLARED ONLY — signatures, no implementation yet; library/solver\n    link: (none)\n\n"
+    return out
+}

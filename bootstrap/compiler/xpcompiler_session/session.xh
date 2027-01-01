@@ -1,10 +1,18 @@
 // xpcompiler_session -- one compilation's configuration
 // (rustc_session analogue). The driver builds a Session from
 // argv; phases read it instead of touching argv themselves.
+// Command/flag spelling mirrors stage 0's driver so the two
+// binaries accept the same command line for the surface
+// xpcompiler implements; anything else is a loud error in
+// the driver, never a silent check of a flag-shaped file.
 
 forge Session {
     input: str = ""
     inputs: Vec<str>
+    command: str = "check"
+    explain_code: str = ""
+    output: str = "a.out"
+    verbose: bool = false
     dump_tokens: bool = false
     dump_ast: bool = false
     dump_mir: bool = false
@@ -19,7 +27,38 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
     shadow i: int = 1
     while i < args.len() {
         atom arg: str = args.get(i)
-        if arg == "--dump-tokens" {
+        if arg == "build" && session.inputs.len() == 0 && session.command == "check" {
+            session.command = "build"
+            session.emit_xil = true
+            session.check_only = false
+        } else { if arg == "--version" {
+            session.command = "version"
+        } else { if arg == "-vV" {
+            session.command = "version"
+            session.verbose = true
+        } else { if arg == "--verbose" {
+            session.verbose = true
+        } else { if arg == "--help" || arg == "-h" {
+            session.command = "help"
+        } else { if arg == "--libs" {
+            session.command = "libs"
+        } else { if arg == "--explain" {
+            session.command = "explain"
+            if i + 1 < args.len() {
+                i += 1
+                session.explain_code = args.get(i)
+            }
+        } else { if str_starts_with(arg, "--explain=") {
+            session.command = "explain"
+            session.explain_code = arg.slice(10, arg.len())
+        } else { if arg == "-o" {
+            if i + 1 < args.len() {
+                i += 1
+                session.output = args.get(i)
+            }
+        } else { if str_starts_with(arg, "-o=") {
+            session.output = arg.slice(3, arg.len())
+        } else { if arg == "--dump-tokens" {
             session.dump_tokens = true
         } else { if arg == "--dump-ast" {
             session.dump_ast = true
@@ -32,10 +71,13 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
             session.incremental = false
         } else { if arg == "--check" {
             session.check_only = true
+        } else { if str_starts_with(arg, "-") {
+            session.command = "unknown"
+            session.explain_code = arg
         } else {
             if session.input == "" { session.input = arg }
             session.inputs.push(arg)
-        } } } } } }
+        } } } } } } } } } } } } } } } } }
         i += 1
     }
     return session

@@ -45,6 +45,7 @@ order, then the driver. The built binary checks programs
 ```sh
 xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_errors/diagnostics.xh \
+       bootstrap/compiler/xpcompiler_errors/explain.xh \
        bootstrap/compiler/xpcompiler_data_structures/src/interner.xh \
        bootstrap/compiler/xpcompiler_data_structures/src/fingerprint.xh \
        bootstrap/compiler/xpcompiler_lexer/token.xh \
@@ -103,6 +104,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
        bootstrap/compiler/xpcompiler_session/session.xh \
+       bootstrap/compiler/xpcompiler_session/libs.xh \
        bootstrap/compiler/xpcompiler_interface/src/link.xh \
        bootstrap/compiler/xpcompiler_interface/src/passes.xh \
        bootstrap/compiler/xpcompiler_driver/main.xp0
@@ -112,7 +114,11 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
 
 Flags: `--dump-tokens`, `--dump-ast`, `--dump-mir`,
 `--emit=xil` (MIR -> goto C++ on stdout), `--no-incremental`,
-`--check` (default). Checks are incremental by default: an
+`--check` (default). Driver commands mirror stage 0:
+`build <files...> [-o <out>]` compiles to a binary
+(honouring `$CXX`, linking the xprt runtime object when
+the emitted code needs it), `--version`/`-vV`, `--help`,
+`--explain XPxxxx` and `--libs`. Checks are incremental by default: an
 unchanged file (source + path + linked names + compiler
 version fingerprint) replays its recorded result from
 `.xpcompiler-cache/` instead of re-running the pipeline --

@@ -387,6 +387,9 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
             eprint(f"xpcompiler: --emit=xil does not support {emitted.error} yet\n")
             return 1
         }
+        if session.command == "build" {
+            return driver_finish_build(emitted.code, session)
+        }
         beam emitted.code
         return 0
     }
@@ -394,11 +397,158 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     return 0
 }
 
+
+// ---- driver commands (stage-0 command-line parity) ----------
+// build / --version / --help / --explain / --libs mirror stage
+// 0's driver spelling and output shape for the surface
+// xpcompiler implements. fmt/doc/lsp/repl/split and the
+// llvm/lysogen backends are not ported yet and fail loudly
+// as unknown options instead of pretending.
+
+pulse driver_shell_quote(path: str) -> str {
+    shadow out: str = "'"
+    shadow i: int = 0
+    while i < path.len() {
+        if path.byte_at(i) == 39u8 {
+            out = f"{out}'\\''"
+        } else {
+            out = f"{out}{path.slice(i, i + 1)}"
+        }
+        i += 1
+    }
+    return f"{out}'"
+}
+
+// Compile emitted C++ to session.output with $CXX (default
+// c++), linking the xprt runtime object when the emitted
+// code references it. The generated source stays next to
+// the output as <output>_gen.cpp, as stage 0 leaves it.
+pulse driver_finish_build(code: str, session: Session) -> int {
+    atom gen: str = f"{session.output}_gen.cpp"
+    probe io_write(gen, code) {
+        diverge Result.Ok(n) -> { }
+        diverge Result.Err(e) -> {
+            eprint(f"xpcompiler: cannot write {gen}: {e.message}\n")
+            return 1
+        }
+    }
+    shadow cxx: str = "c++"
+    probe os_env_get("CXX") {
+        diverge Option.Some(v) -> { if v != "" { cxx = v } }
+        diverge Option.None -> { }
+    }
+    shadow home: str = ""
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(v) -> { home = v }
+        diverge Option.None -> { }
+    }
+    shadow candidates: Vec<str> = spawn Vec<str> {}
+    probe os_env_get("XPHAGE_XPRT") {
+        diverge Option.Some(v) -> { if v != "" { candidates.push(v) } }
+        diverge Option.None -> { }
+    }
+    candidates.push("build/std/xprt/xprt.o")
+    candidates.push("build/xprt_lib.o")
+    if home != "" {
+        candidates.push(f"{home}/lib/libxprt.a")
+        candidates.push(f"{home}/xprt/libxprt.a")
+        candidates.push(f"{home}/build/std/xprt/xprt.o")
+    }
+    shadow xprt: str = ""
+    shadow ci: int = 0
+    while ci < candidates.len() {
+        if xprt == "" && io_exists(candidates.get(ci)) {
+            xprt = candidates.get(ci)
+        }
+        ci += 1
+    }
+    if str_contains(code, "xprt_") && xprt == "" {
+        eprint("xpcompiler: emitted code needs the xprt runtime, but no runtime object was found (looked for $XPHAGE_XPRT, build/std/xprt/xprt.o, $XPHAGE_HOME/lib/libxprt.a)\n")
+        return 1
+    }
+    shadow cmd: str = f"{cxx} -std=c++17 -O2 {driver_shell_quote(gen)}"
+    if xprt != "" { cmd = f"{cmd} {driver_shell_quote(xprt)}" }
+    cmd = f"{cmd} -o {driver_shell_quote(session.output)} -lpthread -lm -ldl"
+    atom rc: int = os_exec(cmd)
+    if rc != 0 {
+        eprint(f"C++ compilation failed. Check: {gen}\n")
+        return 1
+    }
+    return 0
+}
+
+pulse driver_version(session: Session) -> int {
+    beam "xphage 0.3.4"
+    if session.verbose {
+        beam "binary: xpcompiler"
+        beam f"host: {os_arch()}-{os_platform()}"
+        beam "release: 0.3.4"
+        beam "backends: xil"
+        beam "LLVM version: disabled"
+    }
+    return 0
+}
+
+pulse driver_help() -> int {
+    beam "Usage:"
+    beam "  xpcompiler <files...>                  Check a program"
+    beam "  xpcompiler build <files...>            Compile to a binary (a.out, or -o <out>)"
+    beam "  xpcompiler --emit=xil <files...>       Emit generated C++ (XIL backend)"
+    beam "  xpcompiler --dump-tokens <files...>    Dump lexer tokens"
+    beam "  xpcompiler --dump-ast <files...>       Dump AST"
+    beam "  xpcompiler --dump-mir <files...>       Dump MIR"
+    beam "  xpcompiler --no-incremental <files...> Bypass the incremental check cache"
+    beam "  xpcompiler --explain XP3001            Explain a diagnostic code"
+    beam "  xpcompiler --libs                      List stdlib modules"
+    beam "  xpcompiler --version                   Show version"
+    beam "  xpcompiler --version --verbose         Show version details (-vV)"
+    beam ""
+    beam "File Extensions:"
+    beam "  .xp   Single file (all layers)"
+    beam "  .xh   Logic Layer (declarations, forge, nexus)"
+    beam "  .xp0  Execution Layer (entry, logic bodies, events)"
+    return 0
+}
+
+pulse driver_explain(session: Session) -> int {
+    if session.explain_code == "" {
+        beam "Diagnostic codes with explanations:"
+        atom codes: Vec<str> = explain_codes()
+        shadow i: int = 0
+        while i < codes.len() {
+            beam f"  {codes.get(i)}"
+            i += 1
+        }
+        beam "Run `xphage --explain XP3001` for one code in full."
+        return 0
+    }
+    shadow code: str = session.explain_code
+    if !str_starts_with(code, "XP") { code = f"XP{code}" }
+    atom text: str = explain_text(code)
+    if text == "" {
+        eprint(f"no explanation for `{code}` (run `xphage --explain` to list known codes)\n")
+        return 1
+    }
+    print(text)
+    return 0
+}
+
 pulse main() -> int {
     atom args: Vec<str> = os_args()
     atom session: Session = session_from_args(args)
+    if session.command == "version" { return driver_version(session) }
+    if session.command == "help" { return driver_help() }
+    if session.command == "explain" { return driver_explain(session) }
+    if session.command == "libs" {
+        print(libs_listing())
+        return 0
+    }
+    if session.command == "unknown" {
+        eprint(f"xpcompiler: unknown option `{session.explain_code}` (run `xpcompiler --help`)\n")
+        return 2
+    }
     if session.input == "" {
-        beam "usage: xpcompiler [--dump-tokens] [--dump-ast] [--dump-mir] [--emit=xil] [--no-incremental] <file.xp> [more files...]"
+        beam "usage: xpcompiler [build] [--dump-tokens] [--dump-ast] [--dump-mir] [--emit=xil] [--no-incremental] <file.xp> [more files...]"
         return 2
     }
     // Names from every input file are visible to every other input
@@ -431,7 +581,7 @@ pulse main() -> int {
         i += 1
     }
     shadow worst: int = 0
-    if session.emit_xil && session.inputs.len() > 1 {
+    if (session.emit_xil || session.command == "build") && session.inputs.len() > 1 {
         // Several files, one program: each file checks on
         // its own first (per-file diagnostics, the orphan
         // rule), then the merged module emits as one.
@@ -504,6 +654,9 @@ pulse driver_emit_multi(session: Session, lib_names: ref Vec<str>) -> int {
     if emitted.error != "" {
         eprint(f"xpcompiler: --emit=xil does not support {emitted.error} yet\n")
         return 1
+    }
+    if session.command == "build" {
+        return driver_finish_build(emitted.code, session)
     }
     beam emitted.code
     return 0

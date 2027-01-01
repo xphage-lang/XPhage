@@ -25,6 +25,19 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) gained driver parity
+  for the everyday command line: `build` compiles a
+  program to a binary (`a.out`, or `-o <out>`, honouring
+  `$CXX` and linking the xprt runtime object when the
+  emitted code needs it, generated source left as
+  `<out>_gen.cpp` as the main compiler leaves it),
+  `--version`/`-vV`, `--help`, `--explain XPxxxx` (all
+  79 explanations byte-identical to the main compiler)
+  and `--libs` (the 31 stdlib modules with their
+  descriptions, declared-only modules labelled).
+  Unknown options fail loudly instead of being checked
+  as files. `fmt`/`doc`/`lsp`/`repl`/`split` and the
+  LLVM/Lysogen backends are not ported yet.
 - xpcompiler (bootstrap compiler) now compiles the
   extended numeric types with the main compiler's
   semantics exact: `decimal` (exact base-10,
