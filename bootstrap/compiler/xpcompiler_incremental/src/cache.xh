@@ -15,7 +15,9 @@
 // compiler must never replay as this compiler's answer.
 // v3: `?` diagnostics XP2040-XP2045 and shape-based
 // try-shape checking.
-atom INCREMENTAL_VERSION: int = 3
+// v4: XP2056 char cast rules, deep elif chains reaching
+// borrowck, exponent/underscore/float-suffix literals.
+atom INCREMENTAL_VERSION: int = 4
 
 forge IncrementalRecord {
     key: str = ""

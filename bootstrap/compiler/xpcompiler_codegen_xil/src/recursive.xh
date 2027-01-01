@@ -1,0 +1,285 @@
+// xpcompiler_codegen_xil recursive types -- forge/enum
+// definition ordering and the type walks that must survive
+// recursion (stage 0's transpiler does the same job in
+// transpiler.cpp's Types section: forward-declare every
+// forge/enum, then emit definitions in dependency order).
+//
+// A forge/enum may name itself -- or a cycle of types --
+// through an indirection: Vec<T>, Map<K, V> and Set<T>
+// hold their elements behind a heap buffer, and a closure
+// type holds its parameter/return types behind
+// std::function, so the C++ definition only needs the
+// forward declaration emit.xh already writes (Json is
+// exactly this: Arr(Vec<Json>), Obj(Map<str, Json>)).
+// Only a type embedded by value -- a field or payload
+// whose type is the forge/enum itself, a tuple element,
+// an `own` field -- needs the complete definition first.
+// Definitions therefore go out in by-value dependency
+// order, stable in source order among the ready set, and
+// a by-value cycle (forge Node { next: Node }, enum
+// E { Wrap(E) }, Node { next: Option<Node> } after
+// monomorphisation) has no finite layout on any backend:
+// it fails loudly with the cycle named, where stage 0
+// leaks a C++ incomplete-type error. A mixed cycle --
+// enum Expr { Group(Box) } with forge Box { items:
+// Vec<Expr> } -- is fine here (Box first, then Expr);
+// stage 0's dependency scan counts the Vec<Expr> as a
+// dependency too and its emission fails, a stage-0 limit
+// this backend does not reproduce.
+
+pulse xil_collect_direct(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str, out: mut_ref Vec<str>) -> int {
+    atom text: str = str_trim(ty)
+    // A stored borrow is XP3007 before codegen; a reference
+    // member would need only the forward declaration anyway.
+    if str_starts_with(text, "ref ") || str_starts_with(text, "mut_ref ") { return 0 }
+    atom bare: str = xil_bare_type(text)
+    if xil_is_closure_type(bare) { return 0 }
+    if xil_vec_elem(bare) != "" { return 0 }
+    if xil_map_args(bare).len() == 2 { return 0 }
+    if xil_set_elem(bare) != "" { return 0 }
+    if str_starts_with(bare, "(") && str_ends_with(bare, ")") {
+        atom elems: Vec<str> = xil_split_types(bare.slice(1, bare.len() - 1))
+        shadow i: int = 0
+        while i < elems.len() {
+            xil_collect_direct(ctx, nodes, elems.get(i), out)
+            i += 1
+        }
+        return 0
+    }
+    if xil_find_type(ctx, nodes, bare) >= 0 && !vec_contains(out, bare) {
+        out.push(bare)
+    }
+    return 0
+}
+
+// The forge/enum names one declaration embeds by value:
+// field types (inferred from the default where the field
+// declares none, as xil_emit_forge reads them) and enum
+// payload types, direct embeddings only.
+pulse xil_direct_deps(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, decl: int, out: mut_ref Vec<str>) -> int {
+    atom node = nodes.get(decl)
+    shadow item: int = node.a
+    while item >= 0 {
+        if node.kind == ND_FORGE {
+            shadow ty: str = nodes.get(item).aux
+            if ty == "" && nodes.get(item).a >= 0 {
+                ty = xil_expr_type(ctx, nodes, body, nodes.get(item).a)
+            }
+            if ty != "" { xil_collect_direct(ctx, nodes, ty, out) }
+        } else {
+            atom payload: Vec<str> = xil_split_types(nodes.get(item).aux)
+            shadow pi: int = 0
+            while pi < payload.len() {
+                xil_collect_direct(ctx, nodes, payload.get(pi), out)
+                pi += 1
+            }
+        }
+        item = nodes.get(item).c
+    }
+    return 0
+}
+
+pulse xil_type_ready(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, decl: int, emitted: ref Vec<str>) -> bool {
+    shadow deps: Vec<str> = spawn Vec<str> {}
+    xil_direct_deps(ctx, nodes, body, decl, deps)
+    shadow i: int = 0
+    while i < deps.len() {
+        if !vec_contains(emitted, deps.get(i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+// One by-value cycle among the unemitted declarations, as
+// "A -> B -> A", for the loud failure. Depth-first over
+// direct dependencies that are themselves unemitted; a
+// name already on the path closes the cycle.
+pulse xil_cycle_dfs(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, name: str, emitted: ref Vec<str>, path: mut_ref Vec<str>, done: mut_ref Vec<str>) -> str {
+    shadow at: int = 0
+    while at < path.len() {
+        if path.get(at) == name {
+            shadow cycle: str = name
+            shadow i: int = at + 1
+            while i < path.len() {
+                cycle = f"{cycle} -> {path.get(i)}"
+                i += 1
+            }
+            return f"{cycle} -> {name}"
+        }
+        at += 1
+    }
+    if vec_contains(done, name) { return "" }
+    atom decl: int = xil_find_type(ctx, nodes, name)
+    if decl < 0 { return "" }
+    path.push(name)
+    shadow deps: Vec<str> = spawn Vec<str> {}
+    xil_direct_deps(ctx, nodes, body, decl, deps)
+    shadow i: int = 0
+    while i < deps.len() {
+        if !vec_contains(emitted, deps.get(i)) {
+            atom found: str = xil_cycle_dfs(ctx, nodes, body, deps.get(i), emitted, path, done)
+            if found != "" { return found }
+        }
+        i += 1
+    }
+    path.pop()
+    done.push(name)
+    return ""
+}
+
+pulse xil_by_value_cycle(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, emitted: ref Vec<str>) -> str {
+    shadow path: Vec<str> = spawn Vec<str> {}
+    shadow done: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < ctx.type_decls.len() {
+        atom name: str = nodes.get(ctx.type_decls.get(i)).text
+        if !vec_contains(emitted, name) {
+            atom found: str = xil_cycle_dfs(ctx, nodes, body, name, emitted, path, done)
+            if found != "" { return found }
+        }
+        i += 1
+    }
+    return ""
+}
+
+// Emit every forge/enum definition in by-value dependency
+// order. Indirection-only recursion (Json, a tree forge, a
+// mutually recursive pair through containers) needs no
+// order at all beyond the forward declarations; a
+// by-value cycle fails loudly with the cycle named.
+pulse xil_emit_types(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody) -> str {
+    shadow out: str = ""
+    shadow emitted: Vec<str> = spawn Vec<str> {}
+    shadow progress: int = 1
+    while emitted.len() < ctx.type_decls.len() && progress == 1 {
+        progress = 0
+        shadow i: int = 0
+        while i < ctx.type_decls.len() {
+            atom decl: int = ctx.type_decls.get(i)
+            if !vec_contains(emitted, nodes.get(decl).text) && xil_type_ready(ctx, nodes, body, decl, emitted) {
+                if nodes.get(decl).kind == ND_FORGE {
+                    out = f"{out}{xil_emit_forge(ctx, nodes, body, decl)}"
+                } else {
+                    out = f"{out}{xil_emit_enum(ctx, nodes, body, decl)}"
+                }
+                if ctx.error != "" { return "" }
+                emitted.push(nodes.get(decl).text)
+                progress = 1
+            }
+            i += 1
+        }
+    }
+    if emitted.len() < ctx.type_decls.len() {
+        ctx.error = f"by-value recursive forge/enum definitions ({xil_by_value_cycle(ctx, nodes, body, emitted)})"
+        return ""
+    }
+    return out
+}
+
+// Whether a type contains a closure anywhere inside (forge
+// fields, enum payloads, container elements): such values
+// have no equality/ordering/printing in stage 0
+// (XP2064/67). The walk is exact on recursive types: a
+// forge/enum already being walked is not re-entered, since
+// the first walk covers everything reachable from it.
+pulse xil_contains_closure_seen(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str, seen: mut_ref Vec<str>) -> bool {
+    atom bare: str = xil_bare_type(str_trim(ty))
+    if xil_is_closure_type(bare) { return true }
+    atom elem: str = xil_vec_elem(bare)
+    if elem != "" { return xil_contains_closure_seen(ctx, nodes, elem, seen) }
+    atom kv: Vec<str> = xil_map_args(bare)
+    if kv.len() == 2 {
+        return xil_contains_closure_seen(ctx, nodes, kv.get(0), seen) || xil_contains_closure_seen(ctx, nodes, kv.get(1), seen)
+    }
+    atom set_elem: str = xil_set_elem(bare)
+    if set_elem != "" { return xil_contains_closure_seen(ctx, nodes, set_elem, seen) }
+    if str_starts_with(bare, "(") && str_ends_with(bare, ")") {
+        atom elems: Vec<str> = xil_split_types(bare.slice(1, bare.len() - 1))
+        shadow i: int = 0
+        while i < elems.len() {
+            if xil_contains_closure_seen(ctx, nodes, elems.get(i), seen) { return true }
+            i += 1
+        }
+        return false
+    }
+    atom decl: int = xil_find_type(ctx, nodes, bare)
+    if decl < 0 { return false }
+    if vec_contains(seen, bare) { return false }
+    seen.push(bare)
+    shadow item: int = nodes.get(decl).a
+    while item >= 0 {
+        if nodes.get(decl).kind == ND_FORGE {
+            shadow fty: str = nodes.get(item).aux
+            if fty != "" && xil_contains_closure_seen(ctx, nodes, fty, seen) { return true }
+        } else {
+            atom payload: Vec<str> = xil_split_types(nodes.get(item).aux)
+            shadow pi: int = 0
+            while pi < payload.len() {
+                if xil_contains_closure_seen(ctx, nodes, payload.get(pi), seen) { return true }
+                pi += 1
+            }
+        }
+        item = nodes.get(item).c
+    }
+    return false
+}
+
+pulse xil_type_contains_closure(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool {
+    shadow seen: Vec<str> = spawn Vec<str> {}
+    return xil_contains_closure_seen(ctx, nodes, ty, seen)
+}
+
+// Stage 0's XP2074 key rule: Map keys and Set elements are
+// int-family, bool, char, str, or a forge/enum built only
+// from those -- no float, container or closure anywhere
+// inside. The front end does not diagnose XP2074 yet, so
+// codegen fails loudly by name instead of emitting a
+// program stage 0 rejects. Exact on recursive types: a
+// type met again on its own walk is a by-value cycle or
+// hides a container, either way not a key; a type proven
+// once stays proven for sibling fields.
+pulse xil_key_supported_seen(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str, visiting: mut_ref Vec<str>, proven: mut_ref Vec<str>) -> bool {
+    atom bare: str = xil_bare_type(str_trim(ty))
+    if bare == "int" || bare == "bool" || bare == "str" || bare == "char" { return true }
+    if bare == "u8" || bare == "i8" || bare == "u16" || bare == "i16" { return true }
+    if bare == "u32" || bare == "i32" || bare == "u64" || bare == "i64" { return true }
+    if bare == "usize" || bare == "isize" { return true }
+    if str_starts_with(bare, "(") && str_ends_with(bare, ")") {
+        atom elems: Vec<str> = xil_split_types(bare.slice(1, bare.len() - 1))
+        shadow i: int = 0
+        while i < elems.len() {
+            if !xil_key_supported_seen(ctx, nodes, elems.get(i), visiting, proven) { return false }
+            i += 1
+        }
+        return true
+    }
+    atom decl: int = xil_find_type(ctx, nodes, bare)
+    if decl < 0 { return false }
+    if vec_contains(proven, bare) { return true }
+    if vec_contains(visiting, bare) { return false }
+    visiting.push(bare)
+    shadow item: int = nodes.get(decl).a
+    while item >= 0 {
+        if nodes.get(decl).kind == ND_FORGE {
+            shadow fty: str = nodes.get(item).aux
+            if fty == "" || !xil_key_supported_seen(ctx, nodes, fty, visiting, proven) { return false }
+        } else {
+            atom payload: Vec<str> = xil_split_types(nodes.get(item).aux)
+            shadow pi: int = 0
+            while pi < payload.len() {
+                if !xil_key_supported_seen(ctx, nodes, payload.get(pi), visiting, proven) { return false }
+                pi += 1
+            }
+        }
+        item = nodes.get(item).c
+    }
+    visiting.pop()
+    proven.push(bare)
+    return true
+}
+
+pulse xil_key_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool {
+    shadow visiting: Vec<str> = spawn Vec<str> {}
+    shadow proven: Vec<str> = spawn Vec<str> {}
+    return xil_key_supported_seen(ctx, nodes, ty, visiting, proven)
+}

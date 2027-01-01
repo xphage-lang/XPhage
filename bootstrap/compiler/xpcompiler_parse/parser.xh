@@ -375,7 +375,10 @@ pulse p_parse_block(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<
 
 
 // if / elif / else, desugared: elif is a nested if in the else
-// block, chained as deep as the source goes.
+// block, chained as deep as the source goes. The else block
+// hangs off the then-block's c link and the if node carries
+// aux "else" -- MIR building reads exactly that shape, for
+// the outer if and every nested elif alike.
 pulse p_parse_if(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
     atom tok = p_bump(p, toks)
     atom node: int = ast_new(nodes, ND_IF, "", tok.lo, tok.hi)
@@ -383,40 +386,15 @@ pulse p_parse_if(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Nod
     if p_at(p, toks, "{") {
         ast_set_b(nodes, node, p_parse_block(p, toks, nodes, diags))
     }
-    shadow else_block: int = -1
-    if p_at(p, toks, "elif") {
-        // Parse the elif as an if by rewriting the keyword token
-        // positionally: consume elif, then build the nested if.
-        atom elif_tok = p_bump(p, toks)
-        atom nested: int = ast_new(nodes, ND_IF, "", elif_tok.lo, elif_tok.hi)
-        ast_set_a(nodes, nested, p_parse_expr(p, toks, nodes, diags, 1))
-        if p_at(p, toks, "{") {
-            ast_set_b(nodes, nested, p_parse_block(p, toks, nodes, diags))
+    if p_at(p, toks, "elif") || p_at(p, toks, "else") {
+        atom else_block: int = p_parse_else_tail(p, toks, nodes, diags)
+        if else_block >= 0 {
+            shadow with_else = nodes.get(node)
+            with_else.aux = "else"
+            nodes.set(node, with_else)
+            atom then_block: int = nodes.get(node).b
+            if then_block >= 0 { ast_set_c(nodes, then_block, else_block) }
         }
-        // Chain further elif/else onto the nested if.
-        shadow nested_else: int = -1
-        if p_at(p, toks, "elif") || p_at(p, toks, "else") {
-            nested_else = p_parse_else_tail(p, toks, nodes, diags)
-        }
-        if nested_else >= 0 {
-            atom nested_then: int = nodes.get(nested).b
-            if nested_then >= 0 { ast_set_c(nodes, nested_then, nested_else) }
-        }
-        else_block = ast_new(nodes, ND_BLOCK, "", elif_tok.lo, elif_tok.hi)
-        ast_set_a(nodes, else_block, nested)
-    } else {
-        if p_eat(p, toks, "else") {
-            if p_at(p, toks, "{") {
-                else_block = p_parse_block(p, toks, nodes, diags)
-            }
-        }
-    }
-    if else_block >= 0 {
-        shadow with_else = nodes.get(node)
-        with_else.aux = "else"
-        nodes.set(node, with_else)
-        atom then_block: int = nodes.get(node).b
-        if then_block >= 0 { ast_set_c(nodes, then_block, else_block) }
     }
     return node
 }
@@ -432,8 +410,13 @@ pulse p_parse_else_tail(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref 
         }
         if p_at(p, toks, "elif") || p_at(p, toks, "else") {
             atom tail: int = p_parse_else_tail(p, toks, nodes, diags)
-            atom nested_then: int = nodes.get(nested).b
-            if nested_then >= 0 && tail >= 0 { ast_set_c(nodes, nested_then, tail) }
+            if tail >= 0 {
+                shadow with_else = nodes.get(nested)
+                with_else.aux = "else"
+                nodes.set(nested, with_else)
+                atom nested_then: int = nodes.get(nested).b
+                if nested_then >= 0 { ast_set_c(nodes, nested_then, tail) }
+            }
         }
         atom block: int = ast_new(nodes, ND_BLOCK, "", elif_tok.lo, elif_tok.hi)
         ast_set_a(nodes, block, nested)

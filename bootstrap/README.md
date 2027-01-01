@@ -88,6 +88,8 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/closure.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/try.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/recursive.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/cast.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
@@ -132,7 +134,7 @@ and nexus selection (generic instantiation from arguments,
 explicit type arguments and expected types; bound checking,
 method and associated-function selection, impl validation,
 coherence and the orphan rule -- stage-0 codes XP2002-XP2019,
-XP2022, XP2023, XP2050, XP2057-XP2060, XP2065, XP2078),
+XP2022, XP2023, XP2050, XP2056-XP2060, XP2065, XP2078),
 ownership checking (XP3001-XP3008, stage-0 codes/messages),
 lint, a real MIR CFG (blocks, terminators, locals;
 reachability + liveness dataflow) and XIL code generation
@@ -168,8 +170,11 @@ stage 0; an unresolved package link fails loudly in
 codegen by name.
 
 Code generation covers the subset above -- examples 01/02/
-03/04/07 and forge/enum/probe/Vec/Map/Set/closure/generic/
-nexus-method/realm programs (block, nested and file-scope
+03/04/07/08 and forge/enum/probe/Vec/Map/Set/closure/generic/
+nexus-method/realm/recursive-type programs (recursion
+through Vec/Map/Set or a closure type, Json included; a
+by-value cycle fails loudly with the cycle named), with
+`cast(x, T)` and Unicode-scalar `char` at stage 0's rules (block, nested and file-scope
 realms, `use` aliases, qualified globals, multi-file
 package programs emitted as one merged module) compile
 through
@@ -177,8 +182,8 @@ through
 stderr and exit code match stage 0 exactly -- but
 xpcompiler cannot yet compile itself to a binary: that is
 the stage-2 goal, gated on the remaining codegen coverage
-(`?`, recursive types, declared-only runtime pulses) and
-driver parity.
+(declared-only runtime pulses, vortex/catch/finally,
+decimal/bigint/SIMD) and driver parity.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 

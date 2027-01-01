@@ -136,12 +136,13 @@ proves it -- never on a claim.
   byte-identical to stage 0, including the option_unwrap
   panic path; examples 05/06 stop loudly at reached
   declared-only runtime pulses (xprt_task_spawn,
-  xprt_crypt_hash), 08 at recursive forge/enum definitions,
-  09 at a reached declared-only runtime pulse. The panic
-  builtin and the str byte_at/char_len_at/slice methods
-  the stdlib bodies are written with emit with stage 0's
-  panic contract; char_at stays loud (this backend's char
-  is a C++ char, stage 0's is a Unicode scalar). Realm
+  xprt_crypt_hash), 09 at a reached declared-only runtime
+  pulse (xprt_byte_str). The panic builtin and the str
+  byte_at/char_at/char_len_at/slice methods the stdlib
+  bodies are written with emit with stage 0's panic
+  contract; char is a Unicode scalar (char32_t) as in
+  stage 0, with UTF-8 encoding on beam/f-strings and
+  U+FFFD for invalid char_at sequences. Realm
   declarations flatten in `xpcompiler_resolve`
   (realm.xh/realm_rewrite.xh) to qualified names before
   resolution, stage 0's own registration shape: block and
@@ -191,11 +192,41 @@ proves it -- never on a claim.
   diagnostics match stage 0 code for code. Stage 0 limit
   xpcompiler does not reproduce: `?` inside a spawn field
   breaks stage 0's C++ emission but works here.
-  Unsupported constructs
-  (unresolved package
-  `~link`, tuple/list spawn, enum discriminants, recursive
-  forge/enum definitions, unsupported types at any use
-  site) fail loudly by name.
+  Recursive forge/enum definitions emit
+  (codegen_xil/recursive.xh): definitions go out in
+  by-value dependency order over forward declarations, so
+  recursion through Vec/Map/Set or a closure type needs no
+  complete type -- Json's Arr(Vec<Json>) / Obj(Map<str,
+  Json>), tree forges, mutually recursive pairs through
+  containers, generic recursive specializations -- while a
+  by-value cycle (forge Node { next: Node }, enum
+  E { Wrap(E) }, Node { next: Option<Node> } after
+  monomorphisation) has no finite layout and fails loudly
+  with the cycle named, where stage 0 leaks a C++
+  incomplete-type error. Gate: example 08, the golden
+  stdlib json programs and stage6 enum_forge_eq, plus
+  tree/mutual/generic/closure-field recursive probes,
+  byte-identical to stage 0. Stage 0 limit xpcompiler
+  does not reproduce: a mixed cycle (enum Expr { Group(Box) }
+  with forge Box { items: Vec<Expr> }) works here; stage
+  0's dependency scan counts the Vec<Expr> as a dependency
+  and its emission fails. The `cast(x, T)` builtin emits
+  (codegen_xil/cast.xh) with stage 0's rules: float to
+  integer truncates, saturates and maps NaN to 0, integer
+  to char maps a non-scalar to U+FFFD, other scalar casts
+  are plain conversions, and a non-scalar target fails
+  loudly by name; XP2056 (only integers cast to char, char
+  casts only to an integer type) matches stage 0. Two
+  front-end gaps the json gate exposed are fixed with it:
+  elif chains deeper than one elif now reach MIR building
+  and borrowck whole (the nested if carries the else
+  marker), and numeric literals lex as stage 0 lexes them
+  (exponents with or without a fraction, digit separators,
+  hex/binary with suffixes, f32/f64 suffixes). Unsupported
+  constructs (unresolved package `~link`, tuple/list
+  spawn, enum discriminants, by-value recursive
+  definitions, unsupported types at any use site) fail
+  loudly by name.
 - Incremental check is wired in the driver (default on,
   `--no-incremental` to bypass): results cache under a
   fingerprint of source + path + linked module bodies +
@@ -240,7 +271,8 @@ XP2015 missing method, XP2016 unknown nexus, XP2017 signature
 mismatch, XP2018 extra method, XP2019 no such method/field/
 variant, XP2022 duplicate impl, XP2023 orphan impl, XP2042
 `?` on a non-Result/Option, XP2050 sized numeric mismatch,
-XP2052 unsigned negation, XP2055 char arithmetic, XP2057/
+XP2052 unsigned negation, XP2055 char arithmetic, XP2056
+char cast, XP2057/
 XP2058 str methods, XP2059 indexing, XP2060 closure
 parameter, XP2065 mismatched types, XP2078 iterating a
 non-Vec, and the `?` family XP2040 (outside a pulse),
@@ -276,9 +308,8 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): recursive forge/enum
-   definitions, reached declared-only runtime pulses,
-   vortex/catch/finally grammar and codegen,
+   dependency -- then LLVM): reached declared-only runtime
+   pulses, vortex/catch/finally grammar and codegen,
    decimal/bigint/SIMD parity. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.
 2. **MIR operand lowering + transforms**: expressions to

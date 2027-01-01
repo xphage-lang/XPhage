@@ -63,17 +63,44 @@ pulse lex(source: str, toks: mut_ref Vec<Token>, diags: mut_ref Vec<Diag>) -> in
         } else { if lex_is_digit(b) {
             atom lo: int = i
             shadow is_float: bool = false
-            while i < n && lex_is_digit(lex_byte(source, i)) { i += 1 }
-            if lex_byte(source, i) == 46 && lex_is_digit(lex_byte(source, i + 1)) {
-                is_float = true
-                i += 1
-                while i < n && lex_is_digit(lex_byte(source, i)) { i += 1 }
+            // Hex/binary: 0xFF, 0b1010_1010u8 -- one token,
+            // suffix included, as stage 0 lexes it.
+            if b == 48 && (lex_byte(source, i + 1) == 120 || lex_byte(source, i + 1) == 88 || lex_byte(source, i + 1) == 98 || lex_byte(source, i + 1) == 66) {
+                shadow hex: bool = lex_byte(source, i + 1) == 120 || lex_byte(source, i + 1) == 88
+                i += 2
+                while i < n && (lex_is_digit(lex_byte(source, i)) || lex_byte(source, i) == 95 || (hex && ((lex_byte(source, i) >= 65 && lex_byte(source, i) <= 70) || (lex_byte(source, i) >= 97 && lex_byte(source, i) <= 102)))) { i += 1 }
+            } else {
+                // Decimal with digit separators (1_000), an
+                // optional fraction, and an exponent with or
+                // without a fraction (1e3, 1.5e-3): stage 0's
+                // number grammar. A trailing e with no digits
+                // after it (or its sign) is not an exponent.
+                while i < n && (lex_is_digit(lex_byte(source, i)) || (lex_byte(source, i) == 95 && lex_is_digit(lex_byte(source, i + 1)))) { i += 1 }
+                if lex_byte(source, i) == 46 && lex_is_digit(lex_byte(source, i + 1)) {
+                    is_float = true
+                    i += 1
+                    while i < n && (lex_is_digit(lex_byte(source, i)) || (lex_byte(source, i) == 95 && lex_is_digit(lex_byte(source, i + 1)))) { i += 1 }
+                }
+                if lex_byte(source, i) == 101 || lex_byte(source, i) == 69 {
+                    shadow look: int = i + 1
+                    if lex_byte(source, look) == 43 || lex_byte(source, look) == 45 { look += 1 }
+                    if lex_is_digit(lex_byte(source, look)) {
+                        is_float = true
+                        i = look
+                        while i < n && lex_is_digit(lex_byte(source, i)) { i += 1 }
+                    }
+                }
             }
-            // Numeric suffix: 0u8, 32u32, 1.5f32.
-            if lex_is_alpha(lex_byte(source, i)) {
+            // Numeric suffix: 0u8, 32u32, 1.5f32. A float
+            // suffix makes the literal a float even without
+            // a fraction or exponent (2f32), as stage 0.
+            if lex_is_alpha(lex_byte(source, i)) && lex_byte(source, i) != 95 {
+                atom suffix_lo: int = i
                 while i < n && (lex_is_alpha(lex_byte(source, i)) || lex_is_digit(lex_byte(source, i))) {
                     i += 1
                 }
+                atom suffix: str = source.slice(suffix_lo, i)
+                if suffix == "f32" || suffix == "f64" || suffix == "f" { is_float = true }
             }
             if is_float {
                 lex_push(toks, TK_FLOAT, source, lo, i)

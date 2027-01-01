@@ -1,0 +1,202 @@
+// xpcompiler_codegen_xil cast + char -- the cast(x, T)
+// builtin and the Unicode-scalar char it converts to and
+// from (stage 0's CastExpr in transpiler_expr.cpp: char is
+// a char32_t there, and the same here).
+//
+// cast is call-shaped in xpcompiler's AST (ident `cast`,
+// the value, then the target type as an ident), exactly as
+// the front end type-checks it. Emission mirrors stage 0:
+//   * to char from anything else: a value that is not a
+//     Unicode scalar becomes U+FFFD, never a truncation;
+//   * float/f32 to an integer type: truncate toward zero,
+//     saturate at the target range, NaN becomes 0;
+//   * everything else scalar: a plain static_cast.
+// A target this backend cannot name (str, a forge/enum, a
+// pointer) fails loudly by name instead of leaking a C++
+// error the way stage 0 does for cast(1, str).
+
+pulse xil_cast_is_int_type(ty: str) -> bool {
+    if ty == "int" || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" { return true }
+    if ty == "isize" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" { return true }
+    return ty == "usize"
+}
+
+pulse xil_cast_is_scalar_type(ty: str) -> bool {
+    if xil_cast_is_int_type(ty) { return true }
+    return ty == "float" || ty == "f32" || ty == "f64" || ty == "double" || ty == "bool" || ty == "char"
+}
+
+// Generated-code helpers for cast and char: float-to-int
+// saturation, int-to-char scalar validation, UTF-8
+// encoding of a char for beam/f-strings, and str.char_at
+// decoding with stage 0's invalid-sequence contract
+// (U+FFFD, never a panic; the index itself panics with
+// the str.<method> message, exit 101).
+pulse xil_cast_preamble() -> str {
+    shadow out: str = ""
+    out = f"{out}template <class T> static T xp_f2i(double v) " + "{\n"
+    out = f"{out}    if (v != v) return 0;\n"
+    out = f"{out}    constexpr double lo = (double)std::numeric_limits<T>::min();\n"
+    out = f"{out}    constexpr double hi = (double)std::numeric_limits<T>::max();\n"
+    out = f"{out}    if (v <= lo) return std::numeric_limits<T>::min();\n"
+    out = f"{out}    if (v >= hi) return std::numeric_limits<T>::max();\n"
+    out = f"{out}    return static_cast<T>(v);\n" + "}\n"
+    out = f"{out}static char32_t xp_to_char(unsigned long long v) " + "{\n"
+    out = f"{out}    if (v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF)) return (char32_t)0xFFFD;\n"
+    out = f"{out}    return (char32_t)v;\n" + "}\n"
+    out = f"{out}static std::string xp_str(char32_t v) " + "{\n"
+    out = f"{out}    unsigned int cp = (unsigned int)v;\n"
+    out = f"{out}    std::string s;\n"
+    out = f"{out}    if (cp < 0x80) " + "{ s += (char)cp; return s; }\n"
+    out = f"{out}    if (cp < 0x800) " + "{ s += (char)(0xC0 | (cp >> 6)); s += (char)(0x80 | (cp & 0x3F)); return s; }\n"
+    out = f"{out}    if (cp < 0x10000) " + "{ s += (char)(0xE0 | (cp >> 12)); s += (char)(0x80 | ((cp >> 6) & 0x3F)); s += (char)(0x80 | (cp & 0x3F)); return s; }\n"
+    out = f"{out}    s += (char)(0xF0 | (cp >> 18)); s += (char)(0x80 | ((cp >> 12) & 0x3F)); s += (char)(0x80 | ((cp >> 6) & 0x3F)); s += (char)(0x80 | (cp & 0x3F)); return s;\n" + "}\n"
+    out = f"{out}static char32_t xp_str_char_at(const std::string& s, long long i) " + "{\n"
+    out = f"{out}    if (i < 0 || (size_t)i >= s.size()) xp_str_oob(\"char_at\", i, s.size());\n"
+    out = f"{out}    unsigned char b0 = (unsigned char)s[(size_t)i];\n"
+    out = f"{out}    int n = b0 < 0x80 ? 1 : (b0 >> 5) == 6 ? 2 : (b0 >> 4) == 14 ? 3 : (b0 >> 3) == 30 ? 4 : 1;\n"
+    out = f"{out}    if (n == 1) return b0 < 0x80 ? (char32_t)b0 : (char32_t)0xFFFD;\n"
+    out = f"{out}    if ((size_t)i + (size_t)n > s.size()) return (char32_t)0xFFFD;\n"
+    out = f"{out}    unsigned int cp = n == 2 ? (b0 & 0x1F) : n == 3 ? (b0 & 0x0F) : (b0 & 0x07);\n"
+    out = f"{out}    for (int k = 1; k < n; k++) " + "{\n"
+    out = f"{out}        unsigned char c = (unsigned char)s[(size_t)i + (size_t)k];\n"
+    out = f"{out}        if ((c & 0xC0) != 0x80) return (char32_t)0xFFFD;\n"
+    out = f"{out}        cp = (cp << 6) | (c & 0x3F);\n    " + "}\n"
+    out = f"{out}    unsigned int lo = n == 2 ? 0x80 : n == 3 ? 0x800 : 0x10000;\n"
+    out = f"{out}    if (cp < lo || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return (char32_t)0xFFFD;\n"
+    out = f"{out}    return (char32_t)cp;\n" + "}\n\n"
+    return out
+}
+
+// One hex digit's value, -1 when not a hex digit.
+pulse xil_hex_value(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+// A char literal as a char32_t codepoint value. The token
+// text keeps its quotes ('a', '\n', '\u{1F600}', a raw
+// UTF-8 scalar); decoding it here means the emitted C++
+// never depends on the C++ compiler's multichar or
+// universal-character rules. Anything that is not exactly
+// one scalar fails loudly by name.
+pulse xil_char_literal(ctx: mut_ref XilCtx, text: str) -> str {
+    if text.len() < 3 || text.byte_at(0) != 39u8 || text.byte_at(text.len() - 1) != 39u8 {
+        ctx.error = f"char literal {text}"
+        return "0"
+    }
+    atom inner: str = text.slice(1, text.len() - 1)
+    if inner.len() >= 2 && inner.byte_at(0) == 92u8 {
+        atom esc: int = cast(inner.byte_at(1), int)
+        if esc == 117 && inner.len() >= 4 && inner.byte_at(2) == 123u8 && inner.byte_at(inner.len() - 1) == 125u8 {
+            shadow cp: int = 0
+            shadow i: int = 3
+            while i < inner.len() - 1 {
+                atom digit: int = xil_hex_value(cast(inner.byte_at(i), int))
+                if digit < 0 {
+                    ctx.error = f"char literal {text}"
+                    return "0"
+                }
+                cp = cp * 16 + digit
+                i += 1
+            }
+            return f"((char32_t){cp})"
+        }
+        if inner.len() != 2 {
+            ctx.error = f"char literal {text}"
+            return "0"
+        }
+        if esc == 110 { return "((char32_t)10)" }
+        if esc == 116 { return "((char32_t)9)" }
+        if esc == 114 { return "((char32_t)13)" }
+        if esc == 48 { return "((char32_t)0)" }
+        if esc == 92 { return "((char32_t)92)" }
+        if esc == 39 { return "((char32_t)39)" }
+        if esc == 34 { return "((char32_t)34)" }
+        ctx.error = f"char literal {text}"
+        return "0"
+    }
+    // One raw UTF-8 scalar, decoded by hand.
+    atom b0: int = cast(inner.byte_at(0), int)
+    shadow need: int = 1
+    if b0 >= 240 { need = 4 } else { if b0 >= 224 { need = 3 } else { if b0 >= 192 { need = 2 } } }
+    if inner.len() != need {
+        ctx.error = f"char literal {text}"
+        return "0"
+    }
+    shadow cp: int = b0
+    if need == 2 { cp = b0 - 192 }
+    if need == 3 { cp = b0 - 224 }
+    if need == 4 { cp = b0 - 240 }
+    shadow i: int = 1
+    while i < need {
+        cp = cp * 64 + (cast(inner.byte_at(i), int) - 128)
+        i += 1
+    }
+    return f"((char32_t){cp})"
+}
+
+// cast(value, Target): the value emitted once, converted
+// with stage 0's rules above.
+pulse xil_cast_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    shadow args: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = node.b
+    while arg >= 0 {
+        args.push(arg)
+        arg = nodes.get(arg).c
+    }
+    if args.len() != 2 || nodes.get(args.get(1)).kind != ND_IDENT {
+        ctx.error = "cast without a target type"
+        return "0"
+    }
+    atom target: str = nodes.get(args.get(1)).text
+    if !xil_cast_is_scalar_type(target) {
+        ctx.error = f"cast to {target}"
+        return "0"
+    }
+    atom from: str = xil_bare_type(xil_expr_type(ctx, nodes, body, args.get(0)))
+    atom value: str = xil_expr(ctx, nodes, body, args.get(0))
+    if target == "char" && from != "char" {
+        return f"xp_to_char((unsigned long long)({value}))"
+    }
+    if xil_cast_is_int_type(target) && (from == "float" || from == "f32" || from == "f64" || from == "double") {
+        return f"xp_f2i<{xil_cpp_type(target)}>((double)({value}))"
+    }
+    return f"static_cast<{xil_cpp_type(target)}>({value})"
+}
+
+// A float literal as C++: digit separators dropped, an
+// f32 suffix becomes C++'s f (single precision kept), an
+// f64 or bare f suffix drops (stage 0's legacy bare f
+// leaks a C++ error there; here it is the float it says).
+pulse xil_float_literal(text: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < text.len() {
+        if text.byte_at(i) != 95u8 {
+            out = f"{out}{text.slice(i, i + 1)}"
+        }
+        i += 1
+    }
+    if str_ends_with(out, "f32") {
+        shadow body: str = out.slice(0, out.len() - 3)
+        if str_find(body, ".") < 0 && str_find(body, "e") < 0 && str_find(body, "E") < 0 {
+            return f"{body}.0f"
+        }
+        return f"{body}f"
+    }
+    if str_ends_with(out, "f64") {
+        return out.slice(0, out.len() - 3)
+    }
+    if str_ends_with(out, "f") && !str_ends_with(out, "ef") {
+        shadow body: str = out.slice(0, out.len() - 1)
+        if str_find(body, ".") < 0 && str_find(body, "e") < 0 && str_find(body, "E") < 0 {
+            return f"{body}.0f"
+        }
+        return f"{body}f"
+    }
+    return out
+}

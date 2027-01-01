@@ -313,10 +313,34 @@ pulse tc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
     }
     if callee.kind == ND_IDENT {
         if callee.text == "cast" {
-            if arg_nodes.len() >= 1 { tc_expr(ctx, nodes, arg_nodes.get(0), -1, diags) }
+            shadow from: str = ""
+            if arg_nodes.len() >= 1 {
+                atom from_ty: int = tc_expr(ctx, nodes, arg_nodes.get(0), -1, diags)
+                from = infer_render(ctx.infer, from_ty)
+            }
             if arg_nodes.len() >= 2 {
                 atom target_node = nodes.get(arg_nodes.get(1))
                 if target_node.kind == ND_IDENT {
+                    // XP2056, stage 0's char cast rules: only
+                    // integers cast to char (an invalid scalar
+                    // becomes U+FFFD), and char casts only to
+                    // an integer type or char. An unknown or
+                    // parameter source type stays deferred.
+                    atom to: str = target_node.text
+                    shadow from_int: bool = from == "int" || from == "i8" || from == "i16" || from == "i32" || from == "i64" || from == "isize" || from == "u8" || from == "u16" || from == "u32" || from == "u64" || from == "usize"
+                    shadow to_int: bool = to == "int" || to == "i8" || to == "i16" || to == "i32" || to == "i64" || to == "isize" || to == "u8" || to == "u16" || to == "u32" || to == "u64" || to == "usize"
+                    shadow from_known: bool = from != "" && from != "unknown" && !str_starts_with(from, "?")
+                    shadow pi: int = 0
+                    while pi < ctx.param_names.len() {
+                        if ctx.param_names.get(pi) == from { from_known = false }
+                        pi += 1
+                    }
+                    if from_known && to == "char" && !from_int && from != "char" {
+                        diag_emit(diags, "XP2056", f"cannot cast `{from}` to `char`", callee.lo, callee.hi)
+                    }
+                    if from == "char" && !to_int && to != "char" && (to == "float" || to == "f32" || to == "f64" || to == "double" || to == "bool" || to == "str") {
+                        diag_emit(diags, "XP2056", f"cannot cast `char` to `{to}`", callee.lo, callee.hi)
+                    }
                     return tc_type_text(ctx, target_node.text)
                 }
             }

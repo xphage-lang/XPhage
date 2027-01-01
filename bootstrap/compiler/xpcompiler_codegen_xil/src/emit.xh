@@ -42,6 +42,12 @@
 // The `?` propagate operator (try.xh) unwraps a
 // Result-like/Option-like enum by variant shape, returning
 // the failure from the enclosing pulse/closure at once.
+// Recursive forge/enum definitions (recursive.xh) emit in
+// by-value dependency order over the forward declarations:
+// recursion through Vec/Map/Set or a closure type needs no
+// complete type (Json's Arr(Vec<Json>) / Obj(Map<str,
+// Json>)), while a by-value cycle has no finite layout
+// and fails loudly with the cycle named.
 // Anything else (unresolved package ~link, other methods,
 // tuple/list spawn) fails loudly with
 // the construct named -- never a silent wrong binary.
@@ -202,7 +208,7 @@ pulse xil_cpp_type(ty: str) -> str {
     if ty == "bool" { return "bool" }
     if ty == "str" { return "std::string" }
     if ty == "void" || ty == "" { return "void" }
-    if ty == "char" { return "char" }
+    if ty == "char" { return "char32_t" }
     if ty == "u8" { return "unsigned char" }
     if ty == "i8" { return "signed char" }
     if ty == "u16" { return "unsigned short" }
@@ -311,38 +317,6 @@ pulse xil_type_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool
     return xil_find_type(ctx, nodes, bare) >= 0
 }
 
-// Stage 0's XP2074 key rule: Map keys and Set elements are
-// int-family, bool, char, str, or a forge/enum built only from
-// those -- no float, container or closure anywhere inside.
-// The front end does not diagnose XP2074 yet, so codegen fails
-// loudly by name instead of emitting a program stage 0
-// rejects. Depth-bounded so a recursive forge cannot loop.
-pulse xil_key_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str, depth: int) -> bool {
-    if depth > 32 { return false }
-    atom bare: str = xil_bare_type(ty)
-    if bare == "int" || bare == "bool" || bare == "str" || bare == "char" { return true }
-    if bare == "u8" || bare == "i8" || bare == "u16" || bare == "i16" { return true }
-    if bare == "u32" || bare == "i32" || bare == "u64" || bare == "i64" { return true }
-    if bare == "usize" || bare == "isize" { return true }
-    atom decl: int = xil_find_type(ctx, nodes, bare)
-    if decl < 0 { return false }
-    shadow item: int = nodes.get(decl).a
-    while item >= 0 {
-        if nodes.get(decl).kind == ND_FORGE {
-            if !xil_key_supported(ctx, nodes, nodes.get(item).aux, depth + 1) { return false }
-        } else {
-            atom payload: Vec<str> = xil_split_types(nodes.get(item).aux)
-            shadow pi: int = 0
-            while pi < payload.len() {
-                if !xil_key_supported(ctx, nodes, payload.get(pi), depth + 1) { return false }
-                pi += 1
-            }
-        }
-        item = nodes.get(item).c
-    }
-    return true
-}
-
 pulse xil_check_type(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, ty: str) -> int {
     if ctx.error != "" { return 0 }
     if !xil_type_supported(ctx, nodes, ty) {
@@ -364,14 +338,14 @@ pulse xil_check_type(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, ty: str) -> int 
     if elem != "" { return xil_check_type(ctx, nodes, elem) }
     atom kv: Vec<str> = xil_map_args(ty)
     if kv.len() == 2 {
-        if !xil_key_supported(ctx, nodes, kv.get(0), 0) {
+        if !xil_key_supported(ctx, nodes, kv.get(0)) {
             ctx.error = f"Map key type {kv.get(0)}"
             return 0
         }
         return xil_check_type(ctx, nodes, kv.get(1))
     }
     atom set_elem: str = xil_set_elem(ty)
-    if set_elem != "" && !xil_key_supported(ctx, nodes, set_elem, 0) {
+    if set_elem != "" && !xil_key_supported(ctx, nodes, set_elem) {
         ctx.error = f"Set element type {set_elem}"
     }
     return 0
@@ -485,7 +459,7 @@ pulse xil_default(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> str {
     if cpp == "std::string" { return "\"\"" }
     if cpp == "bool" { return "false" }
     if cpp == "double" || cpp == "float" { return "0.0" }
-    if cpp == "char" { return "'\\0'" }
+    if cpp == "char32_t" { return "((char32_t)0)" }
     return "0"
 }
 
@@ -561,40 +535,6 @@ pulse xil_renamed(ctx: ref XilCtx, name: str) -> str {
     return xil_cpp_name(name)
 }
 
-// Whether a type contains a closure anywhere inside (forge
-// fields, enum payloads, container elements): such values
-// have no equality/ordering/printing in stage 0 (XP2064/67).
-pulse xil_type_contains_closure(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str, depth: int) -> bool {
-    if depth > 32 { return false }
-    atom bare: str = xil_bare_type(ty)
-    if xil_is_closure_type(bare) { return true }
-    atom elem: str = xil_vec_elem(bare)
-    if elem != "" { return xil_type_contains_closure(ctx, nodes, elem, depth + 1) }
-    atom kv: Vec<str> = xil_map_args(bare)
-    if kv.len() == 2 {
-        return xil_type_contains_closure(ctx, nodes, kv.get(0), depth + 1) || xil_type_contains_closure(ctx, nodes, kv.get(1), depth + 1)
-    }
-    atom set_elem: str = xil_set_elem(bare)
-    if set_elem != "" { return xil_type_contains_closure(ctx, nodes, set_elem, depth + 1) }
-    atom decl: int = xil_find_type(ctx, nodes, bare)
-    if decl < 0 { return false }
-    shadow item: int = nodes.get(decl).a
-    while item >= 0 {
-        if nodes.get(decl).kind == ND_FORGE {
-            if xil_type_contains_closure(ctx, nodes, nodes.get(item).aux, depth + 1) { return true }
-        } else {
-            atom payload: Vec<str> = xil_split_types(nodes.get(item).aux)
-            shadow pi: int = 0
-            while pi < payload.len() {
-                if xil_type_contains_closure(ctx, nodes, payload.get(pi), depth + 1) { return true }
-                pi += 1
-            }
-        }
-        item = nodes.get(item).c
-    }
-    return false
-}
-
 // Whether `name` is a value binding visible here (closure
 // scope, this pulse's locals, or a top-level binding), as
 // opposed to a pulse/type name.
@@ -616,7 +556,8 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
     atom node = nodes.get(idx)
     if node.kind == ND_INT { return "int" }
     if node.kind == ND_FLOAT { return "float" }
-    if node.kind == ND_STR || node.kind == ND_CHAR { return "str" }
+    if node.kind == ND_STR { return "str" }
+    if node.kind == ND_CHAR { return "char" }
     if node.kind == ND_BOOL { return "bool" }
     if node.kind == ND_IDENT {
         // Closure-body scope (params, captures, inner locals)
@@ -669,6 +610,14 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
         if xil_is_bound_name(ctx, body, nodes.get(node.a).text) {
             atom callee_ty: str = xil_expr_type(ctx, nodes, body, node.a)
             if xil_is_closure_type(callee_ty) { return xil_closure_ret(callee_ty) }
+            return "int"
+        }
+        if nodes.get(node.a).text == "cast" {
+            shadow cast_arg: int = node.b
+            if cast_arg >= 0 { cast_arg = nodes.get(cast_arg).c }
+            if cast_arg >= 0 && nodes.get(cast_arg).kind == ND_IDENT {
+                return nodes.get(cast_arg).text
+            }
             return "int"
         }
         atom ret: str = xil_sig_ret(ctx, nodes.get(node.a).text)
@@ -748,11 +697,11 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
                 if callee.text == "to_vec" { return f"Vec<{set_elem}>" }
             }
             // str builtin methods (same table): byte_at is a
-            // u8, char_len_at an int, slice a str. char_at
-            // stays loud in the emitter: this backend's char
-            // is a C++ char, stage 0's is a Unicode scalar.
+            // u8, char_at a char (a Unicode scalar, cast.xh),
+            // char_len_at an int, slice a str.
             if xil_bare_type(xil_expr_type(ctx, nodes, body, callee.a)) == "str" {
                 if callee.text == "byte_at" { return "u8" }
+                if callee.text == "char_at" { return "char" }
                 if callee.text == "char_len_at" { return "int" }
                 if callee.text == "slice" { return "str" }
             }
@@ -920,7 +869,8 @@ pulse xil_args_exp(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody,
     return out
 }
 
-// str builtin method call (byte_at / char_len_at / slice;
+// str builtin method call (byte_at / char_at /
+// char_len_at / slice;
 // len is handled with the container lengths). Bounds
 // behaviour is stage 0's contract: panic with the exact
 // `str.<method>: index ... out of range (len ...)` message,
@@ -937,6 +887,9 @@ pulse xil_str_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     atom bind: str = f"auto&& _xp_s = {recv}; "
     if method == "byte_at" && args.len() == 1 {
         return "([&]{ " + f"{bind}return xp_str_byte_at(_xp_s, (long long)({args.get(0)})); " + "}())"
+    }
+    if method == "char_at" && args.len() == 1 {
+        return "([&]{ " + f"{bind}return xp_str_char_at(_xp_s, (long long)({args.get(0)})); " + "}())"
     }
     if method == "char_len_at" && args.len() == 1 {
         return "([&]{ " + f"{bind}return xp_str_char_len_at(_xp_s, (long long)({args.get(0)})); " + "}())"
@@ -1163,8 +1116,14 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         if digits == "" || digits == "0x" || digits == "0b" { return "0" }
         return digits
     }
-    if node.kind == ND_FLOAT || node.kind == ND_BOOL || node.kind == ND_CHAR {
+    if node.kind == ND_FLOAT {
+        return xil_float_literal(node.text)
+    }
+    if node.kind == ND_BOOL {
         return node.text
+    }
+    if node.kind == ND_CHAR {
+        return xil_char_literal(ctx, node.text)
     }
     if node.kind == ND_STR {
         return xil_string_literal(ctx, nodes, body, node.text)
@@ -1195,7 +1154,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         }
         // Closures (and values containing them) have no
         // operators in stage 0 (XP2064); fail loudly by type.
-        if xil_type_contains_closure(ctx, nodes, xil_expr_type(ctx, nodes, body, node.a), 0) || xil_type_contains_closure(ctx, nodes, xil_expr_type(ctx, nodes, body, node.b), 0) {
+        if xil_type_contains_closure(ctx, nodes, xil_expr_type(ctx, nodes, body, node.a)) || xil_type_contains_closure(ctx, nodes, xil_expr_type(ctx, nodes, body, node.b)) {
             ctx.error = f"operator {node.text} on a closure value"
             return "0"
         }
@@ -1207,7 +1166,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         if node.text == "?" {
             return xil_try_expr(ctx, nodes, body, idx)
         }
-        if xil_type_contains_closure(ctx, nodes, xil_expr_type(ctx, nodes, body, node.a), 0) {
+        if xil_type_contains_closure(ctx, nodes, xil_expr_type(ctx, nodes, body, node.a)) {
             ctx.error = f"operator {node.text} on a closure value"
             return "0"
         }
@@ -1291,7 +1250,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             atom base: str = xil_expr(ctx, nodes, body, nodes.get(node.a).a)
             return f"((long long)({base}).size())"
         }
-        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_bare_type(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) == "str" && (nodes.get(node.a).text == "byte_at" || nodes.get(node.a).text == "char_len_at" || nodes.get(node.a).text == "slice") {
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_bare_type(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) == "str" && (nodes.get(node.a).text == "byte_at" || nodes.get(node.a).text == "char_at" || nodes.get(node.a).text == "char_len_at" || nodes.get(node.a).text == "slice") {
             return xil_str_method(ctx, nodes, body, idx)
         }
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_vec_elem(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) != "" {
@@ -1312,6 +1271,12 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         shadow plain_pulse: int = 0
         if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && !xil_is_bound_name(ctx, body, nodes.get(node.a).text) && xil_sig_ret(ctx, nodes.get(node.a).text) != "" {
             plain_pulse = 1
+        }
+        // The cast builtin (cast.xh): scalar conversion with
+        // stage 0's char/float-to-int rules, unless a local
+        // binding or a declared pulse shadows the name.
+        if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && nodes.get(node.a).text == "cast" && !xil_is_bound_name(ctx, body, "cast") && plain_pulse == 0 {
+            return xil_cast_expr(ctx, nodes, body, idx)
         }
         // The panic builtin: exact message on stderr, exit
         // 101, never returns -- stage 0's contract, and the
@@ -1750,7 +1715,7 @@ pulse xil_emit_forge(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     // in stage 0 (XP2064): the operators exist only so the
     // struct definition compiles, and panic if ever reached
     // (a direct comparison is rejected in xil_expr first).
-    if xil_type_contains_closure(ctx, nodes, node.text, 0) {
+    if xil_type_contains_closure(ctx, nodes, node.text) {
         out = f"{out}    bool operator==(const {xil_cpp_name(node.text)}& o) const " + "{ xp_panic(\"closure equality is not supported\"); return false; }\n"
         out = f"{out}    bool operator!=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this == o); }\n"
         out = f"{out}    bool operator<(const {xil_cpp_name(node.text)}& o) const " + "{ xp_panic(\"closure ordering is not supported\"); return false; }\n"
@@ -1872,7 +1837,7 @@ pulse xil_emit_enum(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
         variant = nodes.get(variant).c
     }
     out = f"{out}    using payload_t = decltype(payload);\n"
-    if xil_type_contains_closure(ctx, nodes, node.text, 0) {
+    if xil_type_contains_closure(ctx, nodes, node.text) {
         out = f"{out}    bool operator==(const {xil_cpp_name(node.text)}& o) const " + "{ xp_panic(\"closure equality is not supported\"); return false; }\n"
         out = f"{out}    bool operator!=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this == o); }\n"
         out = f"{out}    bool operator<(const {xil_cpp_name(node.text)}& o) const " + "{ xp_panic(\"closure ordering is not supported\"); return false; }\n"
@@ -1891,97 +1856,6 @@ pulse xil_emit_enum(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
     out = f"{out}    bool operator<=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(o < *this); }\n"
     out = f"{out}    bool operator>=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this < o); }\n"
     out = f"{out}" + "};\n\n"
-    return out
-}
-
-// Whether every forge/enum type a declaration embeds by value
-// (field types, payload types) is already emitted. Definitions
-// go out in dependency order, not source order, so a forge may
-// embed a forge/enum declared below it -- a C++ struct needs
-// the complete type, a forward declaration is not enough.
-// Every named type inside a (possibly nested container) type
-// text: Map<str, Vec<Forge>> yields ["str", "Forge"].
-pulse xil_collect_type_names(ty: str, out: mut_ref Vec<str>) -> int {
-    atom bare: str = xil_bare_type(ty)
-    if xil_is_closure_type(bare) {
-        atom params: Vec<str> = xil_closure_params(bare)
-        shadow i: int = 0
-        while i < params.len() {
-            xil_collect_type_names(params.get(i), out)
-            i += 1
-        }
-        return xil_collect_type_names(xil_closure_ret(bare), out)
-    }
-    atom elem: str = xil_vec_elem(bare)
-    if elem != "" { return xil_collect_type_names(elem, out) }
-    atom kv: Vec<str> = xil_map_args(bare)
-    if kv.len() == 2 {
-        xil_collect_type_names(kv.get(0), out)
-        return xil_collect_type_names(kv.get(1), out)
-    }
-    atom set_elem: str = xil_set_elem(bare)
-    if set_elem != "" { return xil_collect_type_names(set_elem, out) }
-    out.push(bare)
-    return 0
-}
-
-pulse xil_type_ready(ctx: ref XilCtx, nodes: ref Vec<Node>, decl: int, emitted: ref Vec<str>) -> bool {
-    atom node = nodes.get(decl)
-    shadow item: int = node.a
-    while item >= 0 {
-        shadow deps: Vec<str> = spawn Vec<str> {}
-        if node.kind == ND_FORGE {
-            if nodes.get(item).aux != "" { deps.push(nodes.get(item).aux) }
-        } else {
-            deps = xil_split_types(nodes.get(item).aux)
-        }
-        shadow di: int = 0
-        while di < deps.len() {
-            // Unwrap container layers: a Vec<Forge>,
-            // Map<str, Forge> or Set<Forge> field needs Forge
-            // complete before the enclosing definition.
-            shadow names: Vec<str> = spawn Vec<str> {}
-            xil_collect_type_names(deps.get(di), names)
-            shadow ni: int = 0
-            while ni < names.len() {
-                if xil_find_type(ctx, nodes, names.get(ni)) >= 0 && !vec_contains(emitted, names.get(ni)) {
-                    return false
-                }
-                ni += 1
-            }
-            di += 1
-        }
-        item = nodes.get(item).c
-    }
-    return true
-}
-
-pulse xil_emit_types(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody) -> str {
-    shadow out: str = ""
-    shadow emitted: Vec<str> = spawn Vec<str> {}
-    shadow progress: int = 1
-    while emitted.len() < ctx.type_decls.len() && progress == 1 {
-        progress = 0
-        shadow i: int = 0
-        while i < ctx.type_decls.len() {
-            atom decl: int = ctx.type_decls.get(i)
-            if !vec_contains(emitted, nodes.get(decl).text) && xil_type_ready(ctx, nodes, decl, emitted) {
-                if nodes.get(decl).kind == ND_FORGE {
-                    out = f"{out}{xil_emit_forge(ctx, nodes, body, decl)}"
-                } else {
-                    out = f"{out}{xil_emit_enum(ctx, nodes, body, decl)}"
-                }
-                if ctx.error != "" { return "" }
-                emitted.push(nodes.get(decl).text)
-                progress = 1
-            }
-            i += 1
-        }
-    }
-    if emitted.len() < ctx.type_decls.len() {
-        ctx.error = "recursive forge/enum definitions"
-        return ""
-    }
     return out
 }
 
@@ -2152,7 +2026,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
         }
         item = top.c
     }
-    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cmath>\n#include <cstdlib>\n#include <functional>\n#include <iostream>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
+    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cmath>\n#include <cstdlib>\n#include <functional>\n#include <iostream>\n#include <limits>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
     code = f"{code}{xil_container_preamble()}"
     code = f"{code}template <class T> struct xp_try_return " + "{ T value; };\n\n"
     code = f"{code}[[noreturn]] static void xp_panic(const std::string& msg) " + "{ std::cerr << \"panic: \" << msg << std::endl; std::exit(101); }\n\n"
@@ -2162,12 +2036,12 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     code = f"{code}static std::string xp_str_slice(const std::string& s, long long a, long long b) " + "{ if (a < 0 || b < a || (size_t)b > s.size()) xp_str_oob(\"slice\", a < 0 || b < a ? a : b, s.size()); return s.substr((size_t)a, (size_t)(b - a)); }\n\n"
     code = f"{code}static std::string xp_str(const std::string& v) " + "{ return v; }\n"
     code = f"{code}static std::string xp_str(bool v) " + "{ return v ? \"true\" : \"false\"; }\n"
-    code = f"{code}static std::string xp_str(char v) " + "{ return std::string(1, v); }\n"
     code = f"{code}static std::string xp_str(long long v) " + "{ return std::to_string(v); }\n"
     code = f"{code}static std::string xp_str(int v) " + "{ return std::to_string(v); }\n"
     code = f"{code}static std::string xp_str(unsigned long long v) " + "{ return std::to_string(v); }\n"
     code = f"{code}static std::string xp_str(unsigned int v) " + "{ return std::to_string(v); }\n"
-    code = f"{code}static std::string xp_str(double v) " + "{ std::ostringstream os; os << v; return os.str(); }\n\n"
+    code = f"{code}static std::string xp_str(double v) " + "{ std::ostringstream os; os << v; return os.str(); }\n"
+    code = f"{code}{xil_cast_preamble()}"
     // Forward-declare every forge/enum, then pulse signatures
     // (a signature may name a forge/enum by value before its
     // definition), then the type definitions in dependency

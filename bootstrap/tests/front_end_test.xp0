@@ -44,6 +44,16 @@ pulse count_code(source: str, code: str) -> int {
     return found
 }
 
+pulse emit_of(source: str) -> XilResult {
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow body: MirBody = spawn MirBody {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom summary: CompileSummary = run_compiler(source, toks, nodes, hir, body, diags)
+    return xil_emit_module(nodes, summary.module, body)
+}
+
 pulse main() -> int {
     atom good: str = "pulse add(a: int, b: int) -> int { return a + b } pulse main() -> int { atom x: int = add(1, 2) if x > 2 { beam x } return 0 }"
     check("valid module has no diagnostics", run_front_end(good) == 0)
@@ -518,6 +528,32 @@ pulse main() -> int {
     atom try_summary: CompileSummary = run_compiler(try_decl + "pulse run() -> Result<int, str> { atom v = get()? return Result.Ok(v) } pulse main() -> int { return 0 }", try_toks, try_nodes, try_hir, try_body, try_diags)
     atom try_xil: XilResult = xil_emit_module(try_nodes, try_summary.module, try_body)
     check("xil: try operator emitted", try_xil.error == "" && str_contains(try_xil.code, "xp_try_return"))
+
+
+    // Recursive forge/enum definitions: recursion through
+    // Vec/Map/Set or a closure type emits over the forward
+    // declarations; a by-value cycle fails loudly with the
+    // cycle named. Cast and char are stage 0's scalar
+    // conversion and Unicode scalar; deep elif chains and
+    // exponent literals reach codegen whole.
+    atom rec_xil: XilResult = emit_of("enum Json { Null Str(str) Arr(Vec<Json>) Obj(Map<str, Json>) } forge Node { v: int = 0 kids: Vec<Node> } pulse main() -> int { beam Json.Null == Json.Null return 0 }")
+    check("xil: recursive enum emitted", rec_xil.error == "" && str_contains(rec_xil.code, "std::variant<std::monostate, std::string, std::vector<Json>, xp_map<std::string, Json>>"))
+    check("xil: recursive forge emitted", str_contains(rec_xil.code, "std::vector<Node> kids"))
+    atom mixed_xil: XilResult = emit_of("enum Expr { Num(int) Group(Box) } forge Box { items: Vec<Expr> } pulse main() -> int { return 0 }")
+    check("xil: mixed direct/indirect cycle emitted", mixed_xil.error == "" && str_contains(mixed_xil.code, "struct Box") && str_contains(mixed_xil.code, "struct Expr"))
+    check("xil: by-value forge cycle fails loudly", str_contains(emit_of("forge Node { next: Node } pulse main() -> int { return 0 }").error, "Node -> Node"))
+    check("xil: by-value enum cycle fails loudly", str_contains(emit_of("enum E { End Wrap(E) } pulse main() -> int { return 0 }").error, "E -> E"))
+    check("xil: mutual by-value cycle fails loudly", str_contains(emit_of("forge A { b: B } forge B { a: A } pulse main() -> int { return 0 }").error, "A -> B -> A"))
+    atom cast_xil: XilResult = emit_of("pulse main() -> int { beam cast(1.9, int) beam cast(65, char) beam cast('a', int) atom s: str = \"hi\" beam s.char_at(0) return 0 }")
+    check("xil: cast emitted with stage-0 rules", cast_xil.error == "" && str_contains(cast_xil.code, "xp_f2i<long long>") && str_contains(cast_xil.code, "xp_to_char") && str_contains(cast_xil.code, "xp_str_char_at"))
+    check("xil: cast to str fails loudly", str_contains(emit_of("pulse main() -> int { beam cast(1, str) return 0 }").error, "cast to str"))
+    check("XP2056 float to char", count_code("pulse main() -> int { beam cast(1.5, char) return 0 }", "XP2056") == 1)
+    check("XP2056 char to float", count_code("pulse main() -> int { beam cast('a', float) return 0 }", "XP2056") == 1)
+    check("cast int to char is clean", run_front_end("pulse main() -> int { beam cast(65, char) return 0 }") == 0)
+    atom elif_xil: XilResult = emit_of("pulse f(b: int) -> str { shadow out = \"\" if b == 1 { out = \"one\" } elif b == 2 { out = \"two\" } elif b == 3 { out = \"three\" } else { out = \"other\" } return out } pulse main() -> int { beam f(3) return 0 }")
+    check("xil: deep elif chain emitted whole", elif_xil.error == "" && str_contains(elif_xil.code, "three") && str_contains(elif_xil.code, "other"))
+    atom lit_xil: XilResult = emit_of("pulse main() -> int { beam 1e3 beam 1_000 + 0xFF beam 2.5f32 * 2f32 return 0 }")
+    check("xil: exponent/underscore/suffix literals", lit_xil.error == "" && str_contains(lit_xil.code, "xp_str(1e3)") && str_contains(lit_xil.code, "2.5f") && str_contains(lit_xil.code, "2.0f"))
 
     if failures > 0 {
         beam f"{failures} test(s) failed"
