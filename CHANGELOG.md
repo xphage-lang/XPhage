@@ -25,6 +25,24 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- Formal core: new `AnalyserFfi` Lean layer
+  mechanizing the FFI contract decision surface
+  (XP3017/XP3018): a contract-less extern warns
+  exactly when a raw pointer or C callback crosses
+  outside the stdlib layer, each malformed contract
+  clause is one XP3017 in clause order while any
+  contract silences the warning, call sites are
+  proved against literal null/negative-length
+  arguments only, and `thread(main)`/`thread(unsafe)`
+  clauses bar child-task calls. Tied to the real
+  analyser by a 40-shape corpus differential
+  (`tests/formal/check_ffi_linkage.py`). Honest
+  scope: parameter-kind classification and contract
+  text splitting are front-half inputs, foreign code
+  behind a contract stays a trusted boundary, and
+  this is a mechanized fragment, not a
+  whole-language proof.
+
 - xpcompiler (bootstrap compiler) XIL code generation now
   covers `Vec<T>` containers: spawn, the builtin method set
   (push/get/at/set/pop/first/last/remove_at/len/size/

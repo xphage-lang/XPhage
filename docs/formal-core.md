@@ -3032,6 +3032,90 @@ and proofs are this project's own, no code copied.
 Not a whole-language or Rust-level claim; the
 limitations section stays, no `sorry`.
 
+## Analyser FFI contract ∀-theorem: XP3017/XP3018
+
+The `AnalyserFfi` layer mechanizes the FFI contract
+decision surface beside the Send/Sync checks in
+`check_echo_ffi_safety`.  An extern with no contract
+warns XP3018 exactly when a raw pointer or C
+callback crosses — in a parameter or the return —
+and the declaration is not in the trusted stdlib
+layer (`declCodesFfi_eq_3018_iff`); a `str`
+parameter alone is not risky (`riskyFfi_iff`,
+`riskyFfi_scalar`).  With a contract, each clause is
+judged on its own and every malformed clause is one
+XP3017 in clause order (`declCodesFfi_some_length`,
+`declCodesFfi_some_append`), duplicates judged twice
+(`declCodesFfi_some_dup`), while the contract's
+presence — even an empty contract — silences XP3018
+(`declCodesFfi_some_no_3018`,
+`declCodesFfi_some_empty`).  Clause well-formedness
+is characterized exactly per family:
+`nonnull`/`nullable` name one pointer-or-`str`
+parameter and are judged identically
+(`clauseOkFfi_nonnull_nullable`), `length` names a
+pointer-or-`str` buffer and an integer count
+(`clauseOkFfi_length_iff`), `owner`/`free`/`thread`/
+`encoding` take one value from their fixed sets, a
+scoped or stored `callback` additionally needs a
+callback parameter to exist while `callback(none)`
+needs none (`clauseOkFfi_callback_iff`), and an
+unknown clause name or wrong argument count is
+malformed (`clauseOkFfi_unknown`,
+`clauseOkFfi_arity_one`, `clauseOkFfi_length_arity`).
+Parameter resolution is first-match
+(`paramKindFfi_append_of_some`), and an unknown
+parameter resolves to nothing
+(`paramKindFfi_none_iff`).  At a call site only
+literal arguments are proved against: `nonnull(p)`
+rejects a literal `null` or `0` in `p`'s position
+and `length(b, n)` a negative integer literal in
+`n`'s (`callClauseBadFfi_nonnull_iff`,
+`callClauseBadFfi_length_iff`), `nullable` admits
+the null (`callClauseBadFfi_nullable`), no other
+clause family is call-site checked
+(`callClauseBadFfi_other`), and computed or variable
+arguments prove nothing
+(`callClauseBadFfi_all_other`).  From a child task,
+each `thread(main)` or `thread(unsafe)` clause is
+one XP3017 (`childCodesFfi_two_thread`), a
+well-formed thread clause that does not bar the
+child is exactly `thread(safe)`
+(`childClauseBadFfi_of_ok`), and a risky
+contract-less extern warns XP3018 for its
+undeclared thread-safety in exactly the
+circumstances it warned at its declaration
+(`decl_child_3018_coincide`).  The XP3018s are
+waived for stdlib declarations; contract
+malformedness is not
+(`declCodesFfi_some_stdlib_same`).
+
+Honest scope: a parameter's kind — whether a type
+string contains `*mut`/`*const`, strips to `str`,
+is an integer spelling, contains a function type,
+or is the C callback shape — and the split of the
+serialized contract text into clauses are inputs
+from the C++ front half, as type-string parsing was
+an input to the Send/Sync layer.  Which
+declarations are externs, which file is stdlib,
+which call sites name which extern and which calls
+run in a child are inputs; foreign code behind a
+contract is a trusted boundary.  The layer is tied
+to the compiler by
+`tests/formal/check_ffi_linkage.py` (run by
+`make check-formal`): forty generated shapes
+against the real C++ analyser's diagnostic codes,
+with a flipped-expectation self-test — a corpus
+differential, not a refinement proof over all
+programs.  Closure type inference, place-suffix
+construction, declaration collection, module/realm
+paths and method/field/type resolution remain
+unmechanized.  Sources: Patterson & Ahmed, Proc.
+ACM Program. Lang. 3 (ICFP), 2019; Matthews &
+Findler, ACM Trans. Program. Lang. Syst. 31(3),
+2009.  Not a whole-language or Rust-level claim;
+the limitations section stays, no `sorry`.
+
 ## Parser progress ∀-theorem
 
 `parser_progress` states the no-stuck-parser property for

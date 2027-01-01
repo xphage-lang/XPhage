@@ -254,6 +254,7 @@ check-formal: xprt
 	python3 tests/formal/check_lambda_linkage.py
 	python3 tests/formal/check_sendsync_linkage.py
 	python3 tests/formal/check_finally_linkage.py
+	python3 tests/formal/check_ffi_linkage.py
 	python3 tests/formal/check_zone_behaviour.py
 	python3 tests/formal/check_llvm_behaviour.py
 	python3 tests/formal/check_secondary_behaviour.py

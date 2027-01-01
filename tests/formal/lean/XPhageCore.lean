@@ -10,7 +10,7 @@ ParserStmt, BackendNestedHeap, BackendEmitterLink,
 AnalyserJoin, AnalyserLoan,
 AnalyserPlaceholder, AnalyserScope,
 AnalyserSummary, AnalyserLambda,
-AnalyserSendSync, Finally),
+AnalyserSendSync, Finally, AnalyserFfi),
 each importing the previous layer.
 Declaration names are unchanged from the single-file form.
 Scope, honestly: a mechanized proof for the modelled
@@ -49,3 +49,4 @@ import XPhageCore.AnalyserSummary
 import XPhageCore.AnalyserLambda
 import XPhageCore.AnalyserSendSync
 import XPhageCore.Finally
+import XPhageCore.AnalyserFfi
