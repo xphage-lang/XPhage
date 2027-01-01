@@ -499,6 +499,26 @@ pulse main() -> int {
     check("XP1000 file-scope realm not first", count_code("pulse f() -> int { return 1 } realm Geo pulse main() -> int { return f() }", "XP1000") == 1)
     check("XP2030 assign to realm const", count_code("realm Geo { const LIMIT: int = 10 pulse bump() { LIMIT = 11 } } pulse main() -> int { return Geo::LIMIT }", "XP2030") == 1)
 
+    // The `?` propagate operator: shape-based (a custom
+    // Result-like enum propagates like Result), XP2040-2045.
+    atom try_decl: str = "enum Result<T, E> { Ok(T) Err(E) } enum Option<T> { Some(T) None } enum Outcome { Ok(int) Err(str) } pulse get() -> Result<int, str> { return Result.Ok(1) } pulse get_outcome() -> Outcome { return Outcome.Ok(2) } "
+    check("try: custom Result-like shape", run_front_end(try_decl + "pulse run() -> Outcome { atom v: int = get_outcome()? return Outcome.Ok(v) } pulse main() -> int { return 0 }") == 0)
+    check("try: closure returns from closure", run_front_end(try_decl + "pulse main() -> int { atom f: pulse(int) -> Result<int, str> = |x: int| -> Result<int, str> { atom v = get()? return Result.Ok(v + x) } beam f(1) return 0 }") == 0)
+    check("XP2040 try at top level", count_code(try_decl + "atom x = get()? pulse main() -> int { return 0 }", "XP2040") == 1)
+    check("XP2041 try in int pulse", count_code(try_decl + "pulse run() -> int { atom v = get()? return v } pulse main() -> int { return 0 }", "XP2041") == 1)
+    check("XP2042 try on int", count_code(try_decl + "pulse plain() -> int { return 5 } pulse run() -> Result<int, str> { atom v = plain()? return Result.Ok(v) } pulse main() -> int { return 0 }", "XP2042") == 1)
+    check("XP2043 Option in Result pulse", count_code(try_decl + "pulse find() -> Option<int> { return Option.None } pulse run() -> Result<int, str> { atom v = find()? return Result.Ok(v) } pulse main() -> int { return 0 }", "XP2043") == 1)
+    check("XP2044 error type mismatch", count_code(try_decl + "pulse run() -> Result<int, int> { atom v = get()? return Result.Ok(v) } pulse main() -> int { return 0 }", "XP2044") == 1)
+    check("XP2045 try in f-string", count_code(try_decl + "pulse run() -> Result<int, str> { beam f\"v={get()?}\" return Result.Ok(0) } pulse main() -> int { return 0 }", "XP2045") == 1)
+    shadow try_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow try_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow try_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow try_body: MirBody = spawn MirBody {}
+    shadow try_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom try_summary: CompileSummary = run_compiler(try_decl + "pulse run() -> Result<int, str> { atom v = get()? return Result.Ok(v) } pulse main() -> int { return 0 }", try_toks, try_nodes, try_hir, try_body, try_diags)
+    atom try_xil: XilResult = xil_emit_module(try_nodes, try_summary.module, try_body)
+    check("xil: try operator emitted", try_xil.error == "" && str_contains(try_xil.code, "xp_try_return"))
+
     if failures > 0 {
         beam f"{failures} test(s) failed"
         return 1

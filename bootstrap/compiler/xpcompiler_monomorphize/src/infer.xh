@@ -28,6 +28,62 @@ pulse mono_is_enum_name(ctx: ref MonoCtx, name: str) -> bool {
     return found >= 0 && ctx.type_kinds.get(found) == ND_ENUM
 }
 
+// Success payload type of a try-shaped operand type
+// (bracket form), decided by variant structure exactly as
+// stage 0 decides `?` (Ok(T)+Err(E) or Some(T)+None, the
+// name never matters): a registered plain/specialized enum
+// reads its variant payloads, a generic template not yet
+// instantiated substitutes its parameters from the type
+// arguments, and a name-only Result/Option reads its first
+// argument. "" when the operand is not try-shaped.
+pulse mono_try_ok_type(ctx: ref MonoCtx, nodes: ref Vec<Node>, operand_ty: str) -> str {
+    atom bare: str = mono_bracket_type(ctx, mono_bare_type(operand_ty))
+    if mono_has_variant(ctx, bare, "Ok") && mono_has_variant(ctx, bare, "Err") {
+        atom ok: Vec<str> = mono_variant_payload(ctx, bare, "Ok")
+        atom err: Vec<str> = mono_variant_payload(ctx, bare, "Err")
+        if ok.len() == 1 && err.len() == 1 { return ok.get(0) }
+        return ""
+    }
+    if mono_has_variant(ctx, bare, "Some") && mono_has_variant(ctx, bare, "None") {
+        atom some: Vec<str> = mono_variant_payload(ctx, bare, "Some")
+        atom none: Vec<str> = mono_variant_payload(ctx, bare, "None")
+        if some.len() == 1 && none.len() == 0 { return some.get(0) }
+        return ""
+    }
+    atom base: str = mono_type_base(bare)
+    shadow name: str = base
+    if name == "" { name = bare }
+    atom gen: int = mono_find_generic(ctx, name, ND_ENUM)
+    if gen >= 0 {
+        atom template: int = ctx.gen_nodes.get(gen)
+        shadow params: Vec<str> = mono_generic_params_of(ctx, gen)
+        shadow args: Vec<str> = mono_type_args(bare)
+        shadow ok_text: str = ""
+        shadow err_text: str = ""
+        shadow some_text: str = ""
+        shadow has_none: int = 0
+        shadow child: int = nodes.get(template).a
+        while child >= 0 {
+            atom payload: Vec<str> = mono_split_top(nodes.get(child).aux)
+            if nodes.get(child).text == "Ok" && payload.len() == 1 { ok_text = payload.get(0) }
+            if nodes.get(child).text == "Err" && payload.len() == 1 { err_text = payload.get(0) }
+            if nodes.get(child).text == "Some" && payload.len() == 1 { some_text = payload.get(0) }
+            if nodes.get(child).text == "None" && payload.len() == 0 { has_none = 1 }
+            child = nodes.get(child).c
+        }
+        shadow word: str = ""
+        if ok_text != "" && err_text != "" { word = ok_text }
+        if some_text != "" && has_none == 1 { word = some_text }
+        if word == "" { return "" }
+        return mono_substitute_type(word, params, args)
+    }
+    if name == "Result" || name == "Option" {
+        atom args: Vec<str> = mono_type_args(bare)
+        if args.len() >= 1 { return args.get(0) }
+    }
+    return ""
+}
+
 pulse mono_is_literal_kind(kind: int) -> bool {
     return kind == ND_INT || kind == ND_FLOAT || kind == ND_STR || kind == ND_BOOL || kind == ND_CHAR
 }
@@ -225,13 +281,7 @@ pulse mono_expr_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, expec
         if node.text == "!" { return "bool" }
         atom operand: str = mono_expr_type(ctx, nodes, node.a, "")
         if node.text == "?" {
-            atom bare: str = mono_bracket_type(ctx, mono_bare_type(operand))
-            atom base: str = mono_type_base(bare)
-            if base == "Option" || base == "Result" {
-                atom args: Vec<str> = mono_type_args(bare)
-                if args.len() >= 1 { return args.get(0) }
-            }
-            return ""
+            return mono_try_ok_type(ctx, nodes, operand)
         }
         return operand
     }

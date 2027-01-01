@@ -661,6 +661,11 @@ pulse xil_closure_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirB
         }
     }
     ctx.ret_ty = saved_ret
+    // A `?` inside the closure returns from the closure:
+    // its own carrier catch, inside the lambda, so it can
+    // never be mistaken for the enclosing pulse's return
+    // even when both return the same enum (try.xh).
+    body_code = xil_try_wrap(ctx, nodes, ret, body_code)
     xil_scope_truncate(ctx, mark)
     if ctx.error != "" { return "0" }
     shadow tuple_tys: str = ""

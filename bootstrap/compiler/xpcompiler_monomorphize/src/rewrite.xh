@@ -149,13 +149,7 @@ pulse mono_rewrite_expr(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
         }
         atom operand_ty: str = mono_rewrite_expr(ctx, nodes, node.a, "")
         if node.text == "?" {
-            atom bare: str = mono_bracket_type(ctx, mono_bare_type(operand_ty))
-            atom base: str = mono_type_base(bare)
-            if base == "Option" || base == "Result" {
-                atom args: Vec<str> = mono_type_args(bare)
-                if args.len() >= 1 { return args.get(0) }
-            }
-            return ""
+            return mono_try_ok_type(ctx, nodes, operand_ty)
         }
         return operand_ty
     }

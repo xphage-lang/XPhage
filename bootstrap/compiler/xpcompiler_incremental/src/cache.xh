@@ -10,7 +10,12 @@
 // links or version is a different key and a full recheck;
 // there is no stale-result path.
 
-atom INCREMENTAL_VERSION: int = 2
+// Bump whenever check semantics change (new diagnostics,
+// different verdicts): a recorded result from an older
+// compiler must never replay as this compiler's answer.
+// v3: `?` diagnostics XP2040-XP2045 and shape-based
+// try-shape checking.
+atom INCREMENTAL_VERSION: int = 3
 
 forge IncrementalRecord {
     key: str = ""

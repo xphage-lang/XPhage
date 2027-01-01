@@ -1,0 +1,144 @@
+// xpcompiler_codegen_xil/try -- the `?` propagate operator.
+//
+// Stage 0 decides which enums `?` accepts purely by variant
+// structure (include/xphage/enum_shape.hpp, shared by its
+// semantic analyser, transpiler and XIL lowering): a
+// Result-like enum has Ok(T) and Err(E), one field each; an
+// Option-like enum has Some(T) and a fieldless None. The name
+// never matters, so a user-declared Outcome { Ok(int)
+// Err(str) } propagates exactly like Result. `expr?` unwraps
+// the success payload, or returns the failure from the
+// enclosing pulse (or closure) at once, rebuilt in that
+// pulse's return enum so the error payload crosses unchanged;
+// Result and Option never convert into each other, and there
+// is no implicit error conversion (XP2040-XP2045 in the front
+// end, xpcompiler_hir_typeck).
+//
+// Emission differs from stage 0's transpiler in mechanism,
+// not meaning. Stage 0 emits a GNU statement-expression with
+// a real `return`, which works there because its expression
+// emitter never wraps a subexpression in a lambda. This
+// emitter does wrap: Vec/Map/Set method arguments, closure
+// calls and f-string interpolations are emitted inside
+// generated lambdas (receiver bound once, evaluation order
+// pinned), and a `return` inside one of those would leave
+// the lambda, not the pulse -- `v.push(get()?)` would break.
+// So the failure path throws a small typed carrier,
+// xp_try_return<Ret>, and every pulse/closure whose return
+// type is try-shaped wraps its body in a catch that returns
+// the carried value. The throw crosses generated lambdas
+// untouched, short-circuit evaluation is preserved (the
+// operand is evaluated once, inside the operator's own
+// lambda, only when control reaches it), destructors run as
+// they would for a return, and the success path pays only
+// the zero-cost try table. A nested closure catches its own
+// carrier first, so `?` inside a closure returns from the
+// closure even when both return types are the same enum.
+// The one place the throw must not be used is an f-string
+// interpolation: stage 0 rejects `?` there (XP2045) because
+// its backends would realise it differently, and parity
+// means rejecting it here too, loudly, if the front end's
+// diagnostic was somehow bypassed.
+
+// 1 = Result-like, 2 = Option-like, 0 = neither. `name` is a
+// concrete (monomorphised) enum type name.
+pulse xil_try_kind(ctx: ref XilCtx, nodes: ref Vec<Node>, name: str) -> int {
+    atom decl: int = xil_find_type(ctx, nodes, xil_bare_type(name))
+    if decl < 0 || nodes.get(decl).kind != ND_ENUM { return 0 }
+    shadow ok: int = -1
+    shadow err: int = -1
+    shadow some: int = -1
+    shadow none: int = -1
+    shadow item: int = nodes.get(decl).a
+    while item >= 0 {
+        atom payload: Vec<str> = xil_split_types(nodes.get(item).aux)
+        if nodes.get(item).text == "Ok" && payload.len() == 1 { ok = item }
+        if nodes.get(item).text == "Err" && payload.len() == 1 { err = item }
+        if nodes.get(item).text == "Some" && payload.len() == 1 { some = item }
+        if nodes.get(item).text == "None" && payload.len() == 0 { none = item }
+        item = nodes.get(item).c
+    }
+    if ok >= 0 && err >= 0 { return 1 }
+    if some >= 0 && none >= 0 { return 2 }
+    return 0
+}
+
+// Success payload type of a try-shaped enum ("" if neither).
+pulse xil_try_ok_type(ctx: ref XilCtx, nodes: ref Vec<Node>, name: str) -> str {
+    atom kind: int = xil_try_kind(ctx, nodes, name)
+    if kind == 0 { return "" }
+    shadow variant: str = "Ok"
+    if kind == 2 { variant = "Some" }
+    atom payload: Vec<str> = xil_variant_payload(ctx, nodes, xil_bare_type(name), variant)
+    if payload.len() == 1 { return payload.get(0) }
+    return ""
+}
+
+// Failure payload type of a Result-like enum ("" otherwise).
+pulse xil_try_err_type(ctx: ref XilCtx, nodes: ref Vec<Node>, name: str) -> str {
+    if xil_try_kind(ctx, nodes, name) != 1 { return "" }
+    atom payload: Vec<str> = xil_variant_payload(ctx, nodes, xil_bare_type(name), "Err")
+    if payload.len() == 1 { return payload.get(0) }
+    return ""
+}
+
+// Emit `operand?`. The operand is evaluated exactly once;
+// on failure the enclosing pulse/closure returns at once
+// via the xp_try_return carrier its body is wrapped in
+// (xil_try_wrap). Anything the front end should have
+// rejected (XP2040-XP2045) fails loudly here by name rather
+// than emitting a wrong binary.
+pulse xil_try_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    if ctx.in_fstring > 0 {
+        ctx.error = "try operator (?) in f-string interpolation"
+        return "0"
+    }
+    atom operand_ty: str = xil_bare_type(xil_expr_type(ctx, nodes, body, node.a))
+    atom ret_ty: str = xil_bare_type(ctx.ret_ty)
+    atom op_kind: int = xil_try_kind(ctx, nodes, operand_ty)
+    atom ret_kind: int = xil_try_kind(ctx, nodes, ret_ty)
+    if op_kind == 0 {
+        ctx.error = f"try operator (?) on {operand_ty}"
+        return "0"
+    }
+    if ret_kind == 0 {
+        ctx.error = f"try operator (?) in a pulse returning {ret_ty}"
+        return "0"
+    }
+    if op_kind != ret_kind {
+        ctx.error = f"try operator (?) on {operand_ty} in a pulse returning {ret_ty}"
+        return "0"
+    }
+    if op_kind == 1 && xil_try_err_type(ctx, nodes, operand_ty) != xil_try_err_type(ctx, nodes, ret_ty) {
+        ctx.error = f"try operator (?) error type {xil_try_err_type(ctx, nodes, operand_ty)} does not match {xil_try_err_type(ctx, nodes, ret_ty)}"
+        return "0"
+    }
+    atom ok_ty: str = xil_try_ok_type(ctx, nodes, operand_ty)
+    xil_check_type(ctx, nodes, ok_ty)
+    atom operand: str = xil_expr(ctx, nodes, body, node.a)
+    if ctx.error != "" { return "0" }
+    shadow succ: str = "Ok"
+    shadow fail: str = "Err"
+    if op_kind == 2 {
+        succ = "Some"
+        fail = "None"
+    }
+    atom succ_index: int = xil_variant_index(ctx, nodes, operand_ty, succ)
+    atom fail_index: int = xil_variant_index(ctx, nodes, operand_ty, fail)
+    shadow rebuild: str = f"{xil_cpp_name(ret_ty)}::make_{fail}()"
+    if op_kind == 1 {
+        rebuild = f"{xil_cpp_name(ret_ty)}::make_{fail}(std::get<{fail_index}>(std::move(_xp_q.payload)))"
+    }
+    return f"([&]() -> {xil_cpp_type(ok_ty)} " + "{ " + f"auto _xp_q = {operand}; if (_xp_q.xp_tag == {xil_cpp_name(operand_ty)}::XpTag::{fail}) throw xp_try_return<{xil_cpp_name(ret_ty)}>" + "{" + rebuild + "}; " + f"return std::get<{succ_index}>(std::move(_xp_q.payload)); " + "}())"
+}
+
+// Wrap a pulse/closure body so a `?` failure inside it
+// returns the carried value. Bodies whose return type is
+// not try-shaped cannot contain a legal `?` (XP2041) and
+// are emitted unwrapped.
+pulse xil_try_wrap(ctx: ref XilCtx, nodes: ref Vec<Node>, ret_ty: str, body_code: str) -> str {
+    atom bare: str = xil_bare_type(ret_ty)
+    if xil_try_kind(ctx, nodes, bare) == 0 { return body_code }
+    return "    try {\n" + body_code + "    } catch (xp_try_return<" + xil_cpp_name(bare) + ">& _xp_qr) {\n        return std::move(_xp_qr.value);\n    }\n"
+}

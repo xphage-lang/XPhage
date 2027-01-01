@@ -15,7 +15,8 @@
 // mismatch, XP2019 no such method/field, XP2030 atom
 // assignment, XP2050 sized numeric mismatch, XP2057/XP2058
 // str methods, XP2059 indexing, XP2060 closure parameter,
-// XP2065 mismatched types, XP2078 iterating a non-Vec.
+// XP2065 mismatched types, XP2078 iterating a non-Vec,
+// XP2040-XP2045 for the `?` operator (propagate.xh).
 //
 // Expression inference lives in expr.xh, calls and method
 // selection in call.xh; this file owns the context, the
@@ -32,6 +33,10 @@ forge TypeCtx {
     param_bounds: Vec<str> = spawn Vec<str> {}
     return_ty: int = -1
     self_ty: int = -1
+    // Pulse/closure nesting depth: `?` at depth 0 is
+    // XP2040 (propagate.xh). Field defaults and top-level
+    // statements check at depth 0.
+    fn_depth: int = 0
 }
 
 pulse tc_lookup(ctx: ref TypeCtx, name: str) -> int {
@@ -353,6 +358,7 @@ pulse tc_pulse(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int, self
     ctx.param_bounds = bounds
     ctx.self_ty = self_ty
     ctx.return_ty = tc_type_text(ctx, node.aux)
+    ctx.fn_depth += 1
     atom mark: int = ctx.names.len()
     if self_ty >= 0 && !trait_method_is_assoc(nodes, pulse_node) {
         tc_push(ctx, "self", self_ty, true)
@@ -383,6 +389,7 @@ pulse tc_pulse(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int, self
     ctx.param_bounds = saved_bounds
     ctx.return_ty = saved_return
     ctx.self_ty = saved_self
+    ctx.fn_depth -= 1
     return 1
 }
 

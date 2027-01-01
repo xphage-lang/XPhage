@@ -1,0 +1,240 @@
+// xpcompiler_hir_typeck/propagate -- the `?` operator's
+// type rules, stage 0's XP2040-XP2045 family
+// (compiler/xphage_sema/src/declarations.cpp check_propagate
+// and check_fstring_propagate).
+//
+// Which enums `?` accepts is decided purely by variant
+// structure, never by name (stage 0's shared
+// include/xphage/enum_shape.hpp): Result-like is Ok(T) +
+// Err(E), one field each; Option-like is Some(T) + a
+// fieldless None. A user-declared Outcome { Ok(int)
+// Err(str) } propagates exactly like Result, and a Result
+// whose variants do not have that shape does not. The one
+// name-based case is a Result/Option head with no
+// declaration in scope (a name-only ~link surface): the
+// shape is then read from the type arguments, as before.
+//
+// Rules, in stage 0's order: XP2040 outside a pulse/closure
+// (top-level statements and field defaults have nothing to
+// return to); XP2041 the enclosing pulse/closure does not
+// return a try-shaped enum; XP2042 the operand is not
+// try-shaped; XP2043 Result and Option do not convert into
+// each other; XP2044 the error type is carried unchanged,
+// no implicit conversion; XP2045 no `?` inside an f-string
+// interpolation (backends would realise the early return
+// differently there; bind the value first). An operand or
+// return type that is still abstract (a type parameter, an
+// inference variable) is left silent, as stage 0 leaves it
+// to the backends; codegen then fails loudly by name if the
+// concrete shape turns out wrong.
+
+forge TcTryShape {
+    // 1 Result-like, 2 Option-like, 0 neither, -1 unknown
+    // (abstract: stay silent).
+    kind: int = 0
+    ok_ty: int = -1
+    fail_ty: int = -1
+}
+
+// Split a variant payload text ("int,str", "Vec<int>,str",
+// "pulse(int, int) -> int") on top-level commas only.
+pulse tc_split_payload(text: str, out: mut_ref Vec<str>) -> int {
+    if str_trim(text) == "" { return 0 }
+    shadow depth: int = 0
+    shadow start: int = 0
+    shadow i: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 60 || b == 40 || b == 91 { depth += 1 }
+        if b == 41 || b == 93 { depth -= 1 }
+        if b == 62 && (i == 0 || cast(text.byte_at(i - 1), int) != 45) { depth -= 1 }
+        if b == 44 && depth == 0 {
+            out.push(str_trim(text.slice(start, i)))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(str_trim(text.slice(start, text.len())))
+    return out.len()
+}
+
+pulse tc_name_in(names: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+// The try shape of a type, with payload types substituted
+// from the type's arguments (Outcome<int> unwraps to int
+// when Ok holds the enum's parameter).
+pulse tc_try_shape(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, ty: int) -> TcTryShape {
+    shadow shape: TcTryShape = spawn TcTryShape {}
+    if ty < 0 || infer_is_unknown(ctx.infer, ty) || infer_is_var(ctx.infer, ty) {
+        shape.kind = -1
+        return shape
+    }
+    atom head: str = infer_head(ctx.infer, ty)
+    if head == "" || tc_name_in(ctx.param_names, head) {
+        shape.kind = -1
+        return shape
+    }
+    atom resolved: int = infer_resolve(ctx.infer, ty)
+    atom ty_node = ctx.infer.tys.get(resolved)
+    atom decl: int = defs_enum(ctx.db, head)
+    if decl < 0 {
+        if head == "Result" && ty_node.args.len() >= 2 {
+            shape.kind = 1
+            shape.ok_ty = ty_node.args.get(0)
+            shape.fail_ty = ty_node.args.get(1)
+            return shape
+        }
+        if head == "Option" && ty_node.args.len() >= 1 {
+            shape.kind = 2
+            shape.ok_ty = ty_node.args.get(0)
+            return shape
+        }
+        return shape
+    }
+    shadow params: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    generics_parse(nodes.get(decl).generics, params, bounds)
+    shadow ok_text: str = ""
+    shadow err_text: str = ""
+    shadow some_text: str = ""
+    shadow has_none: int = 0
+    shadow child: int = nodes.get(decl).a
+    while child >= 0 {
+        atom variant = nodes.get(child)
+        shadow payload: Vec<str> = spawn Vec<str> {}
+        tc_split_payload(variant.aux, payload)
+        if variant.text == "Ok" && payload.len() == 1 { ok_text = payload.get(0) }
+        if variant.text == "Err" && payload.len() == 1 { err_text = payload.get(0) }
+        if variant.text == "Some" && payload.len() == 1 { some_text = payload.get(0) }
+        if variant.text == "None" && payload.len() == 0 { has_none = 1 }
+        child = variant.c
+    }
+    shadow ok_word: str = ok_text
+    shadow fail_word: str = err_text
+    if ok_text != "" && err_text != "" {
+        shape.kind = 1
+    } else { if some_text != "" && has_none == 1 {
+        shape.kind = 2
+        ok_word = some_text
+        fail_word = ""
+    } }
+    if shape.kind == 0 { return shape }
+    shadow repl: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < params.len() {
+        if i < ty_node.args.len() {
+            repl.push(ty_node.args.get(i))
+        } else {
+            repl.push(infer_fresh(ctx.infer))
+        }
+        i += 1
+    }
+    atom ok_parsed: int = ty_parse(ctx.infer.tys, ok_word, params)
+    shape.ok_ty = infer_instantiate(ctx.infer, ok_parsed, params, repl)
+    if fail_word != "" {
+        atom fail_parsed: int = ty_parse(ctx.infer.tys, fail_word, params)
+        shape.fail_ty = infer_instantiate(ctx.infer, fail_parsed, params, repl)
+    }
+    return shape
+}
+
+// Does a rendered type mention a generic parameter in scope?
+// Such an error type is abstract: stage 0 does not compare
+// it (XP2044), because the concrete instantiation decides.
+pulse tc_mentions_param(ctx: ref TypeCtx, rendered: str) -> bool {
+    shadow i: int = 0
+    while i < ctx.param_names.len() {
+        if str_contains(rendered, ctx.param_names.get(i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Check one `operand?` node; returns the unwrapped type.
+pulse tc_propagate_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    atom operand: int = tc_expr(ctx, nodes, node.a, -1, diags)
+    atom op_shape: TcTryShape = tc_try_shape(ctx, nodes, operand)
+    if ctx.fn_depth == 0 {
+        diag_emit(diags, "XP2040", "the `?` operator can only be used inside a pulse", node.lo, node.hi)
+        if op_shape.ok_ty >= 0 { return op_shape.ok_ty }
+        return infer_unknown(ctx.infer)
+    }
+    atom fn_shape: TcTryShape = tc_try_shape(ctx, nodes, ctx.return_ty)
+    if fn_shape.kind == 0 {
+        diag_emit(diags, "XP2041", f"the `?` operator can only be used in a pulse that returns Result or Option, but this one returns `{infer_render(ctx.infer, ctx.return_ty)}`", node.lo, node.hi)
+        if op_shape.ok_ty >= 0 { return op_shape.ok_ty }
+        return infer_unknown(ctx.infer)
+    }
+    if op_shape.kind == 0 {
+        diag_emit(diags, "XP2042", f"`?` applied to a non-Result/Option value of type `{infer_render(ctx.infer, operand)}`", node.lo, node.hi)
+        return infer_unknown(ctx.infer)
+    }
+    if op_shape.kind > 0 && fn_shape.kind > 0 && op_shape.kind != fn_shape.kind {
+        diag_emit(diags, "XP2043", f"cannot use `?` on `{infer_render(ctx.infer, operand)}` in a pulse that returns `{infer_render(ctx.infer, ctx.return_ty)}`", node.lo, node.hi)
+    }
+    if op_shape.kind == 1 && fn_shape.kind == 1 && op_shape.fail_ty >= 0 && fn_shape.fail_ty >= 0 {
+        atom op_fail: str = infer_render(ctx.infer, op_shape.fail_ty)
+        atom fn_fail: str = infer_render(ctx.infer, fn_shape.fail_ty)
+        if op_fail != fn_fail && !tc_mentions_param(ctx, op_fail) && !tc_mentions_param(ctx, fn_fail) {
+            shadow snap: Vec<int> = infer_snapshot(ctx.infer)
+            if !infer_unify(ctx.infer, op_shape.fail_ty, fn_shape.fail_ty) {
+                infer_rollback(ctx.infer, snap)
+                diag_emit(diags, "XP2044", f"`?` would return error type `{op_fail}`, but this pulse returns error type `{fn_fail}`", node.lo, node.hi)
+            }
+        }
+    }
+    if op_shape.ok_ty >= 0 { return op_shape.ok_ty }
+    return infer_unknown(ctx.infer)
+}
+
+// XP2045: scan an f-string's interpolations for a `?`
+// outside string literals, as stage 0 does (the parser
+// keeps the f-string as raw text, so no PropagateExpr node
+// exists inside it to check).
+pulse tc_check_fstring_propagate(ctx: ref TypeCtx, node: ref Node, diags: mut_ref Vec<Diag>) -> int {
+    if !str_starts_with(node.text, "f\"") { return 0 }
+    shadow i: int = 0
+    while i < node.text.len() {
+        if cast(node.text.byte_at(i), int) != 123 {
+            i += 1
+            continue
+        }
+        if i + 1 < node.text.len() && cast(node.text.byte_at(i + 1), int) == 123 {
+            i += 2
+            continue
+        }
+        shadow depth: int = 1
+        shadow in_str: int = 0
+        shadow has_q: int = 0
+        shadow j: int = i + 1
+        while j < node.text.len() && depth > 0 {
+            atom b: int = cast(node.text.byte_at(j), int)
+            if in_str == 1 {
+                if b == 92 { j += 1 } else { if b == 34 { in_str = 0 } }
+            } else { if b == 34 {
+                in_str = 1
+            } else { if b == 123 {
+                depth += 1
+            } else { if b == 125 {
+                depth -= 1
+            } else { if b == 63 {
+                has_q = 1
+            } } } } }
+            j += 1
+        }
+        if has_q == 1 {
+            diag_emit(diags, "XP2045", "the `?` operator cannot be used inside an f-string interpolation", node.lo, node.hi)
+            return 1
+        }
+        i = j
+    }
+    return 0
+}

@@ -65,6 +65,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/typeck.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/expr.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/call.xh \
+       bootstrap/compiler/xpcompiler_hir_typeck/src/propagate.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/place.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/expr.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/borrowck.xh \
@@ -86,6 +87,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/rewrite.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/closure.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/try.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \

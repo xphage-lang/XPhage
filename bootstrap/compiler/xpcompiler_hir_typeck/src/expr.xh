@@ -486,15 +486,20 @@ pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expe
     if ret_ty < 0 { ret_ty = infer_fresh(ctx.infer) }
     if node.b >= 0 {
         atom body = nodes.get(node.b)
+        // The closure is the enclosing function for `?`
+        // (XP2040/XP2041 read fn_depth/return_ty), in both
+        // block and expression bodies.
+        atom saved_return: int = ctx.return_ty
+        ctx.return_ty = ret_ty
+        ctx.fn_depth += 1
         if body.kind == ND_BLOCK {
-            atom saved_return: int = ctx.return_ty
-            ctx.return_ty = ret_ty
             tc_block(ctx, nodes, node.b, diags)
-            ctx.return_ty = saved_return
         } else {
             atom actual: int = tc_expr(ctx, nodes, node.b, ret_ty, diags)
             tc_expect(ctx, ret_ty, actual, body, "return value", false, diags)
         }
+        ctx.fn_depth -= 1
+        ctx.return_ty = saved_return
     }
     tc_truncate(ctx, mark)
     atom out: int = ty_new(ctx.infer.tys, TY_FN, "")
@@ -514,7 +519,10 @@ pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
     atom node = nodes.get(idx)
     if node.kind == ND_INT { return tc_int_literal(ctx, node.text) }
     if node.kind == ND_FLOAT { return tc_float_literal(ctx, node.text) }
-    if node.kind == ND_STR { return infer_con(ctx.infer, "str") }
+    if node.kind == ND_STR {
+        tc_check_fstring_propagate(ctx, node, diags)
+        return infer_con(ctx.infer, "str")
+    }
     if node.kind == ND_CHAR { return infer_con(ctx.infer, "char") }
     if node.kind == ND_BOOL { return infer_con(ctx.infer, "bool") }
     if node.kind == ND_IDENT {
@@ -529,17 +537,7 @@ pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
     }
     if node.kind == ND_UNARY {
         if node.text == "?" {
-            atom operand: int = tc_expr(ctx, nodes, node.a, -1, diags)
-            atom head: str = infer_head(ctx.infer, operand)
-            if head == "Result" || head == "Option" {
-                atom operand_node = ctx.infer.tys.get(infer_resolve(ctx.infer, operand))
-                if operand_node.args.len() >= 1 { return operand_node.args.get(0) }
-                return infer_fresh(ctx.infer)
-            }
-            if head != "" && !infer_is_var(ctx.infer, operand) {
-                diag_emit(diags, "XP2042", f"`?` applied to a non-Result/Option value of type `{infer_render(ctx.infer, operand)}`", node.lo, node.hi)
-            }
-            return infer_unknown(ctx.infer)
+            return tc_propagate_expr(ctx, nodes, idx, diags)
         }
         atom operand: int = tc_expr(ctx, nodes, node.a, -1, diags)
         if node.text == "!" {

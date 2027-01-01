@@ -25,6 +25,22 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) now compiles the `?`
+  propagate operator: the success payload unwraps, or the
+  failure returns from the enclosing pulse or closure at
+  once, rebuilt in its return enum with the error payload
+  unchanged. Which enums qualify is decided by variant
+  shape (Ok/Err or Some/None), never by name, so a custom
+  Result-like enum propagates like Result; Result and
+  Option do not convert, and there is no implicit error
+  conversion. The golden propagate programs run
+  byte-identical to the main compiler, including
+  short-circuit and evaluation-order cases, and the
+  misuse diagnostics match: XP2040 outside a pulse,
+  XP2041 non-Result/Option return, XP2042 non-Result/
+  Option operand, XP2043 Result/Option conversion,
+  XP2044 error-type mismatch, XP2045 inside an f-string.
+  xpcompiler is not yet self-hosting.
 - xpcompiler (bootstrap compiler) now compiles realm
   declarations: block and nested realms, file-scope
   package style (`realm AeonCoreX::Capsid`) with a realm

@@ -170,7 +170,28 @@ proves it -- never on a claim.
   fail in stage 0's codegen but work here, `use` inside a
   realm block brings no alias in either, and an unknown
   realm member is XP2002/XP2001 here where stage 0 falls
-  through to a C++ compiler error. Unsupported constructs
+  through to a C++ compiler error. The `?` propagate
+  operator emits (codegen_xil/try.xh): shape-based like
+  stage 0 (Ok(T)+Err(E) or Some(T)+None, name never
+  matters, custom Result-like enums included), operand
+  evaluated once, failure rebuilt in the enclosing
+  pulse/closure return enum with the error payload
+  unchanged, short-circuit preserved. The failure path
+  throws a typed carrier caught at the pulse/closure
+  boundary instead of stage 0's statement-expression
+  return, because this emitter wraps subexpressions in
+  generated lambdas (Vec/Map arguments) that a `return`
+  would wrongly leave; meaning is identical, and a
+  closure catches its own carrier first. Gate: the golden
+  propagate programs (basic/option chains, evaluation
+  order, short-circuit, loop early exit, generic pulse,
+  impl method, variable operand, Vec payload, enum error
+  type) plus custom-shape, nested container-argument and
+  closure probes byte-identical to stage 0; XP2040-XP2045
+  diagnostics match stage 0 code for code. Stage 0 limit
+  xpcompiler does not reproduce: `?` inside a spawn field
+  breaks stage 0's C++ emission but works here.
+  Unsupported constructs
   (unresolved package
   `~link`, tuple/list spawn, enum discriminants, recursive
   forge/enum definitions, unsupported types at any use
@@ -222,7 +243,11 @@ variant, XP2022 duplicate impl, XP2023 orphan impl, XP2042
 XP2052 unsigned negation, XP2055 char arithmetic, XP2057/
 XP2058 str methods, XP2059 indexing, XP2060 closure
 parameter, XP2065 mismatched types, XP2078 iterating a
-non-Vec. Linked stdlib declarations are merged into the
+non-Vec, and the `?` family XP2040 (outside a pulse),
+XP2041 (return not Result/Option-shaped), XP2042 (operand
+not Result/Option-shaped), XP2043 (Result/Option
+conversion), XP2044 (error-type mismatch), XP2045 (`?` in
+an f-string interpolation), all shape-based. Linked stdlib declarations are merged into the
 module being checked, so a `~link`-ed pulse's signature
 type-checks and a bound against a linked nexus is checked
 against the linked impls; the remaining name-only surface
@@ -251,9 +276,10 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): the `?` try operator,
-   recursive forge/enum definitions, reached
-   declared-only runtime pulses. Gate per construct: examples using it compile to
+   dependency -- then LLVM): recursive forge/enum
+   definitions, reached declared-only runtime pulses,
+   vortex/catch/finally grammar and codegen,
+   decimal/bigint/SIMD parity. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.
 2. **MIR operand lowering + transforms**: expressions to
    operands/temporaries, move-path dataflow for borrowck
