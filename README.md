@@ -20,7 +20,7 @@
 
 <br>
 
-**[Documentation](docs/manual.md) · [Language Reference](docs/reference/language.md) · [Packages](https://xphage-lang.github.io/Spore) · [Releases](https://github.com/xphage-lang/XPhage/releases) · [Changelog](CHANGELOG.md)**
+**[Documentation](docs/manual.md) · [Language Reference](docs/reference/language.md) · [Packages](https://xphage.eu.cc/Spore) · [Releases](https://github.com/xphage-lang/XPhage/releases) · [Changelog](CHANGELOG.md)**
 
 <br>
 
@@ -526,7 +526,7 @@ strand enter { spring(offset_y: 50 -> 0, preset: gentle) }
 
 ## XPM — Package Manager
 
-Cargo-style developer experience + Go-style decentralized distribution. XPM is **written in XPhage itself** and lives in its own repository: [xphage-lang/XPM](https://github.com/xphage-lang/XPM). Packages resolve through the **Spore** registry index ([xphage-lang/Spore](https://github.com/xphage-lang/Spore), discovery site at [xphage-lang.github.io/Spore](https://xphage-lang.github.io/Spore)).
+Cargo-style developer experience + Go-style decentralized distribution. XPM is **written in XPhage itself** and lives in its own repository: [xphage-lang/XPM](https://github.com/xphage-lang/XPM). Packages resolve through the **Spore** registry index ([xphage-lang/Spore](https://github.com/xphage-lang/Spore), discovery site at [xphage.eu.cc/Spore](https://xphage.eu.cc/Spore)).
 
 ```bash
 xpm new my-app            # scaffold a project (--lib for a library package)
@@ -716,7 +716,7 @@ The compiler is at v0.3.4; every tool is in its own repository under the [xphage
 |------|-------------|--------|
 | [`xphage`](https://github.com/xphage-lang/XPhage) | Compiler, backends (transpiler / XIL / Lysogen / LLVM), standard library, `fmt`/`doc`/`lsp` subcommands | ✅ v0.3.4 |
 | [`xpm`](https://github.com/xphage-lang/XPM) | Package manager — written in XPhage | ✅ v0.1.7 |
-| [`Spore`](https://github.com/xphage-lang/Spore) | Registry index + validator + discovery site ([xphage-lang.github.io/Spore](https://xphage-lang.github.io/Spore)) | ✅ v0.1.0 |
+| [`Spore`](https://github.com/xphage-lang/Spore) | Registry index + validator + discovery site ([xphage.eu.cc/Spore](https://xphage.eu.cc/Spore)) | ✅ v0.1.0 |
 | [`xforge`](https://github.com/xphage-lang/xforge) | Toolchain installer + version manager — written in XPhage | ✅ v0.1.1 |
 | `xphage lsp` | Language Server Protocol — compiler subcommand ([docs/tooling.md](docs/tooling.md)) | ✅ v0.1.3 |
 | `xphage fmt` | Code formatter — compiler subcommand | ✅ v0.1.3 |
@@ -798,7 +798,7 @@ PhageUI will live in its own repository when the framework is built; it does not
 </tr>
 <tr>
 <td><b>Packages</b></td>
-<td><a href="https://xphage-lang.github.io/Spore">xphage-lang.github.io/Spore</a></td>
+<td><a href="https://xphage.eu.cc/Spore">xphage.eu.cc/Spore</a></td>
 </tr>
 </table>
 
