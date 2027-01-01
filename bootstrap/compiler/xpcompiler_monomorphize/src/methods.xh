@@ -62,7 +62,27 @@ pulse mono_method_pulse_name(nexus_name: str, target: str, name: str, assoc: int
 // unification binds the impl parameters into the out
 // substitution. -1 when no impl provides the method.
 pulse mono_find_method(ctx: ref MonoCtx, target: str, name: str, assoc: int, subst_names: mut_ref Vec<str>, subst_tys: mut_ref Vec<str>) -> int {
-    atom bare: str = mono_bare_type(mono_bracket_type(ctx, target))
+    shadow effective: str = target
+    if mono_type_base(mono_bare_type(target)) == "" {
+        // A generic type named bare (Box::make) stands for
+        // the type applied to its own parameters; the call
+        // binds them, as stage 0 binds them.
+        atom gen: int = mono_find_generic(ctx, mono_bare_type(target), 0)
+        if gen >= 0 {
+            atom params: Vec<str> = mono_generic_params_of(ctx, gen)
+            if params.len() > 0 {
+                effective = f"{mono_bare_type(target)}<"
+                shadow pi: int = 0
+                while pi < params.len() {
+                    if pi > 0 { effective = f"{effective}," }
+                    effective = f"{effective}{params.get(pi)}"
+                    pi += 1
+                }
+                effective = f"{effective}>"
+            }
+        }
+    }
+    atom bare: str = mono_bare_type(mono_bracket_type(ctx, effective))
     shadow i: int = 0
     while i < ctx.meth_names.len() {
         if ctx.meth_names.get(i) == name && ctx.meth_assoc.get(i) == assoc {

@@ -474,6 +474,31 @@ pulse main() -> int {
     check("incremental: fresh only on exact key", incremental_is_fresh(decoded, key_a) && !incremental_is_fresh(decoded, "0-0"))
     check("incremental: corrupt cache is a miss", incremental_decode("garbage").key == "")
 
+    // Realm declarations: block and nested realms, use
+    // aliases (single and wildcard), file-scope package
+    // style with a realm main, same member names in two
+    // realms, impl/nexus inside a realm, qualified globals.
+    atom realm_src: str = "realm Geometry { const PI: float = 3.14159 forge Vector2 { x: float = 0.0 y: float = 0.0 } pulse circle_area(r: float) -> float { return PI * r * r } } realm App { realm Models { forge User { score: int = 0 } } pulse rank(u: App::Models::User) -> str { if u.score >= 100 { return \"champion\" } return \"player\" } } use Geometry::circle_area pulse main() -> int { atom v = spawn Geometry::Vector2 { x: 3.0 y: 4.0 } atom u = spawn App::Models::User { score: 150 } beam circle_area(2.0) beam App::rank(u) beam v.x return 0 }"
+    check("realm block + nested + use", run_front_end(realm_src) == 0)
+    atom realm_same: str = "realm Geo { forge Vec2 { x: int = 0 } pulse make() -> Geo::Vec2 { return spawn Geo::Vec2 { x: 3 } } pulse total(v: Geo::Vec2) -> int { return v.x } pulse via() -> int { return total(make()) } } realm Physics { forge Vec2 { x: int = 0 z: int = 0 } pulse make() -> Physics::Vec2 { return spawn Physics::Vec2 { x: 10 z: 30 } } pulse total(v: Physics::Vec2) -> int { return v.x + v.z } } pulse main() -> int { beam Geo::via() beam Physics::total(Physics::make()) return 0 }"
+    check("realm same member names stay distinct", run_front_end(realm_same) == 0)
+    atom realm_pkg: str = "realm AeonCoreX::Capsid\nforge Editor { tabs: int = 0 }\npulse main() -> int { shadow e = spawn Editor { } e.tabs = 3 beam e.tabs return 0 }"
+    check("realm file-scope package style + realm main", run_front_end(realm_pkg) == 0)
+    atom realm_wild: str = "realm Geo { forge V { x: int = 3 } const LIMIT: int = 9 pulse f() -> int { return 1 } } use Geo::* pulse main() -> int { atom v = spawn V {} beam v.x + LIMIT + f() return 0 }"
+    check("realm use wildcard", run_front_end(realm_wild) == 0)
+    atom realm_impl: str = "realm Zoo { nexus Noisy { sound() -> str shout() -> str { return f\"{self.sound()}!\" } } forge Lion { n: int = 0 } impl Noisy for Lion { sound() -> str { return \"roar\" } } impl Lion { pulse cub() -> Self { return spawn Self { n: 1 } } } } pulse main() -> int { atom l = Zoo::Lion::cub() beam l.shout() return l.n }"
+    check("realm nexus + impl + associated", run_front_end(realm_impl) == 0)
+    atom realm_global: str = "realm Geo { forge Bag { n: int = 0 } flux bag: Bag = spawn Bag {} flux items: Vec<int> = spawn Vec<int> {} pulse bump() { bag.n = bag.n + 5 items.push(1) } } pulse main() -> int { Geo::items.push(1) Geo::bump() beam Geo::bag.n beam Geo::items.len() return 0 }"
+    check("realm qualified flux globals", run_front_end(realm_global) == 0)
+    check("XP2002 unknown realm member call", count_code("realm Geo { pulse f() -> int { return 1 } } pulse main() -> int { beam Geo::nope() return 0 }", "XP2002") == 1)
+    check("XP2001 unknown realm member value", count_code("realm Geo { const LIMIT: int = 1 } pulse main() -> int { beam Geo::nope return 0 }", "XP2001") == 1)
+    check("XP2002 bare realm member outside realm", count_code("realm Geo { pulse f() -> int { return 1 } } pulse main() -> int { beam f() return 0 }", "XP2002") == 1)
+    check("XP2010 duplicate pulse in one realm", count_code("realm Geo { pulse f() -> int { return 1 } pulse f() -> int { return 2 } } pulse main() -> int { return Geo::f() }", "XP2010") == 1)
+    check("XP2011 duplicate forge in one realm", count_code("realm Geo { forge V { x: int = 0 } forge V { y: int = 0 } } pulse main() -> int { return 0 }", "XP2011") == 1)
+    check("XP1000 multiple realm entry points", count_code("realm A { pulse main() -> int { return 0 } } realm B { pulse main() -> int { return 0 } }", "XP1000") == 1)
+    check("XP1000 file-scope realm not first", count_code("pulse f() -> int { return 1 } realm Geo pulse main() -> int { return f() }", "XP1000") == 1)
+    check("XP2030 assign to realm const", count_code("realm Geo { const LIMIT: int = 10 pulse bump() { LIMIT = 11 } } pulse main() -> int { return Geo::LIMIT }", "XP2030") == 1)
+
     if failures > 0 {
         beam f"{failures} test(s) failed"
         return 1

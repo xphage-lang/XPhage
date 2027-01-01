@@ -1,7 +1,7 @@
 // xpcompiler_interface -- pipeline orchestration
 // (rustc_interface analogue). The driver is a thin shell;
 // every phase runs through here in dependency order:
-// lex -> parse -> resolve -> lower -> typeck (inference +
+// lex -> parse -> realm flatten -> resolve -> lower -> typeck (inference +
 // nexus selection) -> borrowck -> lint -> mir build ->
 // mir dataflow.
 
@@ -24,6 +24,7 @@ pulse run_compiler_with_link_sources(source: str, lib_names: ref Vec<str>, lib_s
     lex(source, toks, diags)
     atom module: int = parse_module(toks, nodes, diags)
     link_merge_sources(nodes, module, lib_sources, diags)
+    realm_flatten_module(nodes, module, lib_names, diags)
     resolve_module_with_libs(nodes, module, lib_names, diags)
     atom hir_module: int = lower_module(nodes, module, hir)
     typeck_module_with_libs(nodes, module, lib_names, diags)
@@ -50,4 +51,62 @@ pulse run_compiler_with_libs(source: str, lib_names: ref Vec<str>, toks: mut_ref
 pulse run_compiler(source: str, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, body: mut_ref MirBody, diags: mut_ref Vec<Diag>) -> CompileSummary {
     shadow none: Vec<str> = spawn Vec<str> {}
     return run_compiler_with_libs(source, none, toks, nodes, hir, body, diags)
+}
+
+// A multi-file program as one module: every input file is
+// parsed into the same arena and its items spliced in
+// order, ~link bodies merged ahead, realms flattened
+// across files (a realm in one file, its use in another),
+// then the ordinary pipeline. Stage 0 compiles several
+// files as one program the same way; checking each file
+// on its own (the driver's default) is what keeps the
+// orphan rule and per-file diagnostics exact.
+pulse run_compiler_multi(sources: ref Vec<str>, lib_names: ref Vec<str>, lib_sources: ref Vec<str>, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, body: mut_ref MirBody, diags: mut_ref Vec<Diag>) -> CompileSummary {
+    atom module: int = ast_new(nodes, ND_MODULE, "", 0, 0)
+    shadow first: int = -1
+    shadow last: int = -1
+    shadow si: int = 0
+    while si < sources.len() {
+        shadow file_toks: Vec<Token> = spawn Vec<Token> {}
+        lex(sources.get(si), file_toks, diags)
+        atom file_module: int = parse_module(file_toks, nodes, diags)
+        shadow item: int = nodes.get(file_module).a
+        while item >= 0 {
+            atom next: int = nodes.get(item).c
+            shadow decl = nodes.get(item)
+            decl.c = -1
+            nodes.set(item, decl)
+            if first < 0 {
+                first = item
+            } else {
+                shadow prev = nodes.get(last)
+                prev.c = item
+                nodes.set(last, prev)
+            }
+            last = item
+            item = next
+        }
+        si += 1
+    }
+    shadow module_node = nodes.get(module)
+    module_node.a = first
+    nodes.set(module, module_node)
+    link_merge_sources(nodes, module, lib_sources, diags)
+    realm_flatten_module(nodes, module, lib_names, diags)
+    resolve_module_with_libs(nodes, module, lib_names, diags)
+    atom hir_module: int = lower_module(nodes, module, hir)
+    typeck_module_with_libs(nodes, module, lib_names, diags)
+    borrowck_module(nodes, module, diags)
+    lint_module(nodes, module, diags)
+    atom mir_blocks: int = mir_build_module(nodes, module, body)
+    atom flow: MirDataflow = mir_dataflow(nodes, body)
+    return spawn CompileSummary {
+        module: module
+        hir_module: hir_module
+        mir_blocks: mir_blocks
+        mir_stmts: body.stmts.len()
+        mir_locals: body.locals.len()
+        mir_unreachable: flow.unreachable
+        diagnostics: diags.len()
+    }
 }

@@ -161,6 +161,30 @@ pulse mono_rewrite_expr(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
     }
     if node.kind == ND_FIELD && node.a >= 0 {
         atom base = nodes.get(node.a)
+        if node.assoc == 1 && base.kind == ND_IDENT && !mono_is_bound(ctx, base.text) && !mono_is_enum_name(ctx, base.text) {
+            // An associated function used as a value
+            // (atom g = Counter::make) is its desugared
+            // pulse, exactly as a named pulse is.
+            atom target: str = mono_assoc_target(ctx, nodes, idx)
+            if target != "" {
+                shadow names: Vec<str> = spawn Vec<str> {}
+                shadow tys: Vec<str> = spawn Vec<str> {}
+                atom entry: int = mono_find_method(ctx, target, node.text, 1, names, tys)
+                if entry >= 0 {
+                    if ctx.meth_params.get(entry) != "" {
+                        mono_fail(ctx, f"generic associated function {target}::{node.text} as a closure value")
+                        return ""
+                    }
+                    shadow collapsed = nodes.get(idx)
+                    collapsed.kind = ND_IDENT
+                    collapsed.text = ctx.meth_pulses.get(entry)
+                    collapsed.a = -1
+                    collapsed.assoc = 0
+                    nodes.set(idx, collapsed)
+                    return mono_rewrite_expr(ctx, nodes, idx, expected)
+                }
+            }
+        }
         if base.kind == ND_IDENT && mono_is_enum_name(ctx, base.text) && !mono_is_bound(ctx, base.text) {
             atom gen: int = mono_find_generic(ctx, base.text, ND_ENUM)
             if gen >= 0 {
@@ -339,6 +363,32 @@ pulse mono_rewrite_call(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
     // through a nexus bound: desugared pulse, no receiver.
     // Enum variants written with :: fall through below.
     if callee.kind == ND_FIELD && callee.assoc == 1 && callee.a >= 0 {
+        // A realm pulse named by its full path
+        // (Geometry::length_sq(...), as an f-string
+        // interpolation re-parses it) is a plain pulse call.
+        shadow path_segments: Vec<str> = spawn Vec<str> {}
+        shadow path_cur: int = node.a
+        while path_cur >= 0 && nodes.get(path_cur).kind == ND_FIELD && nodes.get(path_cur).assoc == 1 {
+            path_segments.push(nodes.get(path_cur).text)
+            path_cur = nodes.get(path_cur).a
+        }
+        if path_cur >= 0 && nodes.get(path_cur).kind == ND_IDENT && !mono_is_bound(ctx, nodes.get(path_cur).text) {
+            shadow full_path: str = nodes.get(path_cur).text
+            shadow psi: int = path_segments.len() - 1
+            while psi >= 0 {
+                full_path = f"{full_path}::{path_segments.get(psi)}"
+                psi -= 1
+            }
+            if mono_find_pulse(ctx, full_path) >= 0 || mono_find_generic(ctx, full_path, ND_PULSE) >= 0 {
+                shadow collapsed = nodes.get(node.a)
+                collapsed.kind = ND_IDENT
+                collapsed.text = full_path
+                collapsed.a = -1
+                collapsed.assoc = 0
+                nodes.set(node.a, collapsed)
+                return mono_rewrite_call(ctx, nodes, idx, expected)
+            }
+        }
         atom target: str = mono_assoc_target(ctx, nodes, node.a)
         if target != "" {
             shadow names: Vec<str> = spawn Vec<str> {}
@@ -347,7 +397,7 @@ pulse mono_rewrite_call(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
             if entry >= 0 {
                 return mono_rewrite_method_call(ctx, nodes, idx, expected, entry, -1)
             }
-            if !mono_is_enum_name(ctx, mono_type_base(mono_bare_type(target))) && mono_type_base(mono_bare_type(target)) == "" {
+            if !mono_is_enum_name(ctx, target) && mono_type_base(mono_bare_type(target)) == "" {
                 // A plain type with no such associated
                 // function: name it instead of emitting a
                 // field access on a type.

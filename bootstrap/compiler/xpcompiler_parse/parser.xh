@@ -1,5 +1,6 @@
 // xpcompiler_parse -- recursive-descent parser (rustc_parse analogue).
-// Grammar: pulses/forges/enums/nexus/impl/extern, implicit-main
+// Grammar: pulses/forges/enums/nexus/impl/extern, realm/use
+// declarations (block and file-scope), const, implicit-main
 // top-level statements, blocks, atom/shadow, return/if/while/for,
 // probe/diverge, closures, spawn literals, index, assignment,
 // calls, field access and binary
@@ -84,6 +85,12 @@ pulse p_parse_type(p: mut_ref Parser, toks: ref Vec<Token>) -> str {
     }
     p_bump(p, toks)
     shadow out: str = tok.text
+    // Realm-qualified type path: Geo::Vec2, App::Models::User.
+    while p_at(p, toks, "::") {
+        p_bump(p, toks)
+        atom segment = p_bump(p, toks)
+        out = f"{out}::{segment.text}"
+    }
     if p_at(p, toks, "<") {
         out = f"{out}{p_parse_generics(p, toks)}"
     }
@@ -442,7 +449,7 @@ pulse p_parse_else_tail(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref 
 
 pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
     atom tok = p_peek(p, toks)
-    if tok.text == "atom" || tok.text == "shadow" || tok.text == "flux" {
+    if tok.text == "atom" || tok.text == "shadow" || tok.text == "flux" || tok.text == "const" {
         p_bump(p, toks)
         atom name = p_bump(p, toks)
         shadow kind: int = ND_ATOM
@@ -763,14 +770,22 @@ pulse p_parse_impl(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
     atom kw = p_bump(p, toks)
     shadow generics: str = p_parse_generics(p, toks)
     atom name = p_bump(p, toks)
+    // Realm-qualified nexus/target: impl Geo::Noisy for
+    // Geo::Lion, impl Geo::Vec2 { ... }.
+    shadow name_path: str = name.text
+    while p_at(p, toks, "::") {
+        p_bump(p, toks)
+        atom segment = p_bump(p, toks)
+        name_path = f"{name_path}::{segment.text}"
+    }
     shadow name_generics: str = p_parse_generics(p, toks)
     shadow nexus_name: str = ""
     shadow target: str = ""
     if p_eat(p, toks, "for") {
-        nexus_name = f"{name.text}{name_generics}"
+        nexus_name = f"{name_path}{name_generics}"
         target = p_parse_type(p, toks)
     } else {
-        target = f"{name.text}{name_generics}"
+        target = f"{name_path}{name_generics}"
     }
     atom node: int = ast_new(nodes, ND_IMPL, nexus_name, kw.lo, name.hi)
     shadow decl = nodes.get(node)
@@ -870,66 +885,33 @@ pulse p_parse_forge(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<
     return node
 }
 
-// Parse a whole module; returns the ND_MODULE node index.
-pulse parse_module(toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
-    shadow p: Parser = spawn Parser { pos: 0 }
-    atom module: int = ast_new(nodes, ND_MODULE, "", 0, 0)
+// realm Name { items } / realm A::B { items }: members are
+// ordinary items; xpcompiler_resolve/realm.xh flattens them
+// under qualified names before resolution, as stage 0's
+// declaration collection registers Geo::make and friends.
+// A realm path without a block anywhere but the file start
+// is stage 0's XP1000.
+pulse p_parse_realm(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom kw = p_bump(p, toks)
+    shadow path: str = ""
+    atom first_name = p_bump(p, toks)
+    path = first_name.text
+    while p_at(p, toks, "::") {
+        p_bump(p, toks)
+        atom segment = p_bump(p, toks)
+        path = f"{path}::{segment.text}"
+    }
+    atom node: int = ast_new(nodes, ND_REALM, path, kw.lo, first_name.hi)
+    if !p_at(p, toks, "{") {
+        diag_emit(diags, "XP1000", "file-scope realm declaration (`realm " + first_name.text + "::...` without a block) must be the first declaration in the file; use `realm Name { ... }` for a block realm here", kw.lo, kw.hi)
+        p_eat(p, toks, ";")
+        return node
+    }
+    p_bump(p, toks)
     shadow first: int = -1
     shadow last: int = -1
-    while p_peek(p, toks).kind != TK_EOF {
-        atom tok = p_peek(p, toks)
-        shadow item: int = -1
-        if tok.text == "pulse" {
-            item = p_parse_pulse(p, toks, nodes, diags)
-        } else { if tok.text == "forge" {
-            item = p_parse_forge(p, toks, nodes, diags)
-        } else { if tok.text == "enum" {
-            item = p_parse_enum(p, toks, nodes, diags)
-        } else { if tok.text == "nexus" {
-            item = p_parse_nexus(p, toks, nodes, diags)
-        } else { if tok.text == "impl" {
-            item = p_parse_impl(p, toks, nodes, diags)
-        } else { if tok.text == "extern" {
-            p_bump(p, toks)
-            p_bump(p, toks)
-            if p_eat(p, toks, "{") {
-                shadow save: int = p.allow_no_body
-                p.allow_no_body = 1
-                shadow first_sig: int = -1
-                shadow last_sig: int = -1
-                while !p_at(p, toks, "}") && p_peek(p, toks).kind != TK_EOF {
-                    atom sig: int = p_parse_pulse(p, toks, nodes, diags)
-                    if first_sig < 0 { first_sig = sig } else { ast_set_c(nodes, last_sig, sig) }
-                    last_sig = sig
-                }
-                p_expect(p, toks, diags, "}")
-                p.allow_no_body = save
-                item = first_sig
-                // Remaining signatures chain through c of the last
-                // item appended below via aux marker on first.
-                shadow edecl = nodes.get(item)
-                edecl.value = 1
-                nodes.set(item, edecl)
-            } else {
-                shadow save: int = p.allow_no_body
-                p.allow_no_body = 1
-                item = p_parse_pulse(p, toks, nodes, diags)
-                p.allow_no_body = save
-            }
-        } else { if tok.text == "~" {
-            // ~link "name" -- recorded as a module-level ident item.
-            p_bump(p, toks)
-            p_bump(p, toks)
-            atom lib = p_bump(p, toks)
-            item = ast_new(nodes, ND_IDENT, lib.text, tok.lo, lib.hi)
-            shadow decl = nodes.get(item)
-            decl.aux = "link"
-            nodes.set(item, decl)
-        } else {
-            // Implicit main: a top-level statement is an item, in
-            // source order, exactly as the stage-0 compiler runs it.
-            item = p_parse_stmt(p, toks, nodes, diags)
-        } } } } } } }
+    while !p_at(p, toks, "}") && p_peek(p, toks).kind != TK_EOF {
+        atom item: int = p_parse_item(p, toks, nodes, diags)
         if item >= 0 {
             if first < 0 {
                 first = item
@@ -938,6 +920,180 @@ pulse parse_module(toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_re
             }
             last = item
             while nodes.get(last).c >= 0 { last = nodes.get(last).c }
+        }
+    }
+    p_expect(p, toks, diags, "}")
+    ast_set_a(nodes, node, first)
+    return node
+}
+
+// use Realm::member / use Realm::* -- an alias declaration;
+// resolution of the alias is realm.xh's flattening pass.
+pulse p_parse_use(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom kw = p_bump(p, toks)
+    shadow path: str = ""
+    atom first_segment = p_bump(p, toks)
+    path = first_segment.text
+    while p_at(p, toks, "::") {
+        p_bump(p, toks)
+        atom segment = p_bump(p, toks)
+        path = f"{path}::{segment.text}"
+    }
+    p_eat(p, toks, ";")
+    return ast_new(nodes, ND_USE, path, kw.lo, kw.hi)
+}
+
+// One module/realm item: a declaration, a ~link line, or an
+// implicit-main top-level statement.
+pulse p_parse_item(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom tok = p_peek(p, toks)
+    if tok.text == "pulse" {
+        return p_parse_pulse(p, toks, nodes, diags)
+    }
+    if tok.text == "forge" {
+        return p_parse_forge(p, toks, nodes, diags)
+    }
+    if tok.text == "enum" {
+        return p_parse_enum(p, toks, nodes, diags)
+    }
+    if tok.text == "nexus" {
+        return p_parse_nexus(p, toks, nodes, diags)
+    }
+    if tok.text == "impl" {
+        return p_parse_impl(p, toks, nodes, diags)
+    }
+    if tok.text == "realm" {
+        return p_parse_realm(p, toks, nodes, diags)
+    }
+    if tok.text == "use" {
+        return p_parse_use(p, toks, nodes, diags)
+    }
+    if tok.text == "extern" {
+        p_bump(p, toks)
+        p_bump(p, toks)
+        if p_eat(p, toks, "{") {
+            shadow save: int = p.allow_no_body
+            p.allow_no_body = 1
+            shadow first_sig: int = -1
+            shadow last_sig: int = -1
+            while !p_at(p, toks, "}") && p_peek(p, toks).kind != TK_EOF {
+                atom sig: int = p_parse_pulse(p, toks, nodes, diags)
+                if first_sig < 0 { first_sig = sig } else { ast_set_c(nodes, last_sig, sig) }
+                last_sig = sig
+            }
+            p_expect(p, toks, diags, "}")
+            p.allow_no_body = save
+            shadow edecl = nodes.get(first_sig)
+            edecl.value = 1
+            nodes.set(first_sig, edecl)
+            return first_sig
+        }
+        shadow save: int = p.allow_no_body
+        p.allow_no_body = 1
+        atom item: int = p_parse_pulse(p, toks, nodes, diags)
+        p.allow_no_body = save
+        return item
+    }
+    if tok.text == "~" {
+        // ~link "name" -- recorded as a module-level ident item.
+        p_bump(p, toks)
+        p_bump(p, toks)
+        atom lib = p_bump(p, toks)
+        atom item: int = ast_new(nodes, ND_IDENT, lib.text, tok.lo, lib.hi)
+        shadow decl = nodes.get(item)
+        decl.aux = "link"
+        nodes.set(item, decl)
+        return item
+    }
+    // Implicit main: a top-level statement is an item, in
+    // source order, exactly as the stage-0 compiler runs it.
+    return p_parse_stmt(p, toks, nodes, diags)
+}
+
+// Append item (and any chain hanging off it, e.g. an extern
+// block's signatures) to a first/last item list.
+pulse p_append_item(nodes: mut_ref Vec<Node>, first: int, last: int, item: int) -> int {
+    if item < 0 { return last }
+    if first >= 0 && last >= 0 {
+        ast_set_c(nodes, last, item)
+    }
+    shadow tail: int = item
+    while nodes.get(tail).c >= 0 { tail = nodes.get(tail).c }
+    return tail
+}
+
+// Parse a whole module; returns the ND_MODULE node index.
+// A file-scope realm declaration (`realm AeonCoreX::Capsid`
+// with no block, only leading ~link lines before it) wraps
+// the rest of the file as its members, ~link lines hoisted
+// to the top level -- stage 0's package style.
+pulse parse_module(toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    shadow p: Parser = spawn Parser { pos: 0 }
+    atom module: int = ast_new(nodes, ND_MODULE, "", 0, 0)
+    // Detect the file-scope form by scanning past leading
+    // ~link lines: realm Path not followed by a block.
+    shadow look: int = 0
+    while look < toks.len() && toks.get(look).text == ";" { look += 1 }
+    while look + 2 < toks.len() && toks.get(look).text == "~" && toks.get(look + 1).text == "link" {
+        look += 3
+        while look < toks.len() && toks.get(look).text == ";" { look += 1 }
+    }
+    shadow file_realm: int = 0
+    if look + 1 < toks.len() && toks.get(look).text == "realm" && toks.get(look + 1).kind == TK_IDENT {
+        shadow q: int = look + 2
+        while q + 1 < toks.len() && toks.get(q).text == "::" && toks.get(q + 1).kind == TK_IDENT { q += 2 }
+        if q >= toks.len() || toks.get(q).text != "{" { file_realm = 1 }
+    }
+    shadow first: int = -1
+    shadow last: int = -1
+    if file_realm == 1 {
+        // Leading ~link lines stay top-level items.
+        while p_at(p, toks, "~") || p_at(p, toks, ";") {
+            if p_eat(p, toks, ";") {
+                continue
+            }
+            atom link_item: int = p_parse_item(p, toks, nodes, diags)
+            if first < 0 { first = link_item }
+            last = p_append_item(nodes, first, last, link_item)
+        }
+        atom kw = p_bump(p, toks)
+        shadow path: str = ""
+        atom first_name = p_bump(p, toks)
+        path = first_name.text
+        while p_at(p, toks, "::") {
+            p_bump(p, toks)
+            atom segment = p_bump(p, toks)
+            path = f"{path}::{segment.text}"
+        }
+        p_eat(p, toks, ";")
+        atom realm_node: int = ast_new(nodes, ND_REALM, path, kw.lo, first_name.hi)
+        shadow rdecl = nodes.get(realm_node)
+        rdecl.value = 1
+        nodes.set(realm_node, rdecl)
+        shadow member_first: int = -1
+        shadow member_last: int = -1
+        while p_peek(p, toks).kind != TK_EOF {
+            atom item: int = p_parse_item(p, toks, nodes, diags)
+            if item >= 0 && nodes.get(item).kind == ND_IDENT && nodes.get(item).aux == "link" {
+                // A ~link inside the file-scope realm hoists.
+                if first < 0 { first = item }
+                last = p_append_item(nodes, first, last, item)
+            } else {
+                if member_first < 0 { member_first = item }
+                member_last = p_append_item(nodes, member_first, member_last, item)
+            }
+        }
+        ast_set_a(nodes, realm_node, member_first)
+        if first < 0 { first = realm_node }
+        last = p_append_item(nodes, first, last, realm_node)
+        ast_set_a(nodes, module, first)
+        return module
+    }
+    while p_peek(p, toks).kind != TK_EOF {
+        atom item: int = p_parse_item(p, toks, nodes, diags)
+        if item >= 0 {
+            if first < 0 { first = item }
+            last = p_append_item(nodes, first, last, item)
         }
     }
     ast_set_a(nodes, module, first)

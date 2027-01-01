@@ -1,0 +1,612 @@
+// xpcompiler_resolve/realm_rewrite -- reference rewriting
+// for the realm flattening pass (realm.xh).
+//
+// Every reference is rewritten to the qualified name of
+// the declaration it resolves to, in stage 0's order:
+// a local binding shadows everything, then the enclosing
+// realm's own member, then a top-level `use` alias, then
+// the top level itself. A qualified path Geo::f /
+// App::Models::User collapses to one identifier carrying
+// the qualified name; a type-qualified path Geo::Shape::
+// Circle / Zoo::Lion::cub keeps its outer field (variant
+// or associated function) over an identifier naming the
+// qualified type, exactly the shape an unqualified
+// Shape::Circle already has downstream. Type texts,
+// probe patterns and f-string interpolations (source text
+// in the AST, re-parsed by codegen) rewrite by the same
+// rules so no phase downstream needs realm logic.
+
+pulse realm_is_ident_byte(b: int) -> bool {
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    if b >= 48 && b <= 57 { return true }
+    return b == 95
+}
+
+pulse realm_name_in(names: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse realm_is_builtin_name(name: str) -> bool {
+    if name == "self" || name == "Self" { return true }
+    if name == "Vec" || name == "Map" || name == "Set" { return true }
+    if name == "Option" || name == "Result" { return true }
+    if name == "int" || name == "float" || name == "bool" || name == "str" { return true }
+    if name == "char" || name == "void" || name == "pulse" { return true }
+    if name == "ref" || name == "mut_ref" || name == "own" { return true }
+    if name == "u8" || name == "u16" || name == "u32" || name == "u64" { return true }
+    if name == "i8" || name == "i16" || name == "i32" || name == "i64" { return true }
+    if name == "f32" || name == "f64" || name == "usize" || name == "isize" { return true }
+    if name == "decimal" || name == "bigint" { return true }
+    return false
+}
+
+// The qualified name a bare reference resolves to, or ""
+// when it stays as written (local, top-level, unresolved).
+pulse realm_resolve_bare(ctx: ref RealmCtx, prefix: str, name: str) -> str {
+    if prefix != "" && realm_is_member(ctx, f"{prefix}{name}") {
+        return f"{prefix}{name}"
+    }
+    atom alias: str = realm_alias_target(ctx, name)
+    if alias != "" { return alias }
+    return ""
+}
+
+// Type text with bare member/alias type names qualified:
+// Bag -> Geo::Bag inside Geo, Vec<Bag> -> Vec<Geo::Bag>,
+// while paths (Geo::Bag), generic parameters, Self and
+// builtins stay exactly as written.
+pulse realm_rewrite_type(ctx: ref RealmCtx, prefix: str, text: str, params: ref Vec<str>) -> str {
+    if text == "" { return text }
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if realm_is_ident_byte(b) && !(b >= 48 && b <= 57) {
+            shadow j: int = i
+            while j < text.len() && realm_is_ident_byte(cast(text.byte_at(j), int)) { j += 1 }
+            atom word: str = text.slice(i, j)
+            atom prev_path: bool = i >= 2 && text.slice(i - 2, i) == "::"
+            atom next_path: bool = j + 1 < text.len() && text.slice(j, j + 2) == "::"
+            shadow replacement: str = word
+            if !prev_path && !next_path && !realm_name_in(params, word) && !realm_is_builtin_name(word) {
+                atom resolved: str = realm_resolve_bare(ctx, prefix, word)
+                if resolved != "" { replacement = resolved }
+            }
+            out = f"{out}{replacement}"
+            i = j
+        } else {
+            out = f"{out}{text.slice(i, i + 1)}"
+            i += 1
+        }
+    }
+    return out
+}
+
+// Generic parameter names of a "<T, E: Bound>" text.
+pulse realm_generic_params(text: str, out: mut_ref Vec<str>) -> int {
+    shadow i: int = 0
+    if i < text.len() && text.byte_at(i) == 60u8 { i += 1 }
+    while i < text.len() {
+        while i < text.len() && text.byte_at(i) == 32u8 { i += 1 }
+        if i >= text.len() || text.byte_at(i) == 62u8 { break }
+        atom start: int = i
+        while i < text.len() && realm_is_ident_byte(cast(text.byte_at(i), int)) { i += 1 }
+        if i == start { break }
+        out.push(text.slice(start, i))
+        shadow depth: int = 0
+        while i < text.len() {
+            atom b: int = cast(text.byte_at(i), int)
+            if b == 60 { depth += 1 }
+            if b == 62 {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            if b == 44 && depth == 0 { break }
+            i += 1
+        }
+        if i < text.len() && text.byte_at(i) == 44u8 { i += 1 }
+    }
+    return out.len()
+}
+
+// A probe pattern head: Shape::Circle(r) inside Geo names
+// Geo::Shape; Geo::Shape::Circle(r) and literals stay.
+pulse realm_rewrite_pattern(ctx: ref RealmCtx, prefix: str, pattern: str) -> str {
+    atom paren: int = str_find(pattern, "(")
+    shadow head: str = pattern
+    shadow tail: str = ""
+    if paren >= 0 {
+        head = pattern.slice(0, paren)
+        tail = pattern.slice(paren, pattern.len())
+    }
+    atom cc: int = str_find_last(head, "::")
+    atom dot: int = str_find_last(head, ".")
+    shadow enum_part: str = ""
+    shadow variant: str = ""
+    shadow sep: str = "::"
+    if cc > 0 && cc > dot {
+        enum_part = head.slice(0, cc)
+        variant = head.slice(cc + 2, head.len())
+    } else { if dot > 0 {
+        enum_part = head.slice(0, dot)
+        variant = head.slice(dot + 1, head.len())
+        sep = "."
+    } }
+    if enum_part == "" { return pattern }
+    if str_find(enum_part, "::") >= 0 { return pattern }
+    atom resolved: str = realm_resolve_bare(ctx, prefix, enum_part)
+    if resolved == "" { return pattern }
+    return f"{resolved}{sep}{variant}{tail}"
+}
+
+// F-string interpolations are source text re-parsed by
+// monomorphisation and codegen, so the same qualification
+// is applied textually inside each { ... }: an unqualified
+// own-realm or use-alias name becomes its qualified path,
+// a local binding and a field name stay.
+pulse realm_rewrite_fstring(ctx: ref RealmCtx, prefix: str, text: str, locals: ref Vec<str>) -> str {
+    if !str_starts_with(text, "f\"") { return text }
+    shadow out: str = ""
+    shadow i: int = 0
+    shadow depth: int = 0
+    shadow in_str: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if in_str == 1 {
+            out = f"{out}{text.slice(i, i + 1)}"
+            if b == 34 && depth > 0 { in_str = 0 }
+            i += 1
+            continue
+        }
+        if b == 123 {
+            depth += 1
+            out = f"{out}{text.slice(i, i + 1)}"
+            i += 1
+            continue
+        }
+        if b == 125 {
+            depth -= 1
+            out = f"{out}{text.slice(i, i + 1)}"
+            i += 1
+            continue
+        }
+        if depth > 0 && b == 34 {
+            in_str = 1
+            out = f"{out}{text.slice(i, i + 1)}"
+            i += 1
+            continue
+        }
+        if depth > 0 && realm_is_ident_byte(b) && !(b >= 48 && b <= 57) {
+            shadow j: int = i
+            while j < text.len() && realm_is_ident_byte(cast(text.byte_at(j), int)) { j += 1 }
+            atom word: str = text.slice(i, j)
+            shadow prev: str = ""
+            shadow k: int = i - 1
+            while k >= 0 && text.byte_at(k) == 32u8 { k -= 1 }
+            if k >= 0 { prev = text.slice(k, k + 1) }
+            atom prev_path: bool = i >= 2 && text.slice(i - 2, i) == "::"
+            atom next_path: bool = j + 1 < text.len() && text.slice(j, j + 2) == "::"
+            shadow replacement: str = word
+            if prev != "." && !prev_path && !next_path && !realm_name_in(locals, word) && !realm_is_builtin_name(word) && word != "beam" && word != "panic" && word != "spawn" && word != "cast" {
+                atom resolved: str = realm_resolve_bare(ctx, prefix, word)
+                if resolved != "" { replacement = resolved }
+            }
+            out = f"{out}{replacement}"
+            i = j
+            continue
+        }
+        out = f"{out}{text.slice(i, i + 1)}"
+        i += 1
+    }
+    return out
+}
+
+// Collapse node idx (an associated-access chain) to one
+// identifier carrying `qualified`.
+pulse realm_collapse_to_ident(nodes: mut_ref Vec<Node>, idx: int, qualified: str) -> int {
+    shadow decl = nodes.get(idx)
+    decl.kind = ND_IDENT
+    decl.text = qualified
+    decl.a = -1
+    decl.assoc = 0
+    nodes.set(idx, decl)
+    return idx
+}
+
+// Rewrite an associated-access chain (Geo::f, Geo::Shape::
+// Circle, Lion::cub, Shape::Circle) in place. is_call
+// picks the unknown-member diagnostic: a call to a member
+// that does not exist is XP2002, a value is XP2001.
+pulse realm_rewrite_path(ctx: ref RealmCtx, nodes: mut_ref Vec<Node>, idx: int, prefix: str, locals: mut_ref Vec<str>, is_call: int, diags: mut_ref Vec<Diag>) -> int {
+    shadow segments: Vec<str> = spawn Vec<str> {}
+    shadow cur: int = idx
+    while cur >= 0 && nodes.get(cur).kind == ND_FIELD && nodes.get(cur).assoc == 1 {
+        segments.push(nodes.get(cur).text)
+        cur = nodes.get(cur).a
+    }
+    if cur < 0 || nodes.get(cur).kind != ND_IDENT {
+        realm_rewrite_expr(ctx, nodes, nodes.get(idx).a, prefix, locals, diags)
+        return idx
+    }
+    atom base: str = nodes.get(cur).text
+    if realm_name_in(locals, base) {
+        return idx
+    }
+    shadow full: str = base
+    shadow si: int = segments.len() - 1
+    while si >= 0 {
+        full = f"{full}::{segments.get(si)}"
+        si -= 1
+    }
+    // Candidate qualified spellings, in resolution order:
+    // as written, through a use alias on the first segment,
+    // and relative to the enclosing realm.
+    shadow candidates: Vec<str> = spawn Vec<str> {}
+    candidates.push(full)
+    atom alias: str = realm_alias_target(ctx, base)
+    if alias != "" {
+        candidates.push(f"{alias}{full.slice(base.len(), full.len())}")
+    }
+    if prefix != "" {
+        candidates.push(f"{prefix}{full}")
+    }
+    shadow ci: int = 0
+    while ci < candidates.len() {
+        atom candidate: str = candidates.get(ci)
+        if realm_is_member(ctx, candidate) || realm_in_lib(ctx, candidate) {
+            return realm_collapse_to_ident(nodes, idx, candidate)
+        }
+        atom cut: int = str_find_last(candidate, "::")
+        if cut > 0 {
+            atom owner: str = candidate.slice(0, cut)
+            atom owner_kind: int = realm_member_kind(ctx, owner)
+            if owner_kind == ND_FORGE || owner_kind == ND_ENUM || (str_find(owner, "::") >= 0 && realm_in_lib(ctx, owner)) {
+                // Variant / associated function: keep the
+                // outer field over the qualified type name.
+                shadow base_decl = nodes.get(cur)
+                base_decl.text = owner
+                base_decl.c = -1
+                nodes.set(cur, base_decl)
+                shadow decl = nodes.get(idx)
+                decl.a = cur
+                decl.text = candidate.slice(cut + 2, candidate.len())
+                decl.assoc = 1
+                nodes.set(idx, decl)
+                return idx
+            }
+        }
+        ci += 1
+    }
+    // A plain type / Self / type parameter associated call
+    // (Counter::make, Self::id, T::f) stays as written.
+    if realm_is_member(ctx, base) || realm_in_lib(ctx, base) || realm_is_builtin_name(base) {
+        return idx
+    }
+    if prefix != "" && realm_is_member(ctx, f"{prefix}{base}") {
+        shadow base_decl = nodes.get(cur)
+        base_decl.text = f"{prefix}{base}"
+        nodes.set(cur, base_decl)
+        return idx
+    }
+    // A known realm with no such member: loud, by name.
+    shadow ri: int = 0
+    while ri < ctx.realm_paths.len() {
+        atom realm_path: str = ctx.realm_paths.get(ri)
+        if str_starts_with(full, f"{realm_path}::") {
+            atom node = nodes.get(idx)
+            if is_call == 1 {
+                diag_emit(diags, "XP2002", f"cannot find function `{full}` in this scope", node.lo, node.hi)
+            } else {
+                diag_emit(diags, "XP2001", f"unresolved name `{full}`", node.lo, node.hi)
+            }
+            realm_collapse_to_ident(nodes, idx, full)
+            shadow marked = nodes.get(idx)
+            marked.aux = "realm-unknown"
+            nodes.set(idx, marked)
+            return idx
+        }
+        ri += 1
+    }
+    return idx
+}
+
+pulse realm_rewrite_ident(ctx: ref RealmCtx, nodes: mut_ref Vec<Node>, idx: int, prefix: str, locals: ref Vec<str>) -> int {
+    atom node = nodes.get(idx)
+    if node.text == "" || realm_name_in(locals, node.text) { return idx }
+    if node.text == "beam" || node.text == "panic" || node.text == "cast" || node.text == "eprint" {
+        if prefix == "" || !realm_is_member(ctx, f"{prefix}{node.text}") { return idx }
+    }
+    atom resolved: str = realm_resolve_bare(ctx, prefix, node.text)
+    if resolved != "" {
+        shadow decl = nodes.get(idx)
+        decl.text = resolved
+        nodes.set(idx, decl)
+    }
+    return idx
+}
+
+// Rewrite one expression/statement subtree. locals is the
+// binding stack; blocks, closures, loops and probe arms
+// push and truncate their own bindings.
+pulse realm_rewrite_expr(ctx: ref RealmCtx, nodes: mut_ref Vec<Node>, idx: int, prefix: str, locals: mut_ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        if node.aux != "link" {
+            realm_rewrite_ident(ctx, nodes, idx, prefix, locals)
+        }
+        return 1
+    }
+    if node.kind == ND_STR {
+        shadow decl = nodes.get(idx)
+        decl.text = realm_rewrite_fstring(ctx, prefix, node.text, locals)
+        nodes.set(idx, decl)
+        return 1
+    }
+    if node.kind == ND_FIELD {
+        if node.assoc == 1 {
+            realm_rewrite_path(ctx, nodes, idx, prefix, locals, 0, diags)
+        } else {
+            realm_rewrite_expr(ctx, nodes, node.a, prefix, locals, diags)
+        }
+        return 1
+    }
+    if node.kind == ND_CALL {
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).assoc == 1 {
+            realm_rewrite_path(ctx, nodes, node.a, prefix, locals, 1, diags)
+        } else {
+            realm_rewrite_expr(ctx, nodes, node.a, prefix, locals, diags)
+        }
+        if node.generics != "" {
+            shadow none: Vec<str> = spawn Vec<str> {}
+            shadow decl = nodes.get(idx)
+            decl.generics = realm_rewrite_type(ctx, prefix, node.generics, none)
+            nodes.set(idx, decl)
+        }
+        shadow arg: int = node.b
+        while arg >= 0 {
+            atom next: int = nodes.get(arg).c
+            realm_rewrite_expr(ctx, nodes, arg, prefix, locals, diags)
+            arg = next
+        }
+        return 1
+    }
+    if node.kind == ND_SPAWN {
+        shadow none: Vec<str> = spawn Vec<str> {}
+        shadow decl = nodes.get(idx)
+        decl.text = realm_rewrite_type(ctx, prefix, node.text, none)
+        nodes.set(idx, decl)
+        shadow field: int = node.a
+        while field >= 0 {
+            atom next: int = nodes.get(field).c
+            realm_rewrite_expr(ctx, nodes, nodes.get(field).a, prefix, locals, diags)
+            field = next
+        }
+        return 1
+    }
+    if node.kind == ND_CLOSURE {
+        atom mark: int = locals.len()
+        shadow none: Vec<str> = spawn Vec<str> {}
+        if node.aux != "" {
+            shadow decl = nodes.get(idx)
+            decl.aux = realm_rewrite_type(ctx, prefix, node.aux, none)
+            nodes.set(idx, decl)
+        }
+        shadow param: int = node.a
+        while param >= 0 {
+            atom pnode = nodes.get(param)
+            if pnode.aux != "" {
+                shadow pdecl = nodes.get(param)
+                pdecl.aux = realm_rewrite_type(ctx, prefix, pnode.aux, none)
+                nodes.set(param, pdecl)
+            }
+            locals.push(pnode.text)
+            param = pnode.c
+        }
+        realm_rewrite_expr(ctx, nodes, node.b, prefix, locals, diags)
+        while locals.len() > mark { locals.pop() }
+        return 1
+    }
+    if node.kind == ND_BLOCK {
+        atom mark: int = locals.len()
+        shadow stmt: int = node.a
+        while stmt >= 0 {
+            atom next: int = nodes.get(stmt).c
+            realm_rewrite_expr(ctx, nodes, stmt, prefix, locals, diags)
+            stmt = next
+        }
+        while locals.len() > mark { locals.pop() }
+        // An else block chains through c of the then block.
+        if node.c >= 0 && nodes.get(node.c).kind == ND_BLOCK {
+            realm_rewrite_expr(ctx, nodes, node.c, prefix, locals, diags)
+        }
+        return 1
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        shadow none: Vec<str> = spawn Vec<str> {}
+        if node.aux != "" {
+            shadow decl = nodes.get(idx)
+            decl.aux = realm_rewrite_type(ctx, prefix, node.aux, none)
+            nodes.set(idx, decl)
+        }
+        realm_rewrite_expr(ctx, nodes, node.a, prefix, locals, diags)
+        locals.push(node.text)
+        return 1
+    }
+    if node.kind == ND_FOR {
+        realm_rewrite_expr(ctx, nodes, node.a, prefix, locals, diags)
+        atom mark: int = locals.len()
+        locals.push(node.text)
+        realm_rewrite_expr(ctx, nodes, node.b, prefix, locals, diags)
+        while locals.len() > mark { locals.pop() }
+        return 1
+    }
+    if node.kind == ND_DIVERGE {
+        shadow decl = nodes.get(idx)
+        decl.text = realm_rewrite_pattern(ctx, prefix, node.text)
+        nodes.set(idx, decl)
+        atom mark: int = locals.len()
+        shadow start: int = 0
+        shadow i: int = 0
+        while i <= node.aux.len() {
+            if i == node.aux.len() || node.aux.byte_at(i) == 44u8 {
+                if i > start { locals.push(node.aux.slice(start, i)) }
+                start = i + 1
+            }
+            i += 1
+        }
+        realm_rewrite_expr(ctx, nodes, node.a, prefix, locals, diags)
+        while locals.len() > mark { locals.pop() }
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        realm_rewrite_expr(ctx, nodes, node.a, prefix, locals, diags)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom next: int = nodes.get(arm).c
+            realm_rewrite_expr(ctx, nodes, arm, prefix, locals, diags)
+            arm = next
+        }
+        return 1
+    }
+    // Everything else (binary, unary, assign, return, if,
+    // while, index, expr statement): children in place.
+    // A sibling chain through c is the caller's to walk,
+    // except an else block, handled under ND_BLOCK above.
+    realm_rewrite_expr(ctx, nodes, node.a, prefix, locals, diags)
+    realm_rewrite_expr(ctx, nodes, node.b, prefix, locals, diags)
+    return 1
+}
+
+// One pulse/method: signature types, then the body with
+// parameters (and generic parameters) in scope.
+pulse realm_rewrite_pulse(ctx: ref RealmCtx, nodes: mut_ref Vec<Node>, idx: int, prefix: str, extra_params: ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    shadow params: Vec<str> = spawn Vec<str> {}
+    shadow ei: int = 0
+    while ei < extra_params.len() {
+        params.push(extra_params.get(ei))
+        ei += 1
+    }
+    realm_generic_params(node.generics, params)
+    if node.generics != "" {
+        shadow decl = nodes.get(idx)
+        decl.generics = realm_rewrite_type(ctx, prefix, node.generics, params)
+        nodes.set(idx, decl)
+    }
+    if node.aux != "" {
+        shadow decl = nodes.get(idx)
+        decl.aux = realm_rewrite_type(ctx, prefix, node.aux, params)
+        nodes.set(idx, decl)
+    }
+    shadow locals: Vec<str> = spawn Vec<str> {}
+    shadow pi: int = 0
+    while pi < params.len() {
+        locals.push(params.get(pi))
+        pi += 1
+    }
+    shadow param: int = node.a
+    while param >= 0 {
+        atom pnode = nodes.get(param)
+        if pnode.aux != "" {
+            shadow pdecl = nodes.get(param)
+            pdecl.aux = realm_rewrite_type(ctx, prefix, pnode.aux, params)
+            nodes.set(param, pdecl)
+        }
+        realm_rewrite_expr(ctx, nodes, pnode.a, prefix, locals, diags)
+        locals.push(pnode.text)
+        param = pnode.c
+    }
+    realm_rewrite_expr(ctx, nodes, node.b, prefix, locals, diags)
+    return 1
+}
+
+// One surviving module item under its realm prefix.
+pulse realm_rewrite_item(ctx: mut_ref RealmCtx, nodes: mut_ref Vec<Node>, idx: int, prefix: str, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    shadow none: Vec<str> = spawn Vec<str> {}
+    if node.kind == ND_PULSE {
+        return realm_rewrite_pulse(ctx, nodes, idx, prefix, none, diags)
+    }
+    if node.kind == ND_FORGE || node.kind == ND_ENUM {
+        shadow params: Vec<str> = spawn Vec<str> {}
+        realm_generic_params(node.generics, params)
+        if node.generics != "" {
+            shadow decl = nodes.get(idx)
+            decl.generics = realm_rewrite_type(ctx, prefix, node.generics, params)
+            nodes.set(idx, decl)
+        }
+        shadow locals: Vec<str> = spawn Vec<str> {}
+        shadow child: int = node.a
+        while child >= 0 {
+            atom cnode = nodes.get(child)
+            if cnode.aux != "" {
+                shadow cdecl = nodes.get(child)
+                cdecl.aux = realm_rewrite_type(ctx, prefix, cnode.aux, params)
+                nodes.set(child, cdecl)
+            }
+            realm_rewrite_expr(ctx, nodes, cnode.a, prefix, locals, diags)
+            child = cnode.c
+        }
+        return 1
+    }
+    if node.kind == ND_NEXUS {
+        shadow params: Vec<str> = spawn Vec<str> {}
+        realm_generic_params(node.generics, params)
+        if node.generics != "" {
+            shadow decl = nodes.get(idx)
+            decl.generics = realm_rewrite_type(ctx, prefix, node.generics, params)
+            nodes.set(idx, decl)
+        }
+        shadow method: int = node.a
+        while method >= 0 {
+            atom next: int = nodes.get(method).c
+            realm_rewrite_pulse(ctx, nodes, method, prefix, params, diags)
+            method = next
+        }
+        return 1
+    }
+    if node.kind == ND_IMPL {
+        shadow params: Vec<str> = spawn Vec<str> {}
+        realm_generic_params(node.generics, params)
+        shadow decl = nodes.get(idx)
+        if node.generics != "" {
+            decl.generics = realm_rewrite_type(ctx, prefix, node.generics, params)
+        }
+        if node.text != "" {
+            decl.text = realm_rewrite_type(ctx, prefix, node.text, params)
+        }
+        decl.aux = realm_rewrite_type(ctx, prefix, node.aux, params)
+        nodes.set(idx, decl)
+        shadow method: int = node.a
+        while method >= 0 {
+            atom next: int = nodes.get(method).c
+            realm_rewrite_pulse(ctx, nodes, method, prefix, params, diags)
+            method = next
+        }
+        return 1
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        // A top-level binding stays in scope for the
+        // implicit-main statements after it.
+        shadow locals: Vec<str> = ctx.top_locals
+        atom done: int = realm_rewrite_expr(ctx, nodes, idx, prefix, locals, diags)
+        ctx.top_locals = locals
+        return done
+    }
+    if node.kind == ND_IDENT && node.aux == "link" {
+        return 0
+    }
+    // Implicit-main statement, sharing the top-level
+    // binding scope with the statements around it.
+    shadow locals: Vec<str> = ctx.top_locals
+    atom done: int = realm_rewrite_expr(ctx, nodes, idx, prefix, locals, diags)
+    ctx.top_locals = locals
+    return done
+}

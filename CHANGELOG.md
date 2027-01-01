@@ -25,6 +25,21 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) now compiles realm
+  declarations: block and nested realms, file-scope
+  package style (`realm AeonCoreX::Capsid`) with a realm
+  main entry point, `use` aliases (single and wildcard),
+  same member names in different realms, const/flux
+  globals, and impl/nexus inside a realm flatten to
+  qualified names before resolution, mirroring the main
+  compiler's registration. The golden realm programs,
+  including multi-file package programs emitted as one
+  merged module, run byte-identical to the main compiler;
+  an unknown realm member is XP2002/XP2001, duplicate
+  members XP2010/XP2011, and multiple realm entry points
+  XP1000. The libm extern pulses of `~link "math"` emit
+  against the platform C library; xpcompiler is not yet
+  self-hosting.
 - xpcompiler (bootstrap compiler) now loads `~link` stdlib
   bodies: the driver resolves the transitive closure
   (dependencies first, each module once; library root from

@@ -160,7 +160,7 @@ make check-formal           # Lean build + differential linkage
   grammar completion, backend/runtime full coverage, refinement
   proof, `select/from/where`, `solve`, and the remaining vision
   annotations.
-- Bootstrap still needs: realm/`?`/recursive-type codegen,
+- Bootstrap still needs: `?`/recursive-type codegen,
   declared-only runtime pulses, borrowck `XP3009`–`XP3021`,
   Lysogen/LLVM codegen, driver parity, and the stage-2
   self-compile proof. xpcompiler does not replace stage-0 yet.

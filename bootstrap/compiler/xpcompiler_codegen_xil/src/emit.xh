@@ -72,6 +72,12 @@ forge XilCtx {
     // the top, truncated on scope exit.
     scope_names: Vec<str>
     scope_tys: Vec<str>
+    // Global binding names, and whether the implicit-main
+    // body being emitted is initialisation only (an explicit
+    // pulse main exists, so top-level statements do not run
+    // in stage 0; global initialisers still do).
+    global_names: Vec<str>
+    implicit_init_only: int = 0
     rename_names: Vec<str>
     rename_exprs: Vec<str>
 }
@@ -165,6 +171,24 @@ pulse xil_closure_type_text(params: ref Vec<str>, ret: str) -> str {
     return f"{out}) -> {ret}"
 }
 
+// Emitted C++ name of a declaration: a realm-qualified
+// name (Geo::Vec2, Geo::make) flattens its qualifier, the
+// same mangling monomorphisation applies to a generic
+// specialization of a realm type.
+pulse xil_cpp_name(name: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < name.len() {
+        if name.byte_at(i) == 58u8 {
+            out = f"{out}_"
+        } else {
+            out = f"{out}{name.slice(i, i + 1)}"
+        }
+        i += 1
+    }
+    return out
+}
+
 pulse xil_cpp_type(ty: str) -> str {
     if ty == "int" { return "long long" }
     if ty == "float" || ty == "double" || ty == "f64" { return "double" }
@@ -213,7 +237,7 @@ pulse xil_cpp_type(ty: str) -> str {
     if set_elem != "" {
         return f"xp_set<{xil_cpp_type(set_elem)}>"
     }
-    return ty
+    return xil_cpp_name(ty)
 }
 
 
@@ -444,7 +468,7 @@ pulse xil_default(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> str {
     // over an initialisation) value-initialises: forge field
     // defaults apply, an enum starts at its first variant.
     if xil_find_type(ctx, nodes, xil_bare_type(ty)) >= 0 {
-        return f"{xil_bare_type(ty)}" + "{}"
+        return f"{xil_cpp_name(xil_bare_type(ty))}" + "{}"
     }
     if xil_vec_elem(ty) != "" { return "{}" }
     if xil_map_args(ty).len() == 2 { return "{}" }
@@ -528,7 +552,7 @@ pulse xil_renamed(ctx: ref XilCtx, name: str) -> str {
         if ctx.rename_names.get(i) == name { return ctx.rename_exprs.get(i) }
         i -= 1
     }
-    return name
+    return xil_cpp_name(name)
 }
 
 // Whether a type contains a closure anywhere inside (forge
@@ -666,6 +690,13 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
     }
     if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
         atom callee = nodes.get(node.a)
+        if callee.assoc == 1 {
+            atom path: str = xil_assoc_path(nodes, node.a)
+            if path != "" {
+                atom ret: str = xil_sig_ret(ctx, path)
+                if ret != "" { return ret }
+            }
+        }
         // A closure stored in a forge field, called through it.
         atom field_ty: str = xil_expr_type(ctx, nodes, body, node.a)
         if xil_is_closure_type(field_ty) { return xil_closure_ret(field_ty) }
@@ -714,6 +745,26 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
         }
     }
     return "int"
+}
+
+// Full path of an associated-access chain as an f-string
+// interpolation re-parses it (Geometry::length_sq), or ""
+// when the chain is not rooted at a plain name.
+pulse xil_assoc_path(nodes: ref Vec<Node>, idx: int) -> str {
+    shadow segments: Vec<str> = spawn Vec<str> {}
+    shadow cur: int = idx
+    while cur >= 0 && nodes.get(cur).kind == ND_FIELD && nodes.get(cur).assoc == 1 {
+        segments.push(nodes.get(cur).text)
+        cur = nodes.get(cur).a
+    }
+    if cur < 0 || nodes.get(cur).kind != ND_IDENT { return "" }
+    shadow out: str = nodes.get(cur).text
+    shadow i: int = segments.len() - 1
+    while i >= 0 {
+        out = f"{out}::{segments.get(i)}"
+        i -= 1
+    }
+    return out
 }
 
 // Payload type bound by a MIR bind statement ("" if unknown).
@@ -1113,9 +1164,9 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
                 return "0"
             }
             xil_check_type(ctx, nodes, pulse_ty)
-            return f"{xil_cpp_type(pulse_ty)}(&::{node.text})"
+            return f"{xil_cpp_type(pulse_ty)}(&::{xil_cpp_name(node.text)})"
         }
-        return node.text
+        return xil_cpp_name(node.text)
     }
     if node.kind == ND_CLOSURE {
         return xil_closure_expr(ctx, nodes, body, idx, expected)
@@ -1156,7 +1207,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
                 ctx.error = f"variant {enum_name}.{node.text}"
                 return "0"
             }
-            return f"{enum_name}::make_{node.text}()"
+            return f"{xil_cpp_name(enum_name)}::make_{node.text}()"
         }
         atom base: str = xil_expr(ctx, nodes, body, node.a)
         return f"{base}.{node.text}"
@@ -1184,6 +1235,23 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             ctx.error = f"generic call {node.generics}"
             return "0"
         }
+        // A realm pulse by full path, as an f-string
+        // interpolation re-parses it: ::Geo__f(args).
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).assoc == 1 {
+            atom path: str = xil_assoc_path(nodes, node.a)
+            if path != "" && xil_sig_ret(ctx, path) != "" {
+                atom params: Vec<str> = xil_sig_params(ctx, path)
+                atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, params)
+                shadow joined: str = ""
+                shadow ai: int = 0
+                while ai < args.len() {
+                    if ai > 0 { joined = f"{joined}, " }
+                    joined = f"{joined}{args.get(ai)}"
+                    ai += 1
+                }
+                return f"::{xil_cpp_name(path)}({joined})"
+            }
+        }
         // Enum.Variant(args) -> Enum::make_Variant(args).
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && nodes.get(nodes.get(node.a).a).kind == ND_IDENT && xil_is_enum(ctx, nodes, nodes.get(nodes.get(node.a).a).text) {
             atom enum_name: str = nodes.get(nodes.get(node.a).a).text
@@ -1194,7 +1262,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             }
             atom payload: Vec<str> = xil_variant_payload(ctx, nodes, enum_name, variant)
             atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, payload)
-            shadow out: str = f"{enum_name}::make_{variant}("
+            shadow out: str = f"{xil_cpp_name(enum_name)}::make_{variant}("
             shadow i: int = 0
             while i < args.len() {
                 if i > 0 { out = f"{out}, " }
@@ -1298,11 +1366,11 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         if temps != "" {
             atom ret: str = xil_sig_ret(ctx, nodes.get(node.a).text)
             if ret == "void" || ret == "" {
-                return "([&]() { " + f"{temps}::{nodes.get(node.a).text}({joined}); " + "}())"
+                return "([&]() { " + f"{temps}::{xil_cpp_name(nodes.get(node.a).text)}({joined}); " + "}())"
             }
-            return f"([&]() -> {xil_cpp_type(ret)} " + "{ " + f"{temps}return ::{nodes.get(node.a).text}({joined}); " + "}())"
+            return f"([&]() -> {xil_cpp_type(ret)} " + "{ " + f"{temps}return ::{xil_cpp_name(nodes.get(node.a).text)}({joined}); " + "}())"
         }
-        return f"::{nodes.get(node.a).text}({joined})"
+        return f"::{xil_cpp_name(nodes.get(node.a).text)}({joined})"
     }
     ctx.error = f"expression kind {ast_kind_name(node.kind)}"
     return "0"
@@ -1348,8 +1416,8 @@ pulse xil_spawn_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
         return "0"
     }
     atom decl: int = xil_find_type(ctx, nodes, node.text)
-    shadow out: str = f"([&]() -> {node.text} " + "{ "
-    out = f"{out}{node.text} _xp_r; "
+    shadow out: str = f"([&]() -> {xil_cpp_name(node.text)} " + "{ "
+    out = f"{out}{xil_cpp_name(node.text)} _xp_r; "
     shadow field: int = node.a
     shadow position: int = 0
     while field >= 0 {
@@ -1419,7 +1487,7 @@ pulse xil_probe_test(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, arm: int, temp: 
             ctx.error = f"probe variant {enum_name}.{variant}"
             return "false"
         }
-        return f"({temp}.xp_tag == {enum_name}::XpTag::{variant})"
+        return f"({temp}.xp_tag == {xil_cpp_name(enum_name)}::XpTag::{variant})"
     }
     if enum_name != "" {
         ctx.error = f"probe pattern {pattern}"
@@ -1459,26 +1527,40 @@ pulse xil_lvalue(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, i
 }
 
 pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stmt: MirStmt) -> str {
+    if ctx.implicit_init_only == 1 {
+        // Beside an explicit pulse main, stage 0 runs only
+        // the global initialisers from the top level; the
+        // implicit-main statements themselves do not run.
+        shadow is_global_init: int = 0
+        if stmt.kind == "let" {
+            shadow gi: int = 0
+            while gi < ctx.global_names.len() {
+                if ctx.global_names.get(gi) == stmt.dest { is_global_init = 1 }
+                gi += 1
+            }
+        }
+        if is_global_init == 0 { return "" }
+    }
     if stmt.kind == "probe" {
         // Scrutinee evaluated once into its temp local.
-        return f"    {stmt.dest} = {xil_expr(ctx, nodes, body, stmt.expr)};\n"
+        return f"    {xil_cpp_name(stmt.dest)} = {xil_expr(ctx, nodes, body, stmt.expr)};\n"
     }
     if stmt.kind == "bind" {
-        return f"    {stmt.dest} = {xil_bind_expr(ctx, nodes, stmt)};\n"
+        return f"    {xil_cpp_name(stmt.dest)} = {xil_bind_expr(ctx, nodes, stmt)};\n"
     }
     if stmt.kind == "let" {
         if stmt.expr < 0 { return "" }
         shadow declared: str = mir_local_ty(body, ctx.owner, stmt.dest)
         if declared == "" { declared = mir_local_ty(body, "", stmt.dest) }
-        return f"    {stmt.dest} = {xil_expr_exp(ctx, nodes, body, stmt.expr, declared)};\n"
+        return f"    {xil_cpp_name(stmt.dest)} = {xil_expr_exp(ctx, nodes, body, stmt.expr, declared)};\n"
     }
     if stmt.kind == "let_zero" {
-        return f"    {stmt.dest} = 0;\n"
+        return f"    {xil_cpp_name(stmt.dest)} = 0;\n"
     }
     if stmt.kind == "for_elem" {
         // Loop variable takes the next element by value (copy),
         // as stage 0 iterates.
-        return f"    {stmt.dest} = {stmt.op}[(size_t)_xp_for_idx_{stmt.expr}];\n"
+        return f"    {xil_cpp_name(stmt.dest)} = {stmt.op}[(size_t)_xp_for_idx_{stmt.expr}];\n"
     }
     if stmt.kind == "assign" {
         shadow want: str = ""
@@ -1549,7 +1631,7 @@ pulse xil_emit_pulse(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
         if local.owner == pulse_name && local.is_param == 0 && pulse_name != "" {
             atom ty: str = xil_binding_type(ctx, nodes, body, local.name, local.ty)
             xil_check_type(ctx, nodes, ty)
-            out = f"{out}    {xil_cpp_type(ty)} {local.name} = {xil_default(ctx, nodes, ty)};\n"
+            out = f"{out}    {xil_cpp_type(ty)} {xil_cpp_name(local.name)} = {xil_default(ctx, nodes, ty)};\n"
         }
         i += 1
     }
@@ -1619,7 +1701,7 @@ pulse xil_emit_pulse(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
 // the hash member -- nothing emitted here hashes a forge).
 pulse xil_emit_forge(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, decl: int) -> str {
     atom node = nodes.get(decl)
-    shadow out: str = f"struct {node.text} " + "{\n"
+    shadow out: str = f"struct {xil_cpp_name(node.text)} " + "{\n"
     shadow field: int = node.a
     while field >= 0 {
         atom fnode = nodes.get(field)
@@ -1646,12 +1728,12 @@ pulse xil_emit_forge(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     // struct definition compiles, and panic if ever reached
     // (a direct comparison is rejected in xil_expr first).
     if xil_type_contains_closure(ctx, nodes, node.text, 0) {
-        out = f"{out}    bool operator==(const {node.text}& o) const " + "{ xp_panic(\"closure equality is not supported\"); return false; }\n"
-        out = f"{out}    bool operator!=(const {node.text}& o) const " + "{ return !(*this == o); }\n"
-        out = f"{out}    bool operator<(const {node.text}& o) const " + "{ xp_panic(\"closure ordering is not supported\"); return false; }\n"
-        out = f"{out}    bool operator>(const {node.text}& o) const " + "{ return o < *this; }\n"
-        out = f"{out}    bool operator<=(const {node.text}& o) const " + "{ return !(o < *this); }\n"
-        out = f"{out}    bool operator>=(const {node.text}& o) const " + "{ return !(*this < o); }\n"
+        out = f"{out}    bool operator==(const {xil_cpp_name(node.text)}& o) const " + "{ xp_panic(\"closure equality is not supported\"); return false; }\n"
+        out = f"{out}    bool operator!=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this == o); }\n"
+        out = f"{out}    bool operator<(const {xil_cpp_name(node.text)}& o) const " + "{ xp_panic(\"closure ordering is not supported\"); return false; }\n"
+        out = f"{out}    bool operator>(const {xil_cpp_name(node.text)}& o) const " + "{ return o < *this; }\n"
+        out = f"{out}    bool operator<=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(o < *this); }\n"
+        out = f"{out}    bool operator>=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this < o); }\n"
         out = f"{out}" + "};\n\n"
         return out
     }
@@ -1669,12 +1751,12 @@ pulse xil_emit_forge(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
         lt_body = f"{lt_body}        if (!({fname} == o.{fname})) return {fname} < o.{fname};\n"
         field = nodes.get(field).c
     }
-    out = f"{out}    bool operator==(const {node.text}& o) const " + "{ return " + eq + "; }\n"
-    out = f"{out}    bool operator!=(const {node.text}& o) const " + "{ return !(*this == o); }\n"
-    out = f"{out}    bool operator<(const {node.text}& o) const " + "{\n" + lt_body + "        return false;\n    }\n"
-    out = f"{out}    bool operator>(const {node.text}& o) const " + "{ return o < *this; }\n"
-    out = f"{out}    bool operator<=(const {node.text}& o) const " + "{ return !(o < *this); }\n"
-    out = f"{out}    bool operator>=(const {node.text}& o) const " + "{ return !(*this < o); }\n"
+    out = f"{out}    bool operator==(const {xil_cpp_name(node.text)}& o) const " + "{ return " + eq + "; }\n"
+    out = f"{out}    bool operator!=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this == o); }\n"
+    out = f"{out}    bool operator<(const {xil_cpp_name(node.text)}& o) const " + "{\n" + lt_body + "        return false;\n    }\n"
+    out = f"{out}    bool operator>(const {xil_cpp_name(node.text)}& o) const " + "{ return o < *this; }\n"
+    out = f"{out}    bool operator<=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(o < *this); }\n"
+    out = f"{out}    bool operator>=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this < o); }\n"
     out = f"{out}" + "};\n\n"
     return out
 }
@@ -1692,7 +1774,7 @@ pulse xil_emit_enum(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
         ctx.error = f"enum {node.text} with no variants"
         return ""
     }
-    shadow out: str = f"struct {node.text} " + "{\n"
+    shadow out: str = f"struct {xil_cpp_name(node.text)} " + "{\n"
     out = f"{out}    enum class XpTag " + "{"
     shadow variant: int = node.a
     shadow first: int = 1
@@ -1739,7 +1821,7 @@ pulse xil_emit_enum(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
     while variant >= 0 {
         atom vname: str = nodes.get(variant).text
         atom payload: Vec<str> = xil_split_types(nodes.get(variant).aux)
-        out = f"{out}    static {node.text} make_{vname}("
+        out = f"{out}    static {xil_cpp_name(node.text)} make_{vname}("
         shadow pi: int = 0
         while pi < payload.len() {
             if pi > 0 { out = f"{out}, " }
@@ -1747,8 +1829,8 @@ pulse xil_emit_enum(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
             pi += 1
         }
         out = f"{out}) " + "{\n"
-        out = f"{out}        {node.text} r; r.xp_tag = XpTag::{vname};\n"
-        out = f"{out}        r.payload = {node.text}::payload_t(std::in_place_index<{index}>"
+        out = f"{out}        {xil_cpp_name(node.text)} r; r.xp_tag = XpTag::{vname};\n"
+        out = f"{out}        r.payload = {xil_cpp_name(node.text)}::payload_t(std::in_place_index<{index}>"
         if payload.len() == 1 {
             out = f"{out}, a0"
         }
@@ -1768,23 +1850,23 @@ pulse xil_emit_enum(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
     }
     out = f"{out}    using payload_t = decltype(payload);\n"
     if xil_type_contains_closure(ctx, nodes, node.text, 0) {
-        out = f"{out}    bool operator==(const {node.text}& o) const " + "{ xp_panic(\"closure equality is not supported\"); return false; }\n"
-        out = f"{out}    bool operator!=(const {node.text}& o) const " + "{ return !(*this == o); }\n"
-        out = f"{out}    bool operator<(const {node.text}& o) const " + "{ xp_panic(\"closure ordering is not supported\"); return false; }\n"
-        out = f"{out}    bool operator>(const {node.text}& o) const " + "{ return o < *this; }\n"
-        out = f"{out}    bool operator<=(const {node.text}& o) const " + "{ return !(o < *this); }\n"
-        out = f"{out}    bool operator>=(const {node.text}& o) const " + "{ return !(*this < o); }\n"
+        out = f"{out}    bool operator==(const {xil_cpp_name(node.text)}& o) const " + "{ xp_panic(\"closure equality is not supported\"); return false; }\n"
+        out = f"{out}    bool operator!=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this == o); }\n"
+        out = f"{out}    bool operator<(const {xil_cpp_name(node.text)}& o) const " + "{ xp_panic(\"closure ordering is not supported\"); return false; }\n"
+        out = f"{out}    bool operator>(const {xil_cpp_name(node.text)}& o) const " + "{ return o < *this; }\n"
+        out = f"{out}    bool operator<=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(o < *this); }\n"
+        out = f"{out}    bool operator>=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this < o); }\n"
         out = f"{out}" + "};\n\n"
         return out
     }
-    out = f"{out}    bool operator==(const {node.text}& o) const " + "{ return xp_tag == o.xp_tag && payload == o.payload; }\n"
-    out = f"{out}    bool operator!=(const {node.text}& o) const " + "{ return !(*this == o); }\n"
-    out = f"{out}    bool operator<(const {node.text}& o) const " + "{\n"
+    out = f"{out}    bool operator==(const {xil_cpp_name(node.text)}& o) const " + "{ return xp_tag == o.xp_tag && payload == o.payload; }\n"
+    out = f"{out}    bool operator!=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this == o); }\n"
+    out = f"{out}    bool operator<(const {xil_cpp_name(node.text)}& o) const " + "{\n"
     out = f"{out}        if (xp_tag != o.xp_tag) return xp_tag < o.xp_tag;\n"
     out = f"{out}        return payload < o.payload;\n    " + "}\n"
-    out = f"{out}    bool operator>(const {node.text}& o) const " + "{ return o < *this; }\n"
-    out = f"{out}    bool operator<=(const {node.text}& o) const " + "{ return !(o < *this); }\n"
-    out = f"{out}    bool operator>=(const {node.text}& o) const " + "{ return !(*this < o); }\n"
+    out = f"{out}    bool operator>(const {xil_cpp_name(node.text)}& o) const " + "{ return o < *this; }\n"
+    out = f"{out}    bool operator<=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(o < *this); }\n"
+    out = f"{out}    bool operator>=(const {xil_cpp_name(node.text)}& o) const " + "{ return !(*this < o); }\n"
     out = f"{out}" + "};\n\n"
     return out
 }
@@ -1957,6 +2039,23 @@ pulse xil_container_preamble() -> str {
     return out
 }
 
+// The libm pulses library/math declares extern "C": the
+// platform C library provides them, exactly as stage 0
+// links them, so emission is the declaration alone. The
+// xprt_* runtime signatures stay loud by name until the
+// runtime archive is part of this backend's link.
+pulse xil_is_libm_pulse(name: str) -> bool {
+    if name == "sqrt" || name == "cbrt" || name == "pow" { return true }
+    if name == "exp" || name == "exp2" || name == "log" { return true }
+    if name == "log2" || name == "log10" || name == "fabs" { return true }
+    if name == "floor" || name == "ceil" || name == "round" { return true }
+    if name == "trunc" || name == "sin" || name == "cos" { return true }
+    if name == "tan" || name == "asin" || name == "acos" { return true }
+    if name == "atan" || name == "atan2" || name == "sinh" { return true }
+    if name == "cosh" || name == "tanh" { return true }
+    return false
+}
+
 // Emit a whole module. Unsupported constructs set error and
 // return no code: a loud failure, never a wrong binary.
 pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> XilResult {
@@ -1973,7 +2072,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
                 result.error = f"generic pulse {node.text}"
                 return result
             }
-            if node.b < 0 {
+            if node.b < 0 && !xil_is_libm_pulse(node.text) {
                 result.error = f"declared-only/extern pulse {node.text}"
                 return result
             }
@@ -2030,7 +2129,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
         }
         item = top.c
     }
-    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cstdlib>\n#include <functional>\n#include <iostream>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
+    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cmath>\n#include <cstdlib>\n#include <functional>\n#include <iostream>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
     code = f"{code}{xil_container_preamble()}"
     code = f"{code}[[noreturn]] static void xp_panic(const std::string& msg) " + "{ std::cerr << \"panic: \" << msg << std::endl; std::exit(101); }\n\n"
     code = f"{code}[[noreturn]] static void xp_str_oob(const char* what, long long i, size_t n) " + "{ std::cerr << \"panic: str.\" << what << \": index \" << i << \" out of range (len \" << n << \")\" << std::endl; std::exit(101); }\n"
@@ -2053,7 +2152,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     // name one, as stage 0 allows.
     shadow i: int = 0
     while i < ctx.type_decls.len() {
-        code = f"{code}struct {nodes.get(ctx.type_decls.get(i)).text};\n"
+        code = f"{code}struct {xil_cpp_name(nodes.get(ctx.type_decls.get(i)).text)};\n"
         i += 1
     }
     if ctx.type_decls.len() > 0 { code = f"{code}\n" }
@@ -2072,7 +2171,8 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
             }
             global_names.push(local.name)
             global_tys.push(ty)
-            code = f"{code}extern {xil_cpp_type(ty)} {local.name};\n"
+            code = f"{code}extern {xil_cpp_type(ty)} {xil_cpp_name(local.name)};\n"
+            ctx.global_names.push(local.name)
         }
         i += 1
     }
@@ -2080,9 +2180,9 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     item = nodes.get(module).a
     while item >= 0 {
         atom node = nodes.get(item)
-        if node.kind == ND_PULSE && node.b >= 0 {
-            shadow name: str = node.text
-            if name == "main" { name = "xp_main" }
+        if node.kind == ND_PULSE && (node.b >= 0 || xil_is_libm_pulse(node.text)) {
+            shadow name: str = xil_cpp_name(node.text)
+            if node.text == "main" { name = "xp_main" }
             code = f"{code}{xil_pulse_signature(ctx, nodes, item, name)};\n"
             if ctx.error != "" {
                 result.error = ctx.error
@@ -2102,7 +2202,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     // exactly as stage 0 scopes them.
     i = 0
     while i < global_names.len() {
-        code = f"{code}{xil_cpp_type(global_tys.get(i))} {global_names.get(i)} = {xil_default(ctx, nodes, global_tys.get(i))};\n"
+        code = f"{code}{xil_cpp_type(global_tys.get(i))} {xil_cpp_name(global_names.get(i))} = {xil_default(ctx, nodes, global_tys.get(i))};\n"
         i += 1
     }
     if global_names.len() > 0 { code = f"{code}\n" }
@@ -2110,9 +2210,9 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     while item >= 0 {
         atom node = nodes.get(item)
         if node.kind == ND_PULSE && node.b >= 0 {
-            shadow name: str = node.text
+            shadow name: str = xil_cpp_name(node.text)
             shadow ret: str = node.aux
-            if name == "main" { name = "xp_main" ret = "int" }
+            if node.text == "main" { name = "xp_main" ret = "int" }
             if ret == "" { ret = "void" }
             code = f"{code}{xil_emit_pulse(ctx, nodes, body, flow, xil_pulse_signature(ctx, nodes, item, name), node.text, ret)}"
             if ctx.error != "" {
@@ -2123,7 +2223,9 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
         item = node.c
     }
     if has_implicit == 1 {
+        if has_main == 1 { ctx.implicit_init_only = 1 }
         code = f"{code}{xil_emit_pulse(ctx, nodes, body, flow, \"static void xp_implicit_main()\", \"\", \"void\")}"
+        ctx.implicit_init_only = 0
         if ctx.error != "" {
             result.error = ctx.error
             return result

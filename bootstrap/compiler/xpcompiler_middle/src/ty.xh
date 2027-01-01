@@ -241,13 +241,13 @@ pulse ty_parse_inner(tys: mut_ref Vec<Ty>, text: str, p: mut_ref TyParser, param
         tys.set(idx, ty)
         return idx
     }
-    // Path A::B keeps the last segment as the head name; the
-    // qualifier is a realm/module, not part of type identity
-    // at this phase.
+    // A realm-qualified path is part of type identity:
+    // Geo::Vec2 and Physics::Vec2 are distinct types, so
+    // the whole path is the constructor name.
     while p.pos + 1 < text.len() && text.slice(p.pos, p.pos + 2) == "::" {
         p.pos += 2
         atom segment: str = ty_take_ident(text, p)
-        if segment != "" { name = segment }
+        if segment != "" { name = f"{name}::{segment}" }
     }
     if ty_name_is_param(params, name) {
         return ty_new(tys, TY_PARAM, name)

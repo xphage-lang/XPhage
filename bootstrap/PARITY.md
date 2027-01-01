@@ -142,8 +142,36 @@ proves it -- never on a claim.
   the stdlib bodies are written with emit with stage 0's
   panic contract; char_at stays loud (this backend's char
   is a C++ char, stage 0's is a Unicode scalar). Realm
-  declarations are not parsed yet and stop loudly in the
-  front end. Unsupported constructs (unresolved package
+  declarations flatten in `xpcompiler_resolve`
+  (realm.xh/realm_rewrite.xh) to qualified names before
+  resolution, stage 0's own registration shape: block and
+  nested realms, file-scope package style with a realm
+  main entry point (multiple realm mains are XP1000, a
+  late file-scope realm is XP1000), `use` aliases single
+  and wildcard, same member names in different realms as
+  distinct declarations, unqualified resolution local >
+  own realm > use alias > top level (a bare reference from
+  outside a realm does not reach its members, XP2002),
+  const/flux globals, impl/nexus inside a realm and
+  qualified impls outside it, enum variants by `::` and
+  `.`, realm pulses as closure values. Gate: the golden
+  realm files (realm_test block/nested/use, same_name,
+  package_style with `~link "math"`, package_lib+package_app
+  and realm.xh+realm.xp0 as merged multi-file emission,
+  memory/realm_siblings, nexus assoc_realm/realm_nexus,
+  closures_realm_assoc, generic_assoc_closure_infer)
+  byte-identical to stage 0; the orphan_reexport impl is
+  XP2023 under per-file checking, as stage 0. The libm
+  extern pulses library/math declares (sqrt and friends)
+  emit as declarations against the platform C library, as
+  stage 0 links them; xprt_* runtime signatures stay loud.
+  Stage 0 limits xpcompiler does not reproduce: a generic
+  pulse/forge inside a realm and a qualified nexus bound
+  fail in stage 0's codegen but work here, `use` inside a
+  realm block brings no alias in either, and an unknown
+  realm member is XP2002/XP2001 here where stage 0 falls
+  through to a C++ compiler error. Unsupported constructs
+  (unresolved package
   `~link`, tuple/list spawn, enum discriminants, recursive
   forge/enum definitions, unsupported types at any use
   site) fail loudly by name.
@@ -156,8 +184,8 @@ proves it -- never on a claim.
   0.400s cold, 0.009s cached.
 
 Grammar covered: pulses (generic, declared-only, extern),
-forges/enums (generic), nexus/impl, implicit-main top-level
-statements, atom/shadow/flux, if/elif/else, while, for/range
+forges/enums (generic), nexus/impl, realm/use/const,
+implicit-main top-level statements, atom/shadow/flux, if/elif/else, while, for/range
 (`..`, `..=`), probe/diverge (bindings, break/continue/return
 arms), closures, spawn literals (struct/Vec/Map/Set, nested
 generics `Vec<Vec<int>>`), tuple literals, index, field, `::`
@@ -165,8 +193,10 @@ paths, generic calls, `?` try, bitwise/shift, numeric suffixes
 (`0u8`), f-strings, `~link` with real stdlib body loading
 (transitive, dependencies first), multi-file programs.
 
-Diagnostics: XP1002/XP1003/XP1005/XP1006 parse, XP2001
-unresolved, XP2030 atom assignment, XP2065 type mismatch,
+Diagnostics: XP1000 realm entry/file-scope, XP1002/XP1003/
+XP1005/XP1006 parse, XP2001 unresolved, XP2010/XP2011
+duplicate declaration, XP2030 atom/const assignment,
+XP2065 type mismatch,
 XP4001 unused binding (warning, never fails the build).
 
 Type inference (`xpcompiler_infer`, `xpcompiler_trait_selection`,
@@ -221,8 +251,8 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): realm declarations, the `?`
-   try operator, recursive forge/enum definitions, reached
+   dependency -- then LLVM): the `?` try operator,
+   recursive forge/enum definitions, reached
    declared-only runtime pulses. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.
 2. **MIR operand lowering + transforms**: expressions to

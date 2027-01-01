@@ -99,7 +99,7 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
         resolve_walk(nodes, node.c, names, diags)
         return 1
     }
-    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
+    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && nodes.get(node.a).aux != "realm-unknown" {
         // A call to a name that does not exist is XP2002 in
         // stage 0, distinct from an unresolved value XP2001.
         atom callee = nodes.get(node.a)
@@ -110,7 +110,7 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
         resolve_walk(nodes, node.c, names, diags)
         return 1
     }
-    if node.kind == ND_IDENT && node.aux != "link" {
+    if node.kind == ND_IDENT && node.aux != "link" && node.aux != "realm-unknown" {
         if !resolve_known(names, node.text) {
             diag_emit(diags, "XP2001", f"unresolved name `{node.text}`", node.lo, node.hi)
         }

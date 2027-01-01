@@ -1,0 +1,345 @@
+// xpcompiler_resolve/realm -- realm declarations flattened
+// to qualified names before resolution.
+//
+// Stage 0 registers every realm member under its qualified
+// name (Geo::make, App::Models::User) and resolves an
+// unqualified reference inside a realm to that realm's own
+// member first, then to a `use` alias, then to the top
+// level (compiler/xphage_sema/src/declarations.cpp,
+// summaries.cpp). A bare reference from outside a realm
+// does not reach its members: `beam f()` where only Geo::f
+// exists is a build failure in stage 0, and XP2002 here.
+// This pass is that registration as a desugar, in the same
+// shape as the nexus/impl method desugar in
+// xpcompiler_monomorphize/methods.xh: realm blocks dissolve,
+// declarations take their qualified names, and every
+// reference is rewritten to the declaration it resolves to
+// (realm_rewrite.xh). Downstream phases then see one flat
+// module and need no realm logic of their own; codegen
+// sanitises `::` out of emitted C++ names.
+//
+// A `pulse main` inside a realm is the entry point when no
+// top-level main exists (stage 0's synthesize_realm_main):
+// a forwarding top-level main is appended. More than one
+// realm main is an error naming them, never a silent pick.
+//
+// Known stage-0 limits kept honest here: `use` inside a
+// realm block brings no alias (stage 0 drops it and the
+// reference fails to build), and an unknown realm member
+// (Geo::nope) is XP2002/XP2001 here where stage 0 lets it
+// fall through to a C++ compiler error with no XP code.
+
+forge RealmCtx {
+    member_names: Vec<str> = spawn Vec<str> {}
+    member_kinds: Vec<int> = spawn Vec<int> {}
+    member_nodes: Vec<int> = spawn Vec<int> {}
+    realm_paths: Vec<str> = spawn Vec<str> {}
+    alias_names: Vec<str> = spawn Vec<str> {}
+    alias_targets: Vec<str> = spawn Vec<str> {}
+    item_nodes: Vec<int> = spawn Vec<int> {}
+    item_prefixes: Vec<str> = spawn Vec<str> {}
+    use_paths: Vec<str> = spawn Vec<str> {}
+    lib_names: Vec<str> = spawn Vec<str> {}
+    top_locals: Vec<str> = spawn Vec<str> {}
+}
+
+pulse realm_is_decl(kind: int) -> bool {
+    if kind == ND_PULSE || kind == ND_FORGE || kind == ND_ENUM { return true }
+    if kind == ND_NEXUS || kind == ND_ATOM || kind == ND_SHADOW { return true }
+    return false
+}
+
+pulse realm_member_kind(ctx: ref RealmCtx, qualified: str) -> int {
+    shadow i: int = 0
+    while i < ctx.member_names.len() {
+        if ctx.member_names.get(i) == qualified { return ctx.member_kinds.get(i) }
+        i += 1
+    }
+    return -1
+}
+
+pulse realm_is_member(ctx: ref RealmCtx, qualified: str) -> bool {
+    return realm_member_kind(ctx, qualified) >= 0
+}
+
+pulse realm_in_lib(ctx: ref RealmCtx, qualified: str) -> bool {
+    shadow i: int = 0
+    while i < ctx.lib_names.len() {
+        if ctx.lib_names.get(i) == qualified { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse realm_alias_target(ctx: ref RealmCtx, name: str) -> str {
+    shadow i: int = 0
+    while i < ctx.alias_names.len() {
+        if ctx.alias_names.get(i) == name { return ctx.alias_targets.get(i) }
+        i += 1
+    }
+    return ""
+}
+
+// Last segment of a path: "App::Models::User" -> "User".
+pulse realm_last_segment(path: str) -> str {
+    atom at: int = str_find_last(path, "::")
+    if at < 0 { return path }
+    return path.slice(at + 2, path.len())
+}
+
+// Collect one item chain under a realm prefix ("" at the
+// top level, "Geo::" inside realm Geo): declarations are
+// registered qualified, realm blocks recurse, `use` at the
+// top level is recorded for aliasing, and every surviving
+// item is listed in source order with its prefix.
+pulse realm_collect(ctx: mut_ref RealmCtx, nodes: ref Vec<Node>, first: int, prefix: str) -> int {
+    shadow item: int = first
+    while item >= 0 {
+        atom node = nodes.get(item)
+        atom next: int = node.c
+        if node.kind == ND_REALM {
+            atom here: str = f"{prefix}{node.text}"
+            ctx.realm_paths.push(here)
+            realm_collect(ctx, nodes, node.a, f"{here}::")
+        } else { if node.kind == ND_USE {
+            if prefix == "" { ctx.use_paths.push(node.text) }
+        } else {
+            ctx.item_nodes.push(item)
+            ctx.item_prefixes.push(prefix)
+            if realm_is_decl(node.kind) && node.text != "" {
+                ctx.member_names.push(f"{prefix}{node.text}")
+                ctx.member_kinds.push(node.kind)
+                ctx.member_nodes.push(item)
+            }
+        } }
+        item = next
+    }
+    return ctx.item_nodes.len()
+}
+
+// One `use` alias, checked against top-level declarations:
+// stage 0 builds an ambiguous program when a use alias
+// collides with a top-level name, so here it is a loud
+// diagnostic instead of a silent pick.
+pulse realm_add_alias(ctx: mut_ref RealmCtx, nodes: ref Vec<Node>, bare: str, target: str, diags: mut_ref Vec<Diag>) -> int {
+    if bare == "" || target == "" { return 0 }
+    if realm_is_member(ctx, bare) {
+        diag_emit(diags, "XP2010", f"`{bare}` is already defined in this scope; `use {target}` would make it ambiguous", 0, 0)
+        return 0
+    }
+    atom existing: str = realm_alias_target(ctx, bare)
+    if existing != "" {
+        if existing != target {
+            diag_emit(diags, "XP2010", f"`{bare}` is brought into scope by two different `use` declarations (`{existing}` and `{target}`)", 0, 0)
+        }
+        return 0
+    }
+    ctx.alias_names.push(bare)
+    ctx.alias_targets.push(target)
+    return 1
+}
+
+pulse realm_collect_aliases(ctx: mut_ref RealmCtx, nodes: ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    shadow i: int = 0
+    while i < ctx.use_paths.len() {
+        atom path: str = ctx.use_paths.get(i)
+        if str_ends_with(path, "::*") {
+            // Wildcard: every direct member of the realm.
+            atom realm_name: str = path.slice(0, path.len() - 3)
+            atom prefix: str = f"{realm_name}::"
+            shadow j: int = 0
+            while j < ctx.member_names.len() {
+                atom qualified: str = ctx.member_names.get(j)
+                if str_starts_with(qualified, prefix) {
+                    atom bare: str = qualified.slice(prefix.len(), qualified.len())
+                    if str_find(bare, "::") < 0 {
+                        realm_add_alias(ctx, nodes, bare, qualified, diags)
+                    }
+                }
+                j += 1
+            }
+        } else {
+            // A use of a member that does not exist brings no
+            // alias; the reference site is XP2002, as stage 0.
+            if realm_is_member(ctx, path) || realm_in_lib(ctx, path) {
+                realm_add_alias(ctx, nodes, realm_last_segment(path), path, diags)
+            }
+        }
+        i += 1
+    }
+    return ctx.alias_names.len()
+}
+
+// Duplicate declarations under one qualified name are
+// stage 0's XP2010 (pulse) / XP2011 (type). Linked stdlib
+// declarations (value >= 2, interface/link.xh) and
+// declared-only pulses are exempt: a signature merged with
+// its definition is one declaration, not two.
+pulse realm_check_duplicates(ctx: ref RealmCtx, nodes: ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    shadow errors: int = 0
+    shadow i: int = 0
+    while i < ctx.member_names.len() {
+        shadow j: int = i + 1
+        while j < ctx.member_names.len() {
+            if ctx.member_names.get(i) == ctx.member_names.get(j) {
+                atom kind_i: int = ctx.member_kinds.get(i)
+                atom kind_j: int = ctx.member_kinds.get(j)
+                atom same_group: bool = (kind_i == ND_PULSE && kind_j == ND_PULSE) || (kind_i != ND_PULSE && kind_j != ND_PULSE)
+                atom node_i = nodes.get(ctx.member_nodes.get(i))
+                atom node_j = nodes.get(ctx.member_nodes.get(j))
+                shadow exempt: bool = node_i.value >= 2 || node_j.value >= 2
+                if kind_i == ND_PULSE && (node_i.b < 0 || node_j.b < 0) { exempt = true }
+                if same_group && !exempt {
+                    atom bare: str = realm_last_segment(ctx.member_names.get(j))
+                    if kind_j == ND_PULSE {
+                        diag_emit(diags, "XP2010", f"the function `{bare}` is defined multiple times", node_j.lo, node_j.hi)
+                    } else {
+                        diag_emit(diags, "XP2011", f"the type `{bare}` is defined multiple times", node_j.lo, node_j.hi)
+                    }
+                    errors += 1
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return errors
+}
+
+// Rename realm members to their qualified names.
+pulse realm_rename_members(ctx: ref RealmCtx, nodes: mut_ref Vec<Node>) -> int {
+    shadow i: int = 0
+    while i < ctx.item_nodes.len() {
+        atom prefix: str = ctx.item_prefixes.get(i)
+        if prefix != "" {
+            atom item: int = ctx.item_nodes.get(i)
+            atom node = nodes.get(item)
+            if realm_is_decl(node.kind) && node.text != "" {
+                shadow decl = nodes.get(item)
+                decl.text = f"{prefix}{node.text}"
+                nodes.set(item, decl)
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+// The realm entry point: exactly one realm `pulse main`
+// and no top-level main synthesises a forwarding main, as
+// stage 0 does before semantic analysis. Returns the new
+// item index, or -1 when there is nothing to synthesise.
+pulse realm_synthesize_main(ctx: ref RealmCtx, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    shadow top_main: int = 0
+    shadow mains: Vec<str> = spawn Vec<str> {}
+    shadow main_ret: str = ""
+    shadow i: int = 0
+    while i < ctx.item_nodes.len() {
+        atom node = nodes.get(ctx.item_nodes.get(i))
+        atom prefix: str = ctx.item_prefixes.get(i)
+        if node.kind == ND_PULSE && realm_last_segment(node.text) == "main" {
+            if prefix == "" {
+                top_main = 1
+            } else {
+                mains.push(node.text)
+                main_ret = node.aux
+            }
+        }
+        i += 1
+    }
+    if top_main == 1 || mains.len() == 0 { return -1 }
+    if mains.len() > 1 {
+        shadow list: str = ""
+        i = 0
+        while i < mains.len() {
+            if list != "" { list = f"{list}, " }
+            list = f"{list}{mains.get(i)}"
+            i += 1
+        }
+        diag_emit(diags, "XP1000", f"multiple realm entry points ({list}) and no top-level `pulse main` — keep one realm main, or add a top-level main that calls the one you want", 0, 0)
+        return -1
+    }
+    atom callee: int = ast_new(nodes, ND_IDENT, mains.get(0), 0, 0)
+    atom call: int = ast_new(nodes, ND_CALL, "", 0, 0)
+    ast_set_a(nodes, call, callee)
+    shadow first_stmt: int = -1
+    if main_ret == "" || main_ret == "void" {
+        atom stmt: int = ast_new(nodes, ND_EXPR_STMT, "", 0, 0)
+        ast_set_a(nodes, stmt, call)
+        atom zero: int = ast_new(nodes, ND_INT, "0", 0, 0)
+        atom ret: int = ast_new(nodes, ND_RETURN, "", 0, 0)
+        ast_set_a(nodes, ret, zero)
+        ast_set_c(nodes, stmt, ret)
+        first_stmt = stmt
+    } else {
+        atom ret: int = ast_new(nodes, ND_RETURN, "", 0, 0)
+        ast_set_a(nodes, ret, call)
+        first_stmt = ret
+    }
+    atom block: int = ast_new(nodes, ND_BLOCK, "", 0, 0)
+    ast_set_a(nodes, block, first_stmt)
+    atom main_node: int = ast_new(nodes, ND_PULSE, "main", 0, 0)
+    shadow decl = nodes.get(main_node)
+    decl.aux = "int"
+    nodes.set(main_node, decl)
+    ast_set_b(nodes, main_node, block)
+    return main_node
+}
+
+// Flatten one parsed (and ~link-merged) module in place.
+// lib_names are qualified names other input files export,
+// so a reference to another file's realm member rewrites
+// to its qualified name instead of reading as unknown.
+pulse realm_flatten_module(nodes: mut_ref Vec<Node>, module: int, lib_names: ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+    if module < 0 { return 0 }
+    shadow ctx: RealmCtx = spawn RealmCtx {}
+    shadow i: int = 0
+    while i < lib_names.len() {
+        ctx.lib_names.push(lib_names.get(i))
+        i += 1
+    }
+    realm_collect(ctx, nodes, nodes.get(module).a, "")
+    realm_collect_aliases(ctx, nodes, diags)
+    realm_check_duplicates(ctx, nodes, diags)
+    realm_rename_members(ctx, nodes)
+    i = 0
+    while i < ctx.item_nodes.len() {
+        realm_rewrite_item(ctx, nodes, ctx.item_nodes.get(i), ctx.item_prefixes.get(i), diags)
+        i += 1
+    }
+    atom synth_main: int = realm_synthesize_main(ctx, nodes, diags)
+    // Splice the surviving items back as the module chain,
+    // in source order, synthesized main last.
+    shadow first: int = -1
+    shadow last: int = -1
+    i = 0
+    while i < ctx.item_nodes.len() {
+        atom item: int = ctx.item_nodes.get(i)
+        shadow decl = nodes.get(item)
+        decl.c = -1
+        nodes.set(item, decl)
+        if first < 0 {
+            first = item
+        } else {
+            shadow prev = nodes.get(last)
+            prev.c = item
+            nodes.set(last, prev)
+        }
+        last = item
+        i += 1
+    }
+    if synth_main >= 0 {
+        if first < 0 {
+            first = synth_main
+        } else {
+            shadow prev = nodes.get(last)
+            prev.c = synth_main
+            nodes.set(last, prev)
+        }
+        last = synth_main
+    }
+    shadow module_node = nodes.get(module)
+    module_node.a = first
+    nodes.set(module, module_node)
+    return ctx.member_names.len()
+}

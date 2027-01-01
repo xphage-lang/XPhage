@@ -39,29 +39,85 @@ pulse driver_collect_links(source: str, links: mut_ref Vec<str>) -> int {
     return links.len()
 }
 
-// Top-level declaration names of one source, for the
-// name-only visibility other input files of a multi-file
-// program get (their bodies are checked as their own file).
+// Declaration names of one source, for the name-only
+// visibility other input files of a multi-file program
+// get (their bodies are checked as their own file).
+// Realm members export their qualified name
+// (AeonCoreX::Capsid::Tab) alongside the bare name, and a
+// file-scope realm prefixes the rest of the file. The
+// scan is line-based like the ~link scan above; brace
+// depth tracks block realms.
 pulse driver_collect_names(source: str, names: mut_ref Vec<str>) -> int {
     atom lines: Vec<str> = str_split_lines(source)
+    shadow prefixes: Vec<str> = spawn Vec<str> {}
+    shadow depths: Vec<int> = spawn Vec<int> {}
+    shadow depth: int = 0
+    shadow file_prefix: str = ""
+    shadow seen_decl: int = 0
     shadow i: int = 0
     while i < lines.len() {
         atom line: str = str_trim(lines.get(i))
-        shadow kw_len: int = 0
-        if str_starts_with(line, "pulse ") { kw_len = 6 }
-        if str_starts_with(line, "forge ") { kw_len = 6 }
-        if str_starts_with(line, "enum ") { kw_len = 5 }
-        if str_starts_with(line, "nexus ") { kw_len = 6 }
-        if str_starts_with(line, "atom ") { kw_len = 5 }
-        if str_starts_with(line, "shadow ") { kw_len = 7 }
-        if str_starts_with(line, "flux ") { kw_len = 5 }
-        if kw_len > 0 {
-            atom name: str = str_take_ident(line, kw_len)
-            if name != "" { names.push(name) }
+        shadow prefix: str = file_prefix
+        if prefixes.len() > 0 { prefix = prefixes.get(prefixes.len() - 1) }
+        if str_starts_with(line, "realm ") {
+            atom path: str = driver_realm_path(line)
+            if str_contains(line, "{") {
+                prefixes.push(f"{prefix}{path}::")
+                depths.push(depth)
+            } else { if seen_decl == 0 {
+                file_prefix = f"{path}::"
+            } }
+        } else {
+            shadow kw_len: int = 0
+            if str_starts_with(line, "pulse ") { kw_len = 6 }
+            if str_starts_with(line, "forge ") { kw_len = 6 }
+            if str_starts_with(line, "enum ") { kw_len = 5 }
+            if str_starts_with(line, "nexus ") { kw_len = 6 }
+            if str_starts_with(line, "atom ") { kw_len = 5 }
+            if str_starts_with(line, "shadow ") { kw_len = 7 }
+            if str_starts_with(line, "flux ") { kw_len = 5 }
+            if str_starts_with(line, "const ") { kw_len = 6 }
+            if kw_len > 0 {
+                atom name: str = str_take_ident(line, kw_len)
+                if name != "" {
+                    names.push(name)
+                    if prefix != "" { names.push(f"{prefix}{name}") }
+                }
+            }
+            if line != "" && !str_starts_with(line, "~link") && !str_starts_with(line, "//") {
+                seen_decl = 1
+            }
+        }
+        shadow bi: int = 0
+        while bi < line.len() {
+            if line.byte_at(bi) == 123u8 { depth += 1 }
+            if line.byte_at(bi) == 125u8 { depth -= 1 }
+            bi += 1
+        }
+        while depths.len() > 0 && depth <= depths.get(depths.len() - 1) {
+            depths.pop()
+            prefixes.pop()
         }
         i += 1
     }
     return names.len()
+}
+
+// The path of a `realm A::B ...` line, without the block.
+pulse driver_realm_path(line: str) -> str {
+    shadow path: str = ""
+    shadow i: int = 6
+    while i < line.len() {
+        atom b: int = cast(line.byte_at(i), int)
+        atom is_ident: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if is_ident || b == 58 {
+            path = f"{path}{line.slice(i, i + 1)}"
+            i += 1
+        } else {
+            break
+        }
+    }
+    return path
 }
 
 pulse driver_read_library_module(lib: str) -> str {
@@ -274,7 +330,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
             if incremental_is_fresh(record, key) {
                 if record.rendered != "" { eprint(record.rendered) }
                 if record.errors > 0 { return 1 }
-                beam f"xpcompiler: {path} ok ({record.nodes} ast nodes, {record.mir_blocks} mir blocks, cached)"
+                if !session.quiet { beam f"xpcompiler: {path} ok ({record.nodes} ast nodes, {record.mir_blocks} mir blocks, cached)" }
                 return 0
             }
         }
@@ -334,7 +390,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         beam emitted.code
         return 0
     }
-    beam f"xpcompiler: {path} ok ({toks.len()} tokens, {nodes.len()} ast nodes, {hir.len()} hir nodes, {summary.mir_blocks} mir blocks)"
+    if !session.quiet { beam f"xpcompiler: {path} ok ({toks.len()} tokens, {nodes.len()} ast nodes, {hir.len()} hir nodes, {summary.mir_blocks} mir blocks)" }
     return 0
 }
 
@@ -375,6 +431,22 @@ pulse main() -> int {
         i += 1
     }
     shadow worst: int = 0
+    if session.emit_xil && session.inputs.len() > 1 {
+        // Several files, one program: each file checks on
+        // its own first (per-file diagnostics, the orphan
+        // rule), then the merged module emits as one.
+        shadow check_session: Session = session
+        check_session.emit_xil = false
+        check_session.quiet = true
+        i = 0
+        while i < session.inputs.len() {
+            atom code: int = driver_check_file(session.inputs.get(i), lib_names, check_session)
+            if code > worst { worst = code }
+            i += 1
+        }
+        if worst > 0 { return worst }
+        return driver_emit_multi(session, lib_names)
+    }
     i = 0
     while i < session.inputs.len() {
         atom code: int = driver_check_file(session.inputs.get(i), lib_names, session)
@@ -382,4 +454,57 @@ pulse main() -> int {
         i += 1
     }
     return worst
+}
+
+// Emit a multi-file program as one merged module
+// (xpcompiler_interface run_compiler_multi): sources in
+// argv order, the union of their ~link closures merged
+// ahead, each stdlib module once.
+pulse driver_emit_multi(session: Session, lib_names: ref Vec<str>) -> int {
+    shadow sources: Vec<str> = spawn Vec<str> {}
+    shadow lib_sources: Vec<str> = spawn Vec<str> {}
+    shadow loaded: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < session.inputs.len() {
+        shadow text: str = ""
+        probe io_read(session.inputs.get(i)) {
+            diverge Result.Ok(t) -> { text = t }
+            diverge Result.Err(e) -> { text = "" }
+        }
+        sources.push(text)
+        shadow file_sources: Vec<str> = spawn Vec<str> {}
+        shadow file_names: Vec<str> = spawn Vec<str> {}
+        driver_resolve_links(text, driver_self_module(session.inputs.get(i)), file_sources, file_names)
+        shadow fi: int = 0
+        while fi < file_names.len() {
+            if !vec_contains(loaded, file_names.get(fi)) {
+                loaded.push(file_names.get(fi))
+                lib_sources.push(file_sources.get(fi))
+            }
+            fi += 1
+        }
+        i += 1
+    }
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow body: MirBody = spawn MirBody {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom summary: CompileSummary = run_compiler_multi(sources, lib_names, lib_sources, toks, nodes, hir, body, diags)
+    shadow errors: int = 0
+    i = 0
+    while i < diags.len() {
+        atom diag = diags.get(i)
+        eprint(f"{diag_render(sources.get(0), session.inputs.get(0), diag)}\n")
+        if !str_starts_with(diag.code, "XP4") { errors += 1 }
+        i += 1
+    }
+    if errors > 0 { return 1 }
+    atom emitted: XilResult = xil_emit_module(nodes, summary.module, body)
+    if emitted.error != "" {
+        eprint(f"xpcompiler: --emit=xil does not support {emitted.error} yet\n")
+        return 1
+    }
+    beam emitted.code
+    return 0
 }

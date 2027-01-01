@@ -429,7 +429,23 @@ pulse mono_infer_generic_call(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: i
     shadow i: int = 0
     while i < params.len() {
         if mono_subst_get(subst_names, subst_tys, params.get(i)) == "" {
-            return result
+            // A parameter mentioned nowhere in the
+            // signature or body (an impl parameter the
+            // associated function does not use, as in
+            // Box::wrap) needs no binding: stage 0
+            // specialises it away, so bind a dummy.
+            shadow mentioned: int = 0
+            if mono_mentions_word(ret_pattern, params.get(i)) { mentioned = 1 }
+            shadow pj: int = 0
+            while pj < patterns.len() {
+                if mono_mentions_word(patterns.get(pj), params.get(i)) { mentioned = 1 }
+                pj += 1
+            }
+            if mentioned == 0 && mono_subtree_mentions(nodes, nodes.get(template).b, params.get(i)) { mentioned = 1 }
+            if mentioned == 1 {
+                return result
+            }
+            mono_subst_set(subst_names, subst_tys, params.get(i), "int")
         }
         i += 1
     }
@@ -438,6 +454,22 @@ pulse mono_infer_generic_call(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: i
     result.tys = subst_tys
     result.ret = mono_substitute_type(ret_pattern, subst_names, subst_tys)
     return result
+}
+
+// Does a subtree mention a type parameter in any type
+// text, spawn type, pattern or identifier?
+pulse mono_subtree_mentions(nodes: ref Vec<Node>, idx: int, word: str) -> bool {
+    if idx < 0 || idx >= nodes.len() { return false }
+    atom node = nodes.get(idx)
+    if mono_mentions_word(node.aux, word) { return true }
+    if mono_mentions_word(node.generics, word) { return true }
+    if node.kind == ND_SPAWN && mono_mentions_word(node.text, word) { return true }
+    if node.kind == ND_IDENT && node.text == word { return true }
+    if node.kind == ND_DIVERGE && mono_mentions_word(node.text, word) { return true }
+    if mono_subtree_mentions(nodes, node.a, word) { return true }
+    if mono_subtree_mentions(nodes, node.b, word) { return true }
+    if mono_subtree_mentions(nodes, node.c, word) { return true }
+    return false
 }
 
 // Bind a generic enum's parameters for one variant

@@ -39,7 +39,7 @@ source
 | `xpcompiler_lexer` | `rustc_lexer` | implemented |
 | `xpcompiler_ast` | `rustc_ast` | arena AST |
 | `xpcompiler_parse` | `rustc_parse` | recursive descent, core grammar |
-| `xpcompiler_resolve` | `rustc_resolve` | scopes, XP2001 |
+| `xpcompiler_resolve` | `rustc_resolve` | scopes, realm flattening to qualified names, XP2001 |
 | `xpcompiler_hir` | `rustc_hir` | implemented |
 | `xpcompiler_ast_lowering` | `rustc_ast_lowering` | desugaring |
 | `xpcompiler_middle` | `rustc_middle` | structured types, declaration registry |

@@ -11,6 +11,7 @@ forge Session {
     emit_xil: bool = false
     incremental: bool = true
     check_only: bool = true
+    quiet: bool = false
 }
 
 pulse session_from_args(args: ref Vec<str>) -> Session {

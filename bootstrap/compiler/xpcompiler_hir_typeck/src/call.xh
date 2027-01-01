@@ -264,6 +264,23 @@ pulse tc_assoc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, e
         if type_name == "Self" && ctx.self_ty >= 0 { recv_ty = ctx.self_ty }
     } else {
         recv_ty = ty_con(ctx.infer.tys, type_name)
+        // A generic type named bare (Box::make) carries
+        // fresh variables for its parameters, bound by the
+        // call exactly as stage 0 binds them.
+        shadow decl_node: int = defs_forge(ctx.db, type_name)
+        if decl_node < 0 { decl_node = defs_enum(ctx.db, type_name) }
+        if decl_node >= 0 {
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow bounds: Vec<str> = spawn Vec<str> {}
+            generics_parse(nodes.get(decl_node).generics, names, bounds)
+            shadow out_node = ctx.infer.tys.get(recv_ty)
+            shadow gi: int = 0
+            while gi < names.len() {
+                out_node.args.push(infer_fresh(ctx.infer))
+                gi += 1
+            }
+            ctx.infer.tys.set(recv_ty, out_node)
+        }
     }
     shadow hit: MethodHit = spawn MethodHit {}
     atom found: bool = trait_select_method(ctx.infer, ctx.db, nodes, recv_ty, field_node.text, true, ctx.param_names, ctx.param_bounds, ctx.lib_names, hit)

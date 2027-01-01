@@ -336,7 +336,19 @@ pulse mono_substitute_type(ty: str, names: ref Vec<str>, tys: ref Vec<str>) -> s
 // Stage 0's mangling: base + "__" + each argument with
 // non-alphanumeric bytes flattened to "_".
 pulse mono_mangle(base: str, args: ref Vec<str>) -> str {
-    shadow out: str = base
+    // A realm-qualified base (Geo::Box) mangles with the
+    // qualifier flattened, like every other separator.
+    shadow out: str = ""
+    shadow bi: int = 0
+    while bi < base.len() {
+        atom b: int = cast(base.byte_at(bi), int)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 {
+            out = f"{out}{base.slice(bi, bi + 1)}"
+        } else {
+            out = f"{out}_"
+        }
+        bi += 1
+    }
     shadow i: int = 0
     while i < args.len() {
         out = f"{out}__"

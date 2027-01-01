@@ -52,6 +52,8 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_ast/ast.xh \
        bootstrap/compiler/xpcompiler_parse/parser.xh \
        bootstrap/compiler/xpcompiler_resolve/resolve.xh \
+       bootstrap/compiler/xpcompiler_resolve/realm.xh \
+       bootstrap/compiler/xpcompiler_resolve/realm_rewrite.xh \
        bootstrap/compiler/xpcompiler_middle/src/ty.xh \
        bootstrap/compiler/xpcompiler_middle/src/defs.xh \
        bootstrap/compiler/xpcompiler_hir/src/hir.xh \
@@ -145,7 +147,8 @@ values and calls through closure values; anything else
 fails loudly by name) for the full surface
 grammar the
 examples and stdlib use: generic/declared-only/extern pulses,
-forges/enums, nexus/impl, implicit main, `atom`/`shadow`/`flux`,
+forges/enums, nexus/impl, realm/use/const, implicit main,
+`atom`/`shadow`/`flux`,
 if/elif/else, while, for/range, probe/diverge, closures, spawn
 literals, tuples, index, `::` paths, generic calls, `?`,
 bitwise/shift, numeric suffixes, f-strings, transitive `~link`
@@ -164,13 +167,16 @@ codegen by name.
 
 Code generation covers the subset above -- examples 01/02/
 03/04/07 and forge/enum/probe/Vec/Map/Set/closure/generic/
-nexus-method programs compile through
+nexus-method/realm programs (block, nested and file-scope
+realms, `use` aliases, qualified globals, multi-file
+package programs emitted as one merged module) compile
+through
 `--emit=xil` + a C++ compiler to binaries whose output,
 stderr and exit code match stage 0 exactly -- but
 xpcompiler cannot yet compile itself to a binary: that is
 the stage-2 goal, gated on the remaining codegen coverage
-(realm, `?`, recursive types, declared-only runtime
-pulses) and driver parity.
+(`?`, recursive types, declared-only runtime pulses) and
+driver parity.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 

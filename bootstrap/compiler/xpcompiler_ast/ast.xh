@@ -36,6 +36,8 @@ atom ND_INDEX: int = 30
 atom ND_NEXUS: int = 31
 atom ND_IMPL: int = 32
 atom ND_CHAR: int = 33
+atom ND_REALM: int = 34
+atom ND_USE: int = 35
 
 forge Node {
     kind: int = 0
@@ -111,6 +113,8 @@ pulse ast_kind_name(kind: int) -> str {
     if kind == 31 { return "nexus" }
     if kind == 32 { return "impl" }
     if kind == 33 { return "char" }
+    if kind == 34 { return "realm" }
+    if kind == 35 { return "use" }
     return "node"
 }
 
