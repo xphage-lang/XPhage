@@ -530,6 +530,12 @@ pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
         if found >= 0 { return found }
         atom pulse_node: int = defs_pulse(ctx.db, node.text)
         if pulse_node >= 0 {
+            if ast_is_extern_pulse(nodes.get(pulse_node)) {
+                // XP2069: an extern pulse has a C ABI, not a
+                // closure value; wrap it (stage 0's message).
+                diag_emit(diags, "XP2069", f"extern pulse `{node.text}` cannot be used as a closure value (it has a C ABI)", node.lo, node.hi)
+                return infer_unknown(ctx.infer)
+            }
             // A plain pulse used as a closure value.
             return tc_pulse_fn_ty(ctx, nodes, pulse_node)
         }

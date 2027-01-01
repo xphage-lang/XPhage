@@ -233,8 +233,8 @@ pulse main() -> int {
     shadow bad_hir: Vec<HirNode> = spawn Vec<HirNode> {}
     shadow bad_body: MirBody = spawn MirBody {}
     shadow bad_diags: Vec<Diag> = spawn Vec<Diag> {}
-    atom bad_summary: CompileSummary = run_compiler("extern \"C\" pulse puts(s: str) -> int pulse main() -> int { return 0 }", bad_toks, bad_nodes, bad_hir, bad_body, bad_diags)
-    check("xil: unsupported fails loudly", xil_emit_module(bad_nodes, bad_summary.module, bad_body).error != "")
+    atom bad_summary: CompileSummary = run_compiler("pulse declared_only(s: str) -> int pulse main() -> int { return declared_only(\"x\") }", bad_toks, bad_nodes, bad_hir, bad_body, bad_diags)
+    check("xil: unsupported fails loudly", str_contains(xil_emit_module(bad_nodes, bad_summary.module, bad_body).error, "declared-only pulse declared_only"))
     shadow gen_toks: Vec<Token> = spawn Vec<Token> {}
     shadow gen_nodes: Vec<Node> = spawn Vec<Node> {}
     shadow gen_hir: Vec<HirNode> = spawn Vec<HirNode> {}
@@ -257,7 +257,7 @@ pulse main() -> int {
     check("xil: forge struct emitted", fe_xil.error == "" && str_contains(fe_xil.code, "struct Todo") && str_contains(fe_xil.code, "bool done = false"))
     check("xil: spawn literal emitted", str_contains(fe_xil.code, "_xp_r.title ="))
     check("xil: enum tagged union emitted", str_contains(fe_xil.code, "enum class XpTag") && str_contains(fe_xil.code, "std::variant<long long, std::monostate>") && str_contains(fe_xil.code, "make_Found"))
-    check("xil: variant construction emitted", str_contains(fe_xil.code, "Lookup::make_Found(42)") && str_contains(fe_xil.code, "Lookup::make_Missing()"))
+    check("xil: variant construction emitted", str_contains(fe_xil.code, "Lookup::make_Found(42LL)") && str_contains(fe_xil.code, "Lookup::make_Missing()"))
     check("xil: probe tag test + binding emitted", str_contains(fe_xil.code, ".xp_tag == Lookup::XpTag::Found") && str_contains(fe_xil.code, "__xpmono") && str_contains(fe_xil.code, "= std::get<0>("))
     check("xil: multi-field payload binding emitted", str_contains(fe_xil.code, "std::tuple<long long, std::string>") && str_contains(fe_xil.code, "= std::get<1>(std::get<0>("))
 
@@ -289,7 +289,7 @@ pulse main() -> int {
     atom vec_summary: CompileSummary = run_compiler(vec_src, vec_toks, vec_nodes, vec_hir, vec_body, vec_diags)
     atom vec_xil: XilResult = xil_emit_module(vec_nodes, vec_summary.module, vec_body)
     check("xil: vec container emitted", vec_xil.error == "" && str_contains(vec_xil.code, "std::vector<long long> v"))
-    check("xil: vec push/pop emitted", str_contains(vec_xil.code, "_xp_v.push_back(3)") && str_contains(vec_xil.code, "Vec.pop: empty Vec"))
+    check("xil: vec push/pop emitted", str_contains(vec_xil.code, "_xp_v.push_back(3LL)") && str_contains(vec_xil.code, "Vec.pop: empty Vec"))
     check("xil: vec get panic contract emitted", str_contains(vec_xil.code, "Vec.get: index out of range") && str_contains(vec_xil.code, "std::exit(101)"))
     check("xil: vec index assignment emitted", str_contains(vec_xil.code, "Vec.set: index out of range"))
     check("xil: vec for-in emitted", str_contains(vec_xil.code, "_xp_for_iter_") && str_contains(vec_xil.code, "_xp_for_idx_"))
@@ -306,7 +306,7 @@ pulse main() -> int {
     atom map_summary: CompileSummary = run_compiler(map_src, map_toks, map_nodes, map_hir, map_body, map_diags)
     atom map_xil: XilResult = xil_emit_module(map_nodes, map_summary.module, map_body)
     check("xil: map container emitted", map_xil.error == "" && str_contains(map_xil.code, "xp_map<std::string, long long> m"))
-    check("xil: set container emitted", str_contains(map_xil.code, "xp_set<long long> s") && str_contains(map_xil.code, "_xp_m.xp_insert(3)"))
+    check("xil: set container emitted", str_contains(map_xil.code, "xp_set<long long> s") && str_contains(map_xil.code, "_xp_m.xp_insert(3LL)"))
     check("xil: map get panic contract emitted", str_contains(map_xil.code, "Map.get: key not present") && str_contains(map_xil.code, "std::exit(101)"))
     check("xil: map set/get_or emitted", str_contains(map_xil.code, "_xp_m.xp_at(_xp_k) = _xp_pv") && str_contains(map_xil.code, "xp_find(kz__xpmono"))
     check("xil: map keys snapshot emitted", str_contains(map_xil.code, "for (const auto& _xp_p : _xp_m.xp_entries()) _xp_vs.push_back(_xp_p.first)"))
@@ -377,7 +377,7 @@ pulse main() -> int {
     check("xil: nexus method desugared", nx_xil.error == "" && str_contains(nx_xil.code, "xp_m_Animal_Dog_speak(const Dog& self"))
     check("xil: nexus default inherited", str_contains(nx_xil.code, "xp_m_Animal_Dog_shout(const Dog& self") && str_contains(nx_xil.code, "xp_m_Animal_Dog_speak(self"))
     check("xil: mutating method takes mut_ref self", str_contains(nx_xil.code, "xp_m_inherent_Counter_inc(Counter& self"))
-    check("xil: associated function has no receiver", str_contains(nx_xil.code, "xp_a_inherent_Counter_make(long long n") && str_contains(nx_xil.code, "::xp_a_inherent_Counter_make(41)"))
+    check("xil: associated function has no receiver", str_contains(nx_xil.code, "xp_a_inherent_Counter_make(long long n") && str_contains(nx_xil.code, "::xp_a_inherent_Counter_make(41LL)"))
     check("xil: bound dispatch specialized", str_contains(nx_xil.code, "describe__Dog") && str_contains(nx_xil.code, "::xp_m_Animal_Dog_shout("))
     shadow ua_toks: Vec<Token> = spawn Vec<Token> {}
     shadow ua_nodes: Vec<Node> = spawn Vec<Node> {}
@@ -392,8 +392,9 @@ pulse main() -> int {
     // linked pulse type-checks, its `own` parameter is a
     // move sink, a generic stdlib enum specialises in
     // codegen, and an unreached declared-only linked pulse
-    // is not a codegen obligation while a reached one fails
-    // loudly by name. An unresolved package link likewise.
+    // is not a codegen obligation while a reached extern
+    // one emits its C-ABI declaration (extern.xh). An
+    // unresolved package link fails loudly by name.
     shadow link_lib: Vec<str> = spawn Vec<str> {}
     link_lib.push("enum Opt<T> { Some(T) None } pulse opt_or<T>(o: Opt<T>, fallback: T) -> T { probe o { diverge Opt.Some(v) -> { return v } diverge Opt.None -> { return fallback } } return fallback } pulse consume_linked(xs: own Vec<int>) -> int { return xs.len() } pulse linked_double(x: int) -> int { return x * 2 } extern \"C\" pulse xprt_linked_thing(x: int) -> int")
     shadow lk_toks: Vec<Token> = spawn Vec<Token> {}
@@ -441,7 +442,9 @@ pulse main() -> int {
     shadow lx_body: MirBody = spawn MirBody {}
     shadow lx_diags: Vec<Diag> = spawn Vec<Diag> {}
     atom lx_summary: CompileSummary = run_compiler_with_link_sources("~link \"core\" pulse main() -> int { return xprt_linked_thing(1) }", no_names, link_lib, lx_toks, lx_nodes, lx_hir, lx_body, lx_diags)
-    check("link: reached declared-only fails loudly", str_contains(xil_emit_module(lx_nodes, lx_summary.module, lx_body).error, "xprt_linked_thing"))
+    atom lx_xil: XilResult = xil_emit_module(lx_nodes, lx_summary.module, lx_body)
+    check("link: reached extern runtime pulse emitted", lx_xil.error == "" && str_contains(lx_xil.code, "extern \"C\" long long _xp_extern_xprt_linked_thing(long long)") && str_contains(lx_xil.code, "::_xp_extern_xprt_linked_thing(1LL)"))
+    check("link: reached xprt pulls in args_init", str_contains(lx_xil.code, "xprt_args_init(_xp_entry_argc, _xp_entry_argv)"))
     shadow lp_toks: Vec<Token> = spawn Vec<Token> {}
     shadow lp_nodes: Vec<Node> = spawn Vec<Node> {}
     shadow lp_hir: Vec<HirNode> = spawn Vec<HirNode> {}
@@ -554,6 +557,31 @@ pulse main() -> int {
     check("xil: deep elif chain emitted whole", elif_xil.error == "" && str_contains(elif_xil.code, "three") && str_contains(elif_xil.code, "other"))
     atom lit_xil: XilResult = emit_of("pulse main() -> int { beam 1e3 beam 1_000 + 0xFF beam 2.5f32 * 2f32 return 0 }")
     check("xil: exponent/underscore/suffix literals", lit_xil.error == "" && str_contains(lit_xil.code, "xp_str(1e3)") && str_contains(lit_xil.code, "2.5f") && str_contains(lit_xil.code, "2.0f"))
+
+    // Declared-only extern pulses (codegen_xil/extern.xh,
+    // hir_typeck/extern.xh): the runtime xprt_* signatures
+    // emit their C-ABI declaration with stage 0's asm-label
+    // alias, str crosses as const char* with the call site
+    // adapted, pulse() -> int crosses as a task box, and a
+    // reached xprt_* pulls in xprt_args_init. A plain
+    // declared-only pulse (ai/solver surface) stays loud.
+    atom ext_xil: XilResult = emit_of("extern \"C\" { pulse xprt_thing(x: int) -> int pulse xprt_name() -> str pulse xprt_spawn(f: pulse() -> int) -> int } pulse main() -> int { beam xprt_name() return xprt_thing(xprt_spawn(|| -> int { return 1 })) }")
+    check("xil: extern block emitted with asm label", ext_xil.error == "" && str_contains(ext_xil.code, "extern \"C\" long long _xp_extern_xprt_thing(long long) __asm__") && str_contains(ext_xil.code, "\"xprt_thing\""))
+    check("xil: extern str return wrapped", str_contains(ext_xil.code, "std::string(::_xp_extern_xprt_name())"))
+    check("xil: extern closure boxed as task", str_contains(ext_xil.code, "xp_task_box(") && str_contains(ext_xil.code, "xprt_env_alloc"))
+    atom ext_str_xil: XilResult = emit_of("extern \"C\" pulse strlen(s: str) -> int pulse main() -> int { atom s: str = \"hello\" return strlen(s) }")
+    check("xil: extern str argument c_str", ext_str_xil.error == "" && str_contains(ext_str_xil.code, ").c_str()") && !str_contains(ext_str_xil.code, "xprt_args_init"))
+    atom ext_forge_xil: XilResult = emit_of("forge P { x: int = 0 y: float = 0.0 } extern \"C\" pulse xp_sum(p: P) -> int pulse main() -> int { return xp_sum(spawn P { x: 1 y: 2.0 }) }")
+    check("xil: extern forge by value emitted", ext_forge_xil.error == "" && str_contains(ext_forge_xil.code, "_xp_extern_xp_sum(P)"))
+    check("xil: plain declared-only fails loudly", str_contains(emit_of("pulse declared(x: int) -> int pulse main() -> int { return declared(1) }").error, "declared-only pulse declared"))
+    check("XP2069 extern pulse as value", count_code("extern \"C\" pulse labs(x: int) -> int pulse main() -> int { atom f = labs return 0 }", "XP2069") == 1)
+    check("XP2076 extern closure parameter shape", count_code("extern \"C\" pulse f(g: pulse(int) -> int) -> int pulse main() -> int { return 0 }", "XP2076") == 1)
+    check("XP2076 extern closure return", count_code("extern \"C\" pulse f() -> pulse() -> int pulse main() -> int { return 0 }", "XP2076") == 1)
+    check("XP2077 extern Vec parameter", count_code("extern \"C\" pulse f(v: Vec<int>) -> int pulse main() -> int { return 0 }", "XP2077") == 1)
+    check("XP2077 extern forge str field", count_code("forge P { s: str = \"\" } extern \"C\" pulse f(p: P) -> int pulse main() -> int { return 0 }", "XP2077") == 1)
+    check("extern forge scalar fields clean", run_front_end("forge P { x: int = 0 } extern \"C\" pulse f(p: P) -> int pulse main() -> int { return 0 }") == 0)
+    atom lit64_xil: XilResult = emit_of("pulse main() -> int { beam 1u64 << 63 beam 40 + 2 return 0 }")
+    check("xil: sized literal keeps its width", lit64_xil.error == "" && str_contains(lit64_xil.code, "static_cast<unsigned long long>(1ULL)") && str_contains(lit64_xil.code, "40LL"))
 
     if failures > 0 {
         beam f"{failures} test(s) failed"

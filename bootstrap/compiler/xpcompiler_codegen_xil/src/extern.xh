@@ -1,0 +1,161 @@
+// xpcompiler_codegen_xil/extern -- declared-only extern
+// pulses: the runtime xprt_* signatures the stdlib is
+// written over, libm, and any user `extern "C"` pulse.
+//
+// Stage 0's shape exactly (compiler/xphage_codegen_
+// transpiler emit_extern + the extern call site): the
+// declaration is `extern "ABI" ret _xp_extern_<symbol>
+// (params) __asm__("<symbol>")` -- the C++-visible name
+// can never collide with a libc header declaration at
+// XPhage widths (labs, getenv), and the asm label binds
+// it to the real external symbol, with Mach-O's leading
+// underscore selected per platform. `str` crosses as
+// const char* (call sites add .c_str(), a str return is
+// wrapped back into std::string), and the one closure
+// shape with a C ABI, `pulse() -> int`, crosses as a
+// refcounted task box { fn(env) -> int, env } allocated
+// by the runtime (xprt_env_alloc); an empty closure
+// becomes nullptr, which the xprt task primitives panic
+// on by name. Every other closure shape, and any type
+// with no C ABI layout, is XP2076/XP2077 in type
+// checking and fails loudly by name here too -- never a
+// silently wrong binary.
+//
+// A reached xprt_* pulse also pulls in the runtime
+// entry contract: main receives the process arguments
+// and hands them to xprt_args_init before any user code
+// runs (the os module reads them back), exactly as stage
+// 0's generated main does. The emitted C++ then links
+// against the runtime archive (xprt/libxprt.a) plus
+// -pthread -ldl, the same link stage 0 performs; a
+// program reaching no xprt_* pulse needs no archive.
+
+pulse xil_sig_is_extern(ctx: ref XilCtx, name: str) -> bool {
+    shadow i: int = 0
+    while i < ctx.sig_names.len() {
+        if ctx.sig_names.get(i) == name {
+            return i < ctx.sig_extern.len() && ctx.sig_extern.get(i) == 1
+        }
+        i += 1
+    }
+    return false
+}
+
+// The external symbol of an extern pulse: the bare name,
+// a realm qualifier (Geo::f) dropped -- the symbol is
+// what the other side exports.
+pulse xil_extern_symbol(name: str) -> str {
+    atom cc: int = str_find_last(name, "::")
+    if cc >= 0 { return name.slice(cc + 2, name.len()) }
+    return name
+}
+
+pulse xil_extern_cpp_name(name: str) -> str {
+    return f"_xp_extern_{xil_cpp_name(name)}"
+}
+
+// Whether a type text is the one closure shape that
+// crosses an extern boundary, as a task box.
+pulse xil_is_c_callback_type(ty: str) -> bool {
+    atom bare: str = xil_bare_type(str_trim(ty))
+    return bare == "pulse() -> int" || bare == "pulse()->int" || bare == "pulse () -> int"
+}
+
+// C++ type of an extern parameter/return. str and the
+// task-box closure adapt; scalars, raw pointers and
+// C-representable forges keep their emitted type
+// (ref/mut_ref stay C++ references, as stage 0 emits
+// them). Anything else fails loudly by name.
+pulse xil_extern_cpp_type(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, ty_in: str, pulse_name: str) -> str {
+    atom ty: str = str_trim(ty_in)
+    if ty == "" { return "void" }
+    if ty == "str" { return "const char*" }
+    if xil_is_c_callback_type(ty) { return "void*" }
+    if xil_is_closure_type(xil_bare_type(ty)) {
+        ctx.error = f"extern pulse {pulse_name} closure type {ty}"
+        return "void"
+    }
+    atom bare: str = xil_bare_type(ty)
+    if bare.len() > 0 && bare.byte_at(0) == 42u8 {
+        return xil_cpp_type(ty)
+    }
+    if xil_type_supported(ctx, nodes, ty) && xil_vec_elem(bare) == "" && xil_map_args(bare).len() != 2 && xil_set_elem(bare) == "" && !xil_is_enum(ctx, nodes, bare) {
+        return xil_cpp_type(ty)
+    }
+    ctx.error = f"extern pulse {pulse_name} type {ty}"
+    return "void"
+}
+
+// The extern declaration for one reached pulse node.
+pulse xil_extern_decl(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    shadow abi: str = node.abi
+    if abi == "" { abi = "C" }
+    // The ABI lands inside a quoted C++ language string;
+    // only the spellings a linkage specification can carry
+    // are emitted, anything else fails loudly by name.
+    shadow i: int = 0
+    while i < abi.len() {
+        atom b: int = cast(abi.byte_at(i), int)
+        shadow ok: int = 0
+        if b >= 65 && b <= 90 { ok = 1 }
+        if b >= 97 && b <= 122 { ok = 1 }
+        if b >= 48 && b <= 57 { ok = 1 }
+        if b == 43 || b == 95 || b == 45 { ok = 1 }
+        if ok == 0 {
+            ctx.error = f"extern pulse {node.text} ABI {abi}"
+            return ""
+        }
+        i += 1
+    }
+    shadow ret: str = node.aux
+    if ret == "" { ret = "void" }
+    shadow out: str = f"extern \"{abi}\" {xil_extern_cpp_type(ctx, nodes, ret, node.text)} {xil_extern_cpp_name(node.text)}("
+    shadow param: int = node.a
+    shadow first: int = 1
+    while param >= 0 {
+        atom p = nodes.get(param)
+        if first == 0 { out = f"{out}, " }
+        first = 0
+        shadow ty: str = p.aux
+        if ty == "" { ty = "int" }
+        out = f"{out}{xil_extern_cpp_type(ctx, nodes, ty, node.text)}"
+        param = p.c
+    }
+    atom symbol: str = xil_extern_symbol(node.text)
+    out = f"{out}) __asm__(\n#if defined(__APPLE__)\n\"_{symbol}\"\n#else\n\"{symbol}\"\n#endif\n);\n"
+    return out
+}
+
+// Task closure box preamble, stage 0's shape: the env
+// holds the std::function and its destructor runs when
+// the last release frees it; the callee retains the box
+// if it keeps it (spawn does, releasing after the task
+// finishes). An empty closure becomes nullptr.
+pulse xil_task_box_preamble() -> str {
+    shadow out: str = ""
+    out = f"{out}#include <new>\n"
+    out = f"{out}extern \"C\" void* xprt_env_alloc(long long bytes);\n"
+    out = f"{out}extern \"C\" void* xprt_env_alloc_dtor(long long bytes, void (*dtor)(void*));\n"
+    out = f"{out}static long long xp_task_trampoline(void* env) " + "{ return (*(std::function<long long()>*)env)(); }\n"
+    out = f"{out}static void xp_task_env_dtor(void* env) " + "{ ((std::function<long long()>*)env)->~function(); }\n"
+    out = f"{out}static void* xp_task_box(std::function<long long()> f) " + "{\n"
+    out = f"{out}    if (!f) return nullptr;\n"
+    out = f"{out}    void* env = xprt_env_alloc_dtor((long long)sizeof(std::function<long long()>), &xp_task_env_dtor);\n"
+    out = f"{out}    new (env) std::function<long long()>(std::move(f));\n"
+    out = f"{out}    void** box = (void**)xprt_env_alloc(16);\n"
+    out = f"{out}    box[0] = (void*)&xp_task_trampoline;\n"
+    out = f"{out}    box[1] = env;\n"
+    out = f"{out}    return box;\n" + "}\n\n"
+    return out
+}
+
+// Adapt one argument at an extern call site: str gets
+// .c_str() (the temporary lives to the end of the call
+// expression), the task-box closure gets boxed, every
+// other argument crosses as written.
+pulse xil_extern_arg(param_ty: str, arg: str) -> str {
+    if str_trim(param_ty) == "str" { return f"({arg}).c_str()" }
+    if xil_is_c_callback_type(param_ty) { return f"xp_task_box({arg})" }
+    return arg
+}

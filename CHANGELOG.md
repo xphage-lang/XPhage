@@ -25,6 +25,48 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) now compiles reached
+  declared-only extern pulses: the runtime `xprt_*`
+  signatures the standard library is written over, the
+  libm pulses of `~link "math"`, and user `extern "C"`
+  pulses emit the main compiler's C-ABI declaration (an
+  `_xp_extern_` alias bound to the real symbol by asm
+  label), with `str` crossing as `const char*`,
+  `pulse() -> int` as a refcounted task box, forge-by-value
+  and raw-pointer parameters, FFI contract clauses parsed,
+  and a reached `xprt_*` pulse pulling `xprt_args_init`
+  into main; the emitted C++ links the runtime archive
+  (`xprt/libxprt.a -pthread -ldl`) exactly as the main
+  compiler links it. Examples 05 (tasks), 06 (crypt) and
+  09 (toml/semver) now compile through xpcompiler to
+  binaries matching the main compiler byte for byte, as do
+  the golden task/clock/crypt/io/os/ffi programs; XP2069,
+  XP2076 and XP2077 match the main compiler. Sized integer
+  literals keep their widths in emission (`1u64 << 63` no
+  longer wraps through a 32-bit int). A plain declared-only
+  pulse (the ai/solver surface) still fails loudly by
+  name; xpcompiler is not yet self-hosting.
+- xpcompiler (bootstrap compiler) now compiles recursive
+  forge/enum definitions: a type may name itself, or a
+  cycle of types, through Vec/Map/Set or a closure type
+  (the standard library's Json -- Arr(Vec<Json>) and
+  Obj(Map<str, Json>) -- included), with definitions
+  emitted in by-value dependency order over forward
+  declarations. A by-value cycle such as
+  `forge Node { next: Node }` has no finite layout and
+  fails loudly with the cycle named. Example 08 (JSON)
+  and the golden json programs now compile through
+  xpcompiler to binaries matching the main compiler byte
+  for byte. The same work lands the `cast(x, T)` builtin
+  and Unicode-scalar `char` at the main compiler's rules
+  (float-to-integer truncation with saturation and
+  NaN-to-0, non-scalar-to-char becoming U+FFFD, XP2056
+  for invalid char casts, `str.char_at` decoding), and
+  fixes two front-end gaps the JSON gate exposed: elif
+  chains deeper than one elif were dropped after the
+  second branch, and exponent/digit-separator/float-suffix
+  numeric literals did not lex as the main compiler lexes
+  them. xpcompiler is not yet self-hosting.
 - xpcompiler (bootstrap compiler) now compiles the `?`
   propagate operator: the success payload unwraps, or the
   failure returns from the enclosing pulse or closure at

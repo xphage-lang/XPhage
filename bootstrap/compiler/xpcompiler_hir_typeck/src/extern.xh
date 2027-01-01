@@ -1,0 +1,128 @@
+// xpcompiler_hir_typeck/extern -- the extern-signature
+// diagnostics, stage 0's codes and messages
+// (compiler/xphage_sema/src/declarations.cpp check_extern_decl):
+//
+//   XP2076  the only closure shape with a C ABI is a
+//           `pulse() -> int` parameter (a refcounted task
+//           box); any other closure parameter, or a closure
+//           return, is named at the declaration.
+//   XP2077  a type with no C ABI layout in an extern
+//           signature: struct-by-value FFI is supported for
+//           a forge whose fields are recursively
+//           C-representable (sized integers, int/float/f32,
+//           bool, char, raw pointers, nested forges); a
+//           str/Vec/Map/Set/enum/closure field, or a
+//           container/tuple parameter or return, is not.
+//           A top-level str parameter/return crosses as
+//           const char* (codegen adapts the call site).
+//   XP2069  an extern pulse used as a closure value
+//           (expr.xh, at the use site): it has a C ABI, so
+//           wrap it in a closure that calls it.
+//
+// Linked stdlib extern declarations are checked with the
+// program: every xprt_* signature is FFI-clean by
+// construction, so a diagnostic here names a real break.
+
+pulse tc_extern_bare(ty: str) -> str {
+    shadow out: str = str_trim(ty)
+    if str_starts_with(out, "ref ") { return str_trim(out.slice(4, out.len())) }
+    if str_starts_with(out, "mut_ref ") { return str_trim(out.slice(8, out.len())) }
+    if str_starts_with(out, "own ") { return str_trim(out.slice(4, out.len())) }
+    return out
+}
+
+// The one closure shape that crosses: pulse() -> int.
+pulse tc_is_c_callback_type(ty: str) -> bool {
+    atom bare: str = tc_extern_bare(ty)
+    return bare == "pulse() -> int" || bare == "pulse()->int" || bare == "pulse () -> int"
+}
+
+pulse tc_contains_fn_type(ty: str) -> bool {
+    return str_contains(ty, "pulse(") || str_contains(ty, "pulse (")
+}
+
+// Whether a type text has a C ABI layout. `top` is the
+// signature surface itself, where str crosses as
+// const char*; a str field inside a forge does not.
+pulse tc_ffi_ok(ctx: ref TypeCtx, nodes: ref Vec<Node>, ty_in: str, top: bool, depth: int) -> bool {
+    if depth > 16 { return false }
+    atom ty: str = tc_extern_bare(ty_in)
+    if ty == "int" || ty == "float" || ty == "bool" || ty == "char" || ty == "void" { return true }
+    if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" { return true }
+    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" || ty == "byte" { return true }
+    if ty == "f32" || ty == "f64" || ty == "double" { return true }
+    if top && ty == "str" { return true }
+    if ty.len() > 0 && ty.byte_at(0) == 42u8 { return true }
+    // Forge (possibly generic): every field must be
+    // FFI-safe, type parameters substituted by the
+    // arguments as stage 0 substitutes them.
+    shadow base: str = ty
+    shadow args: Vec<str> = spawn Vec<str> {}
+    atom lt: int = str_find(ty, "<")
+    if lt >= 0 && str_ends_with(ty, ">") {
+        base = ty.slice(0, lt)
+        tc_split_payload(ty.slice(lt + 1, ty.len() - 1), args)
+    }
+    atom decl: int = defs_forge(ctx.db, base)
+    if decl < 0 { return false }
+    shadow param_names: Vec<str> = spawn Vec<str> {}
+    shadow param_bounds: Vec<str> = spawn Vec<str> {}
+    generics_parse(nodes.get(decl).generics, param_names, param_bounds)
+    shadow field: int = nodes.get(decl).a
+    while field >= 0 {
+        shadow field_ty: str = nodes.get(field).aux
+        shadow pi: int = 0
+        while pi < param_names.len() && pi < args.len() {
+            if field_ty == param_names.get(pi) { field_ty = args.get(pi) }
+            pi += 1
+        }
+        if field_ty == "" || !tc_ffi_ok(ctx, nodes, field_ty, false, depth + 1) {
+            return false
+        }
+        field = nodes.get(field).c
+    }
+    return true
+}
+
+pulse tc_check_extern_decl(ctx: ref TypeCtx, nodes: ref Vec<Node>, item: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(item)
+    shadow param: int = node.a
+    while param >= 0 {
+        atom p = nodes.get(param)
+        if p.aux != "" {
+            atom bare: str = tc_extern_bare(p.aux)
+            if tc_contains_fn_type(bare) {
+                if !tc_is_c_callback_type(bare) {
+                    diag_emit(diags, "XP2076", f"extern pulse `{node.text}` takes a closure parameter of type `{p.aux}`: only `pulse() -> int` crosses an extern boundary", p.lo, p.hi)
+                }
+            } else { if !tc_ffi_ok(ctx, nodes, p.aux, true, 0) {
+                diag_emit(diags, "XP2077", f"extern pulse `{node.text}` has a parameter of type `{p.aux}`, which has no C ABI layout", node.lo, node.hi)
+            } }
+        }
+        param = p.c
+    }
+    if node.aux != "" {
+        atom bare: str = tc_extern_bare(node.aux)
+        if tc_contains_fn_type(bare) {
+            diag_emit(diags, "XP2076", f"extern pulse `{node.text}` returns a closure: closures have no C ABI return", node.lo, node.hi)
+        } else { if !tc_ffi_ok(ctx, nodes, node.aux, true, 0) {
+            diag_emit(diags, "XP2077", f"extern pulse `{node.text}` has a return type of type `{node.aux}`, which has no C ABI layout", node.lo, node.hi)
+        } }
+    }
+    return 1
+}
+
+// Every extern declaration in the module, linked ones
+// included, once per declaration.
+pulse tc_check_extern_decls(ctx: ref TypeCtx, nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    shadow checked: int = 0
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        if ast_is_extern_pulse(nodes.get(item)) {
+            tc_check_extern_decl(ctx, nodes, item, diags)
+            checked += 1
+        }
+        item = nodes.get(item).c
+    }
+    return checked
+}

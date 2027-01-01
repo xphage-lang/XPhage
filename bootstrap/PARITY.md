@@ -130,14 +130,10 @@ proves it -- never on a claim.
   reach-gated in codegen (monomorphize/reach.xh): only the
   linked pulses/types/globals the program reaches are
   emitted, so an unreached declared-only runtime signature
-  or unsupported stdlib body is not an obligation, while a
-  reached one fails loudly by name. Gate: examples 01/02/
-  03/04/07 and core/string/collections/algo helper programs
-  byte-identical to stage 0, including the option_unwrap
-  panic path; examples 05/06 stop loudly at reached
-  declared-only runtime pulses (xprt_task_spawn,
-  xprt_crypt_hash), 09 at a reached declared-only runtime
-  pulse (xprt_byte_str). The panic builtin and the str
+  or unsupported stdlib body is not an obligation. Gate:
+  examples 01/02/03/04/07 and core/string/collections/algo
+  helper programs byte-identical to stage 0, including the
+  option_unwrap panic path. The panic builtin and the str
   byte_at/char_at/char_len_at/slice methods the stdlib
   bodies are written with emit with stage 0's panic
   contract; char is a Unicode scalar (char32_t) as in
@@ -162,10 +158,7 @@ proves it -- never on a claim.
   memory/realm_siblings, nexus assoc_realm/realm_nexus,
   closures_realm_assoc, generic_assoc_closure_infer)
   byte-identical to stage 0; the orphan_reexport impl is
-  XP2023 under per-file checking, as stage 0. The libm
-  extern pulses library/math declares (sqrt and friends)
-  emit as declarations against the platform C library, as
-  stage 0 links them; xprt_* runtime signatures stay loud.
+  XP2023 under per-file checking, as stage 0.
   Stage 0 limits xpcompiler does not reproduce: a generic
   pulse/forge inside a realm and a qualified nexus bound
   fail in stage 0's codegen but work here, `use` inside a
@@ -222,7 +215,47 @@ proves it -- never on a claim.
   and borrowck whole (the nested if carries the else
   marker), and numeric literals lex as stage 0 lexes them
   (exponents with or without a fraction, digit separators,
-  hex/binary with suffixes, f32/f64 suffixes). Unsupported
+  hex/binary with suffixes, f32/f64 suffixes). Declared-only
+  extern pulses emit (codegen_xil/extern.xh,
+  hir_typeck/extern.xh): the runtime xprt_* signatures the
+  stdlib is written over, the libm pulses library/math
+  declares, and user extern "C" pulses take stage 0's
+  C-ABI shape -- an _xp_extern_ alias bound to the real
+  symbol by asm label (Mach-O underscore selected per
+  platform, so labs/getenv at XPhage widths never collide
+  with libc headers), str crossing as const char* with
+  .c_str() at the call site and std::string wrapping a
+  str return, pulse() -> int crossing as the refcounted
+  task box { fn(env) -> int, env } over xprt_env_alloc
+  (an empty closure is nullptr, which the task primitives
+  panic on by name), forge-by-value and raw-pointer
+  (*mut T/*const T) parameters and returns, and FFI
+  contract clauses parsed and kept on the declaration.
+  A reached xprt_* pulse pulls xprt_args_init into main
+  (the os module's argument capture), and the emitted C++
+  links xprt/libxprt.a -pthread -ldl, the same link stage
+  0 performs; a program reaching no xprt_* pulse needs no
+  archive. XP2069 (extern pulse as a closure value),
+  XP2076 (closure shape with no C ABI) and XP2077 (type
+  with no C ABI layout, forge fields checked recursively)
+  match stage 0. Gate: examples 05/06/09 (task spawn/join
+  with snapshot captures and task_map_int, crypt hashing/
+  AEAD/password hashing over runtime-loaded OpenSSL, toml/
+  semver over xprt_byte_str), the golden task_basic/
+  task_channel/task_sync/task_panic_*, stdlib clock_basic/
+  crypt_next_level/io_files/os_basics/bytes_bootstrap and
+  numeric ffi_widths/ffi_struct/ffi_libc_collision
+  programs, plus os-argument, channel/atomic/mutex,
+  clock/io and empty-task-closure probes, byte-identical
+  to stage 0 including the exit-101 panic paths. A plain
+  declared-only pulse (the ai/solver surface) still fails
+  loudly by name in codegen; XP2072 for those modules,
+  XP3017/XP3018 contract validation, and raw-pointer
+  deref/address-of expressions are not ported yet. Sized
+  integer literals keep stage 0's widths in emission
+  (1u64 is an exact u64, an unsuffixed literal a 64-bit
+  LL), which the bytes_bootstrap gate exposed: 1u64 << 63
+  had been wrapping through a 32-bit int. Unsupported
   constructs (unresolved package `~link`, tuple/list
   spawn, enum discriminants, by-value recursive
   definitions, unsupported types at any use site) fail
@@ -235,7 +268,8 @@ proves it -- never on a claim.
   summary on a hit. Measured on `library/string/string.xh`:
   0.400s cold, 0.009s cached.
 
-Grammar covered: pulses (generic, declared-only, extern),
+Grammar covered: pulses (generic, declared-only, extern
+with FFI contract clauses and raw-pointer types),
 forges/enums (generic), nexus/impl, realm/use/const,
 implicit-main top-level statements, atom/shadow/flux, if/elif/else, while, for/range
 (`..`, `..=`), probe/diverge (bindings, break/continue/return
@@ -274,7 +308,9 @@ variant, XP2022 duplicate impl, XP2023 orphan impl, XP2042
 XP2052 unsigned negation, XP2055 char arithmetic, XP2056
 char cast, XP2057/
 XP2058 str methods, XP2059 indexing, XP2060 closure
-parameter, XP2065 mismatched types, XP2078 iterating a
+parameter, XP2065 mismatched types, XP2069 extern pulse
+as a closure value, XP2076 extern closure shape, XP2077
+extern type with no C ABI layout, XP2078 iterating a
 non-Vec, and the `?` family XP2040 (outside a pulse),
 XP2041 (return not Result/Option-shaped), XP2042 (operand
 not Result/Option-shaped), XP2043 (Result/Option
@@ -308,9 +344,8 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): reached declared-only runtime
-   pulses, vortex/catch/finally grammar and codegen,
-   decimal/bigint/SIMD parity. Gate per construct: examples using it compile to
+   dependency -- then LLVM): vortex/catch/finally grammar
+   and codegen, decimal/bigint/SIMD parity. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.
 2. **MIR operand lowering + transforms**: expressions to
    operands/temporaries, move-path dataflow for borrowck

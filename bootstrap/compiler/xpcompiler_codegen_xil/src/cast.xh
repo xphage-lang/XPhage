@@ -153,12 +153,24 @@ pulse xil_cast_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
         return "0"
     }
     atom target: str = nodes.get(args.get(1)).text
+    atom from: str = xil_bare_type(xil_expr_type(ctx, nodes, body, args.get(0)))
+    atom value: str = xil_expr(ctx, nodes, body, args.get(0))
+    // Raw-pointer casts (the FFI surface): pointer to
+    // integer and back, pointer to pointer, all through
+    // reinterpret_cast/intptr_t as stage 0 emits them.
+    if target.len() > 0 && target.byte_at(0) == 42u8 {
+        if from.len() > 0 && from.byte_at(0) == 42u8 {
+            return f"reinterpret_cast<{xil_cpp_type(target)}>({value})"
+        }
+        return f"reinterpret_cast<{xil_cpp_type(target)}>((intptr_t)({value}))"
+    }
     if !xil_cast_is_scalar_type(target) {
         ctx.error = f"cast to {target}"
         return "0"
     }
-    atom from: str = xil_bare_type(xil_expr_type(ctx, nodes, body, args.get(0)))
-    atom value: str = xil_expr(ctx, nodes, body, args.get(0))
+    if from.len() > 0 && from.byte_at(0) == 42u8 {
+        return f"(({xil_cpp_type(target)})(intptr_t)({value}))"
+    }
     if target == "char" && from != "char" {
         return f"xp_to_char((unsigned long long)({value}))"
     }
@@ -166,6 +178,59 @@ pulse xil_cast_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
         return f"xp_f2i<{xil_cpp_type(target)}>((double)({value}))"
     }
     return f"static_cast<{xil_cpp_type(target)}>({value})"
+}
+
+// An integer literal as C++, stage 0's widths: an
+// unsuffixed literal is the language's 64-bit int (LL,
+// ULL past i64's max -- bare, C++ would make it a 32-bit
+// int and a shift or an auto binding would wrap), and a
+// sized suffix (32u8, 0xFFu32, 1u64) is an exact value of
+// its type, static_cast from the ULL digits. The numeric
+// prefix is kept whole (decimal, 0x hex, 0b binary,
+// underscores dropped); collecting every digit in the
+// token would turn 32u8 into 328.
+pulse xil_int_literal(text: str) -> str {
+    shadow digits: str = ""
+    shadow i: int = 0
+    shadow radix: int = 10
+    if text.len() > 2 && text.byte_at(0) == 48u8 && (text.byte_at(1) == 120u8 || text.byte_at(1) == 88u8) {
+        radix = 16
+        digits = "0x"
+        i = 2
+    } else { if text.len() > 2 && text.byte_at(0) == 48u8 && (text.byte_at(1) == 98u8 || text.byte_at(1) == 66u8) {
+        radix = 2
+        digits = "0b"
+        i = 2
+    } }
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        shadow keep: int = 0
+        if radix == 10 && b >= 48 && b <= 57 { keep = 1 }
+        if radix == 2 && (b == 48 || b == 49) { keep = 1 }
+        if radix == 16 && ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { keep = 1 }
+        if b == 95 {
+            i += 1
+            continue
+        }
+        if keep == 0 { break }
+        digits = f"{digits}{text.slice(i, i + 1)}"
+        i += 1
+    }
+    if digits == "" || digits == "0x" || digits == "0b" { return "0" }
+    atom suffix: str = text.slice(i, text.len())
+    if suffix != "" {
+        if xil_cast_is_int_type(suffix) {
+            return f"static_cast<{xil_cpp_type(suffix)}>({digits}ULL)"
+        }
+        return digits
+    }
+    if radix == 10 && (digits.len() > 19 || (digits.len() == 19 && digits > "9223372036854775807")) {
+        return f"{digits}ULL"
+    }
+    if radix == 16 && (digits.len() > 18 || (digits.len() == 18 && cast(digits.byte_at(2), int) > 55)) {
+        return f"{digits}ULL"
+    }
+    return f"{digits}LL"
 }
 
 // A float literal as C++: digit separators dropped, an

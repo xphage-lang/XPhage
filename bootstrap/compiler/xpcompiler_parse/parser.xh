@@ -50,6 +50,17 @@ pulse p_parse_type(p: mut_ref Parser, toks: ref Vec<Token>) -> str {
         p_bump(p, toks)
         return f"{tok.text} {p_parse_type(p, toks)}"
     }
+    if tok.text == "*" {
+        // Raw pointer type: *mut T / *const T (the FFI
+        // surface; deref/address-of expressions are not
+        // parsed yet and stay loud).
+        p_bump(p, toks)
+        shadow qual: str = ""
+        if p_at(p, toks, "mut") || p_at(p, toks, "const") {
+            qual = f"{p_bump(p, toks).text} "
+        }
+        return f"*{qual}{p_parse_type(p, toks)}"
+    }
     if tok.text == "pulse" {
         p_bump(p, toks)
         shadow out: str = "pulse"
@@ -242,6 +253,14 @@ pulse p_parse_postfix(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
 }
 
 pulse p_parse_primary(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    if p_at(p, toks, "*") && p.pos + 1 < toks.len() && (toks.get(p.pos + 1).text == "mut" || toks.get(p.pos + 1).text == "const") {
+        // A raw-pointer type in expression position: the
+        // cast(x, *mut void) target, carried as an ident
+        // naming the type exactly as cast(x, int) is.
+        atom star = p_peek(p, toks)
+        atom ty: str = p_parse_type(p, toks)
+        return ast_new(nodes, ND_IDENT, ty, star.lo, star.hi)
+    }
     atom tok = p_bump(p, toks)
     if tok.kind == TK_INT { return ast_new(nodes, ND_INT, tok.text, tok.lo, tok.hi) }
     if tok.kind == TK_FLOAT { return ast_new(nodes, ND_FLOAT, tok.text, tok.lo, tok.hi) }
@@ -824,6 +843,30 @@ pulse p_parse_pulse(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<
         decl.aux = p_parse_type(p, toks)
         nodes.set(node, decl)
     }
+    if p_at(p, toks, "contract") {
+        // FFI contract clause on an extern signature:
+        // contract { nonnull(p) length(p, n) owner(caller)
+        // free(none) thread(safe) callback(scoped) }.
+        // The clause text is kept on the node; validation
+        // is XP3017/XP3018 (borrowck FFI family).
+        p_bump(p, toks)
+        p_expect(p, toks, diags, "{")
+        shadow clause: str = ""
+        shadow depth: int = 1
+        while depth > 0 && p_peek(p, toks).kind != TK_EOF {
+            atom part = p_bump(p, toks)
+            if part.text == "{" { depth += 1 }
+            if part.text == "}" {
+                depth -= 1
+                if depth == 0 { break }
+            }
+            if clause != "" { clause = f"{clause} " }
+            clause = f"{clause}{part.text}"
+        }
+        shadow decl = nodes.get(node)
+        decl.contract = clause
+        nodes.set(node, decl)
+    }
     if p_at(p, toks, "{") {
         ast_set_b(nodes, node, p_parse_block(p, toks, nodes, diags))
     } else {
@@ -953,7 +996,16 @@ pulse p_parse_item(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
     }
     if tok.text == "extern" {
         p_bump(p, toks)
-        p_bump(p, toks)
+        atom abi_tok = p_bump(p, toks)
+        // The ABI string token keeps its quotes; the pulse
+        // node carries the bare ABI ("C") plus the extern
+        // mark (value odd, ast_is_extern_pulse) on every
+        // signature, block or single -- code generation
+        // emits the C-ABI declaration for exactly these.
+        shadow abi: str = abi_tok.text
+        if abi.len() >= 2 && abi.byte_at(0) == 34u8 {
+            abi = abi.slice(1, abi.len() - 1)
+        }
         if p_eat(p, toks, "{") {
             shadow save: int = p.allow_no_body
             p.allow_no_body = 1
@@ -961,20 +1013,25 @@ pulse p_parse_item(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
             shadow last_sig: int = -1
             while !p_at(p, toks, "}") && p_peek(p, toks).kind != TK_EOF {
                 atom sig: int = p_parse_pulse(p, toks, nodes, diags)
+                shadow edecl = nodes.get(sig)
+                edecl.value = 1
+                edecl.abi = abi
+                nodes.set(sig, edecl)
                 if first_sig < 0 { first_sig = sig } else { ast_set_c(nodes, last_sig, sig) }
                 last_sig = sig
             }
             p_expect(p, toks, diags, "}")
             p.allow_no_body = save
-            shadow edecl = nodes.get(first_sig)
-            edecl.value = 1
-            nodes.set(first_sig, edecl)
             return first_sig
         }
         shadow save: int = p.allow_no_body
         p.allow_no_body = 1
         atom item: int = p_parse_pulse(p, toks, nodes, diags)
         p.allow_no_body = save
+        shadow edecl = nodes.get(item)
+        edecl.value = 1
+        edecl.abi = abi
+        nodes.set(item, edecl)
         return item
     }
     if tok.text == "~" {

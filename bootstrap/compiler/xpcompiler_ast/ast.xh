@@ -44,6 +44,15 @@ forge Node {
     text: str = ""
     aux: str = ""
     generics: str = ""
+    // Extern ABI of a declared-only pulse ("C" for the
+    // runtime xprt_* signatures); "" for ordinary pulses.
+    abi: str = ""
+    // FFI contract clause text of an extern pulse
+    // (`contract { nonnull(p) ... }`), "" when absent.
+    // Grammar is parsed and kept; XP3017/XP3018 contract
+    // validation is the borrowck FFI family, not yet
+    // ported (bootstrap/PARITY.md).
+    contract: str = ""
     value: int = 0
     assoc: int = 0
     lo: int = 0
@@ -56,6 +65,17 @@ forge Node {
 pulse ast_new(nodes: mut_ref Vec<Node>, kind: int, text: str, lo: int, hi: int) -> int {
     nodes.push(spawn Node { kind: kind text: text lo: lo hi: hi })
     return nodes.len() - 1
+}
+
+// A declared-only pulse from an `extern "ABI"` declaration:
+// value is odd (1, or 3 once the ~link merge adds its linked
+// mark of 2), where an ordinary pulse is even. The parser
+// sets the mark; type checking (XP2069/XP2076/XP2077) and
+// code generation (the C-ABI declaration and call adaptation)
+// read it. A plain declared-only pulse (the ai/solver
+// surface) is not extern and stays a loud failure.
+pulse ast_is_extern_pulse(node: Node) -> bool {
+    return node.kind == ND_PULSE && node.value % 2 == 1
 }
 
 pulse ast_set_a(nodes: mut_ref Vec<Node>, idx: int, child: int) -> int {

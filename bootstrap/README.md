@@ -65,6 +65,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/typeck.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/expr.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/call.xh \
+       bootstrap/compiler/xpcompiler_hir_typeck/src/extern.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/propagate.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/place.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/expr.xh \
@@ -86,6 +87,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/fstring.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/rewrite.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/emit.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/extern.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/closure.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/try.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/recursive.xh \
@@ -134,7 +136,8 @@ and nexus selection (generic instantiation from arguments,
 explicit type arguments and expected types; bound checking,
 method and associated-function selection, impl validation,
 coherence and the orphan rule -- stage-0 codes XP2002-XP2019,
-XP2022, XP2023, XP2050, XP2056-XP2060, XP2065, XP2078),
+XP2022, XP2023, XP2050, XP2056-XP2060, XP2065, XP2069,
+XP2076, XP2077, XP2078),
 ownership checking (XP3001-XP3008, stage-0 codes/messages),
 lint, a real MIR CFG (blocks, terminators, locals;
 reachability + liveness dataflow) and XIL code generation
@@ -169,21 +172,29 @@ stdlib name and a missing module file are XP2071, as
 stage 0; an unresolved package link fails loudly in
 codegen by name.
 
-Code generation covers the subset above -- examples 01/02/
-03/04/07/08 and forge/enum/probe/Vec/Map/Set/closure/generic/
+Code generation covers the subset above -- examples 01-09
+and forge/enum/probe/Vec/Map/Set/closure/generic/
 nexus-method/realm/recursive-type programs (recursion
 through Vec/Map/Set or a closure type, Json included; a
 by-value cycle fails loudly with the cycle named), with
-`cast(x, T)` and Unicode-scalar `char` at stage 0's rules (block, nested and file-scope
-realms, `use` aliases, qualified globals, multi-file
-package programs emitted as one merged module) compile
-through
-`--emit=xil` + a C++ compiler to binaries whose output,
-stderr and exit code match stage 0 exactly -- but
-xpcompiler cannot yet compile itself to a binary: that is
-the stage-2 goal, gated on the remaining codegen coverage
-(declared-only runtime pulses, vortex/catch/finally,
-decimal/bigint/SIMD) and driver parity.
+`cast(x, T)` and Unicode-scalar `char` at stage 0's rules
+(block, nested and file-scope realms, `use` aliases,
+qualified globals, multi-file package programs emitted as
+one merged module), and declared-only extern pulses: the
+runtime `xprt_*` signatures the stdlib is written over,
+libm, and user `extern "C"` pulses emit stage 0's C-ABI
+declaration (an `_xp_extern_` alias bound to the real
+symbol by asm label), with `str` crossing as `const char*`,
+`pulse() -> int` as a refcounted task box, and a reached
+`xprt_*` pulse pulling `xprt_args_init` into main. The
+emitted C++ compiles through `--emit=xil` + a C++ compiler
+(linking `xprt/libxprt.a -pthread -ldl` when a runtime
+pulse is reached, the same link stage 0 performs) to
+binaries whose output, stderr and exit code match stage 0
+exactly -- but xpcompiler cannot yet compile itself to a
+binary: that is the stage-2 goal, gated on the remaining
+codegen coverage (vortex/catch/finally, decimal/bigint/
+SIMD) and driver parity.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 

@@ -47,7 +47,12 @@
 // recursion through Vec/Map/Set or a closure type needs no
 // complete type (Json's Arr(Vec<Json>) / Obj(Map<str,
 // Json>)), while a by-value cycle has no finite layout
-// and fails loudly with the cycle named.
+// and fails loudly with the cycle named. Declared-only
+// extern pulses (extern.xh) -- the runtime xprt_*
+// signatures, libm, user extern "C" -- emit their C-ABI
+// declaration and adapted call sites, linking the
+// runtime archive when an xprt_* pulse is reached; a
+// plain declared-only pulse stays loud by name.
 // Anything else (unresolved package ~link, other methods,
 // tuple/list spawn) fails loudly with
 // the construct named -- never a silent wrong binary.
@@ -66,6 +71,16 @@ forge XilCtx {
     sig_rets: Vec<str>
     // Parameter type texts per pulse, newline-joined ("" = none).
     sig_params: Vec<str>
+    // Parallel to sig_names: 1 for a declared-only extern
+    // pulse (extern.xh), whose declaration and call sites
+    // take the C-ABI shape.
+    sig_extern: Vec<int>
+    // A reached xprt_* runtime pulse: main hands the
+    // process arguments to xprt_args_init, and the emitted
+    // C++ links the runtime archive. A reached task-box
+    // closure parameter pulls in the box preamble.
+    needs_runtime: int = 0
+    needs_task_box: int = 0
     // ND_FORGE / ND_ENUM declaration node indices, source order.
     type_decls: Vec<int>
     // Top-level `flux` names: live inside closures, not captures.
@@ -217,6 +232,19 @@ pulse xil_cpp_type(ty: str) -> str {
     if ty == "i32" { return "int" }
     if ty == "u64" || ty == "usize" { return "unsigned long long" }
     if ty == "i64" || ty == "isize" { return "long long" }
+    if ty.len() > 0 && ty.byte_at(0) == 42u8 {
+        // Raw pointer: *mut T / *const T / *T.
+        shadow inner: str = str_trim(ty.slice(1, ty.len()))
+        shadow constness: str = ""
+        if str_starts_with(inner, "mut ") {
+            inner = str_trim(inner.slice(4, inner.len()))
+        } else { if str_starts_with(inner, "const ") {
+            constness = "const "
+            inner = str_trim(inner.slice(6, inner.len()))
+        } }
+        if inner == "void" { return f"{constness}void*" }
+        return f"{constness}{xil_cpp_type(inner)}*"
+    }
     if str_starts_with(ty, "ref ") {
         return f"const {xil_cpp_type(ty.slice(4, ty.len()))}&"
     }
@@ -297,6 +325,14 @@ pulse xil_type_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool
     if bare == "u8" || bare == "i8" || bare == "u16" || bare == "i16" { return true }
     if bare == "u32" || bare == "i32" || bare == "u64" || bare == "i64" { return true }
     if bare == "usize" || bare == "isize" { return true }
+    if bare.len() > 0 && bare.byte_at(0) == 42u8 {
+        // Raw pointer to a scalar/void/forge pointee.
+        shadow inner: str = str_trim(bare.slice(1, bare.len()))
+        if str_starts_with(inner, "mut ") { inner = str_trim(inner.slice(4, inner.len())) }
+        if str_starts_with(inner, "const ") { inner = str_trim(inner.slice(6, inner.len())) }
+        if inner == "void" { return true }
+        return xil_type_supported(ctx, nodes, inner)
+    }
     if xil_is_closure_type(bare) {
         atom params: Vec<str> = xil_closure_params(bare)
         shadow i: int = 0
@@ -455,6 +491,7 @@ pulse xil_default(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> str {
     if xil_set_elem(ty) != "" { return "{}" }
     // An empty closure: calling it is stage 0's named panic.
     if xil_is_closure_type(ty) { return "{}" }
+    if ty.len() > 0 && ty.byte_at(0) == 42u8 { return "nullptr" }
     atom cpp: str = xil_cpp_type(ty)
     if cpp == "std::string" { return "\"\"" }
     if cpp == "bool" { return "false" }
@@ -1082,39 +1119,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
     atom expected: str = ctx.expected
     ctx.expected = ""
     if node.kind == ND_INT {
-        // Strip a sized suffix (32u8, 0xFFu32) the way stage
-        // 0 casts it: keep the numeric prefix (decimal, 0x
-        // hex or 0b binary, underscores dropped) and nothing
-        // after it -- collecting every digit in the token
-        // would turn 32u8 into 328.
-        shadow digits: str = ""
-        shadow i: int = 0
-        shadow radix: int = 10
-        if node.text.len() > 2 && node.text.byte_at(0) == 48u8 && (node.text.byte_at(1) == 120u8 || node.text.byte_at(1) == 88u8) {
-            radix = 16
-            digits = "0x"
-            i = 2
-        } else { if node.text.len() > 2 && node.text.byte_at(0) == 48u8 && (node.text.byte_at(1) == 98u8 || node.text.byte_at(1) == 66u8) {
-            radix = 2
-            digits = "0b"
-            i = 2
-        } }
-        while i < node.text.len() {
-            atom b: int = cast(node.text.byte_at(i), int)
-            shadow keep: int = 0
-            if radix == 10 && b >= 48 && b <= 57 { keep = 1 }
-            if radix == 2 && (b == 48 || b == 49) { keep = 1 }
-            if radix == 16 && ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { keep = 1 }
-            if b == 95 {
-                i += 1
-                continue
-            }
-            if keep == 0 { break }
-            digits = f"{digits}{node.text.slice(i, i + 1)}"
-            i += 1
-        }
-        if digits == "" || digits == "0x" || digits == "0b" { return "0" }
-        return digits
+        return xil_int_literal(node.text)
     }
     if node.kind == ND_FLOAT {
         return xil_float_literal(node.text)
@@ -1135,6 +1140,13 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         // A declared pulse used as a closure value.
         atom pulse_ty: str = xil_pulse_value_type(ctx, node.text)
         if pulse_ty != "" {
+            if xil_sig_is_extern(ctx, node.text) {
+                // XP2069 in type checking; loud here too, so
+                // an extern pulse never becomes a closure
+                // value with the wrong ABI.
+                ctx.error = f"extern pulse {node.text} as a closure value"
+                return "0"
+            }
             if node.text == "main" {
                 ctx.error = "pulse main as a closure value"
                 return "0"
@@ -1221,8 +1233,17 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
                 shadow ai: int = 0
                 while ai < args.len() {
                     if ai > 0 { joined = f"{joined}, " }
-                    joined = f"{joined}{args.get(ai)}"
+                    shadow one: str = args.get(ai)
+                    if xil_sig_is_extern(ctx, path) && ai < params.len() {
+                        one = xil_extern_arg(params.get(ai), one)
+                    }
+                    joined = f"{joined}{one}"
                     ai += 1
+                }
+                if xil_sig_is_extern(ctx, path) {
+                    shadow call: str = f"::{xil_extern_cpp_name(path)}({joined})"
+                    if xil_sig_ret(ctx, path) == "str" { return f"std::string({call})" }
+                    return call
                 }
                 return f"::{xil_cpp_name(path)}({joined})"
             }
@@ -1329,6 +1350,11 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             arg_nodes.push(arg)
             arg = nodes.get(arg).c
         }
+        // An extern call adapts its arguments and result
+        // to the C ABI (extern.xh): str crosses as
+        // const char*, a pulse() -> int closure as a task
+        // box, a str return wraps back into std::string.
+        atom is_extern: bool = xil_sig_is_extern(ctx, nodes.get(node.a).text)
         shadow temps: str = ""
         shadow joined: str = ""
         shadow i: int = 0
@@ -1339,19 +1365,29 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             if str_starts_with(want, "mut_ref ") && i < arg_nodes.len() && !xil_is_place(nodes, arg_nodes.get(i)) {
                 temps = f"{temps}auto _xp_tmp{i} = {args.get(i)}; "
                 joined = f"{joined}_xp_tmp{i}"
+            } else { if is_extern {
+                joined = f"{joined}{xil_extern_arg(want, args.get(i))}"
             } else {
                 joined = f"{joined}{args.get(i)}"
-            }
+            } }
             i += 1
         }
+        shadow callee_name: str = xil_cpp_name(nodes.get(node.a).text)
+        if is_extern { callee_name = xil_extern_cpp_name(nodes.get(node.a).text) }
         if temps != "" {
             atom ret: str = xil_sig_ret(ctx, nodes.get(node.a).text)
             if ret == "void" || ret == "" {
-                return "([&]() { " + f"{temps}::{xil_cpp_name(nodes.get(node.a).text)}({joined}); " + "}())"
+                return "([&]() { " + f"{temps}::{callee_name}({joined}); " + "}())"
             }
-            return f"([&]() -> {xil_cpp_type(ret)} " + "{ " + f"{temps}return ::{xil_cpp_name(nodes.get(node.a).text)}({joined}); " + "}())"
+            if is_extern && ret == "str" {
+                return "([&]() -> std::string { " + f"{temps}return std::string(::{callee_name}({joined})); " + "}())"
+            }
+            return f"([&]() -> {xil_cpp_type(ret)} " + "{ " + f"{temps}return ::{callee_name}({joined}); " + "}())"
         }
-        return f"::{xil_cpp_name(nodes.get(node.a).text)}({joined})"
+        if is_extern && xil_sig_ret(ctx, nodes.get(node.a).text) == "str" {
+            return f"std::string(::{callee_name}({joined}))"
+        }
+        return f"::{callee_name}({joined})"
     }
     ctx.error = f"expression kind {ast_kind_name(node.kind)}"
     return "0"
@@ -1938,9 +1974,11 @@ pulse xil_container_preamble() -> str {
 
 // The libm pulses library/math declares extern "C": the
 // platform C library provides them, exactly as stage 0
-// links them, so emission is the declaration alone. The
-// xprt_* runtime signatures stay loud by name until the
-// runtime archive is part of this backend's link.
+// links them. They emit through the extern path
+// (extern.xh) like every declared-only extern pulse;
+// this name table only keeps a plain declared-only libm
+// signature (no extern mark) emitting its declaration,
+// as it did before extern emission existed.
 pulse xil_is_libm_pulse(name: str) -> bool {
     if name == "sqrt" || name == "cbrt" || name == "pow" { return true }
     if name == "exp" || name == "exp2" || name == "log" { return true }
@@ -1969,11 +2007,30 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
                 result.error = f"generic pulse {node.text}"
                 return result
             }
-            if node.b < 0 && !xil_is_libm_pulse(node.text) {
-                result.error = f"declared-only/extern pulse {node.text}"
+            if node.b < 0 && !ast_is_extern_pulse(node) && !xil_is_libm_pulse(node.text) {
+                // A plain declared-only pulse (the ai/solver
+                // surface) has no implementation to link:
+                // loud by name, never a stub.
+                result.error = f"declared-only pulse {node.text}"
                 return result
             }
             ctx.sig_names.push(node.text)
+            if ast_is_extern_pulse(node) {
+                ctx.sig_extern.push(1)
+                if str_starts_with(xil_extern_symbol(node.text), "xprt_") {
+                    ctx.needs_runtime = 1
+                }
+                shadow eparam: int = node.a
+                while eparam >= 0 {
+                    if xil_is_c_callback_type(nodes.get(eparam).aux) {
+                        ctx.needs_task_box = 1
+                        ctx.needs_runtime = 1
+                    }
+                    eparam = nodes.get(eparam).c
+                }
+            } else {
+                ctx.sig_extern.push(0)
+            }
             shadow ret: str = node.aux
             if ret == "" { ret = "void" }
             if node.text == "main" { ret = "int" }
@@ -2026,7 +2083,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
         }
         item = top.c
     }
-    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cmath>\n#include <cstdlib>\n#include <functional>\n#include <iostream>\n#include <limits>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
+    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cmath>\n#include <cstdint>\n#include <cstdlib>\n#include <functional>\n#include <iostream>\n#include <limits>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
     code = f"{code}{xil_container_preamble()}"
     code = f"{code}template <class T> struct xp_try_return " + "{ T value; };\n\n"
     code = f"{code}[[noreturn]] static void xp_panic(const std::string& msg) " + "{ std::cerr << \"panic: \" << msg << std::endl; std::exit(101); }\n\n"
@@ -2042,6 +2099,16 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     code = f"{code}static std::string xp_str(unsigned int v) " + "{ return std::to_string(v); }\n"
     code = f"{code}static std::string xp_str(double v) " + "{ std::ostringstream os; os << v; return os.str(); }\n"
     code = f"{code}{xil_cast_preamble()}"
+    if ctx.needs_task_box == 1 {
+        code = f"{code}{xil_task_box_preamble()}"
+    }
+    if ctx.needs_runtime == 1 {
+        // The runtime entry contract: main hands the
+        // process arguments to xprt_args_init before any
+        // user code runs (extern.xh). Declared here, not
+        // via xprt.h, as stage 0 declares it.
+        code = f"{code}extern \"C\" void xprt_args_init(int _xp_entry_argc, char** _xp_entry_argv);\n\n"
+    }
     // Forward-declare every forge/enum, then pulse signatures
     // (a signature may name a forge/enum by value before its
     // definition), then the type definitions in dependency
@@ -2078,7 +2145,13 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     item = nodes.get(module).a
     while item >= 0 {
         atom node = nodes.get(item)
-        if node.kind == ND_PULSE && (node.b >= 0 || xil_is_libm_pulse(node.text)) {
+        if node.kind == ND_PULSE && ast_is_extern_pulse(node) {
+            code = f"{code}{xil_extern_decl(ctx, nodes, item)}"
+            if ctx.error != "" {
+                result.error = ctx.error
+                return result
+            }
+        } else { if node.kind == ND_PULSE && (node.b >= 0 || xil_is_libm_pulse(node.text)) {
             shadow name: str = xil_cpp_name(node.text)
             if node.text == "main" { name = "xp_main" }
             code = f"{code}{xil_pulse_signature(ctx, nodes, item, name)};\n"
@@ -2086,7 +2159,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
                 result.error = ctx.error
                 return result
             }
-        }
+        } }
         item = node.c
     }
     code = f"{code}\n"
@@ -2129,7 +2202,12 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
             return result
         }
     }
-    code = f"{code}int main() " + "{\n"
+    if ctx.needs_runtime == 1 {
+        code = f"{code}int main(int _xp_entry_argc, char** _xp_entry_argv) " + "{\n"
+        code = f"{code}    xprt_args_init(_xp_entry_argc, _xp_entry_argv);\n"
+    } else {
+        code = f"{code}int main() " + "{\n"
+    }
     if has_implicit == 1 { code = f"{code}    xp_implicit_main();\n" }
     if has_main == 1 {
         code = f"{code}    return (int)xp_main();\n"

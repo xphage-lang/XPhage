@@ -13,6 +13,9 @@ pulse resolve_is_builtin(name: str) -> bool {
     if name == "u32" || name == "u64" || name == "i8" || name == "i16" { return true }
     if name == "i32" || name == "i64" || name == "f32" || name == "f64" { return true }
     if name == "usize" || name == "isize" { return true }
+    // A raw-pointer type naming itself in cast position:
+    // cast(x, *mut void) carries the type as an ident.
+    if name.len() > 0 && name.byte_at(0) == 42u8 { return true }
     return false
 }
 

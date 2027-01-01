@@ -17,7 +17,9 @@
 // try-shape checking.
 // v4: XP2056 char cast rules, deep elif chains reaching
 // borrowck, exponent/underscore/float-suffix literals.
-atom INCREMENTAL_VERSION: int = 4
+// v5: XP2069/XP2076/XP2077 extern-signature diagnostics,
+// FFI contract and raw-pointer type grammar.
+atom INCREMENTAL_VERSION: int = 5
 
 forge IncrementalRecord {
     key: str = ""

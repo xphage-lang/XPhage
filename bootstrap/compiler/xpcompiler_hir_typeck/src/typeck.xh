@@ -434,6 +434,9 @@ pulse typeck_module_with_libs(nodes: ref Vec<Node>, module: int, lib_names: ref 
         i += 1
     }
     defs_collect(nodes, module, ctx.db)
+    // Extern signatures: XP2076/XP2077 at the declaration
+    // (extern.xh), linked xprt_* signatures included.
+    tc_check_extern_decls(ctx, nodes, module, diags)
     trait_validate_impls(ctx.db, nodes, ctx.lib_names, diags)
     // Bounds written on declarations name real nexuses.
     shadow item: int = nodes.get(module).a
