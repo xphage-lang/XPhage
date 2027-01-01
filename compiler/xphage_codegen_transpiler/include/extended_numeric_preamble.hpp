@@ -40,7 +40,8 @@ static const char* xp_extended_numeric_preamble() {
 #include <limits>
 #include <type_traits>
 #include <utility>
-#include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <climits>
 
 class _xp_bigint {
@@ -461,9 +462,18 @@ public:
         if (v != v || v == std::numeric_limits<double>::infinity() ||
             v == -std::numeric_limits<double>::infinity())
             panic("decimal: cannot convert a non-finite float");
+        // Shortest round-trip text via %g precision search.
+        // std::to_chars(double) would do this directly, but it
+        // is missing from older standard libraries this
+        // preamble must compile against (DragonFly's base
+        // libstdc++ 8 has only the integer overload, and this
+        // preamble is emitted into every program).
         char buf[64];
-        auto res = std::to_chars(buf, buf + sizeof buf, v);
-        *this = parse(std::string(buf, res.ptr));
+        for (int prec = 1; prec <= 17; prec++) {
+            std::snprintf(buf, sizeof buf, "%.*g", prec, v);
+            if (std::strtod(buf, nullptr) == v) break;
+        }
+        *this = parse(std::string(buf));
     }
     explicit _xp_decimal(const std::string& s) { *this = parse(s); }
     static _xp_decimal parse(const std::string& s) {

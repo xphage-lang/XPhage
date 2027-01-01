@@ -427,21 +427,32 @@ inline bool extended_numeric_backend_guard(const Program& prog,
 }
 
 // Generated-C++ compile+link command, shared by every backend
-// path (single-file, XIL, multi-file). Windows: g++ (MSYS2 /
-// gcc-compat clang wrapper) and an .exe output name; POSIX:
-// c++ and the output path as given. -w: warnings about
+// path (single-file, XIL, multi-file). The C++ compiler is
+// $CXX when set (the make convention), else g++ on Windows
+// (MSYS2 / gcc-compat clang wrapper) and c++ on POSIX. $CXX
+// matters where the default c++ is not the toolchain the
+// runtime was built with -- DragonFly's base c++ is GCC 8
+// while the port compiler is g++13, and generated code
+// needs the newer standard library. -w: warnings about
 // generated code the user did not write (parentheses-equality,
 // unused insert().second, integer overflow in wrap tests,
 // C-linkage forge returns on clang/FreeBSD) are noise; the
 // compiler's own diagnostics are the user-facing ones.
 inline std::string cxx_link_cmd(const std::string& cpp_out,
                                 const CompileConfig& cfg) {
+    const char* env_cxx = std::getenv("CXX");
+    std::string cxx = (env_cxx && *env_cxx) ? env_cxx :
+#ifdef _WIN32
+                      "g++";
+#else
+                      "c++";
+#endif
     std::string cc;
 #ifdef _WIN32
-    cc = "g++ \"" + cpp_out + "\" -o \"" + exe_path(cfg.output_path)
+    cc = cxx + " \"" + cpp_out + "\" -o \"" + exe_path(cfg.output_path)
        + "\" -std=c++17 -fwrapv -w -pthread";
 #else
-    cc = "c++ \"" + cpp_out + "\" -o \"" + cfg.output_path
+    cc = cxx + " \"" + cpp_out + "\" -o \"" + cfg.output_path
        + "\" -std=c++17 -fwrapv -w -pthread" XP_FS_LINK_LIB;
 #endif
     if (cfg.optimize) cc += " -O3";
