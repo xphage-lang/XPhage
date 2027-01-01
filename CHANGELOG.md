@@ -25,6 +25,21 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- `--message-format=json` (rustc-style): one JSON object per
+  diagnostic on stderr with message, code, level, primary and
+  secondary spans, help children and the rendered text, for
+  agents/IDEs; plain lexer/parser/IO errors are wrapped in the
+  same shape with a null code. `--message-format=human` is the
+  default and unchanged.
+- Backend-parity gate (XP2080, with `--explain`): constructs a
+  backend cannot honour now fail loudly instead of silently
+  changing meaning — `vortex`/`catch` and `quantum` are
+  transpiler-only (XIL/Lysogen previously dropped the catch
+  block and ran quantum inline; LLVM ran quantum inline), and
+  `yield` is rejected on every backend until generator
+  lowering lands instead of emitting `co_yield` into a
+  non-coroutine. Regression: `tests/tools/check_parity_json.py`.
+
 - Formal core: new `AnalyserFfi` Lean layer
   mechanizing the FFI contract decision surface
   (XP3017/XP3018): a contract-less extern warns

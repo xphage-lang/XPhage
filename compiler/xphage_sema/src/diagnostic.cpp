@@ -478,6 +478,18 @@ const Explanation kExplanations[] = {
      "    shadow failed = false\n"
      "    vortex { work() } finally { failed = check() }\n"
      "    if failed { return 1 }"},
+    {"XP2080", "construct not supported by this backend",
+     "The construct is real XPhage, but the selected backend "
+     "cannot honour its meaning yet, so compilation stops here "
+     "instead of silently changing what the program does:\n\n"
+     "    yield x              // generators: no backend yet\n"
+     "    quantum { work() }   // transpiler backend only\n"
+     "    vortex { work() } catch (e) { recover() }\n"
+     "                         // transpiler backend only\n\n"
+     "Use --backend=transpiler for quantum/catch, the `task` "
+     "stdlib module for OS threads on every backend, and a Vec "
+     "or callback instead of yield. `finally` without catch "
+     "works on every backend."},
     {"XP2100", "declarative .xui lowering error",
      "A declarative .xui screen (fusion Name { ... }) is lowered\n"
      "by the compiler to Fusion builder-API calls. XP2100 covers\n"
@@ -782,6 +794,75 @@ std::vector<std::string> explainable_codes() {
     std::vector<std::string> codes;
     for (const auto& e : kExplanations) codes.emplace_back(e.code);
     return codes;
+}
+
+
+namespace {
+std::string json_escape_str(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    const char* hex = "0123456789abcdef";
+                    out += "\\u00"; out += hex[c >> 4]; out += hex[c & 15];
+                } else out += (char)c;
+        }
+    }
+    return out;
+}
+std::string span_json(const Span& sp, bool primary,
+                      const std::string& label, uint32_t underline) {
+    uint32_t line = sp.line ? sp.line : 1;
+    uint32_t col = sp.col ? sp.col : 1;
+    uint32_t end_line = sp.last_line() ? sp.last_line() : line;
+    uint32_t end_col = sp.end_col ? sp.end_col
+                       : col + (underline ? underline : 1);
+    return "{\"file_name\":\"" + json_escape_str(sp.file) +
+        "\",\"line_start\":" + std::to_string(line) +
+        ",\"line_end\":" + std::to_string(end_line) +
+        ",\"column_start\":" + std::to_string(col) +
+        ",\"column_end\":" + std::to_string(end_col) +
+        ",\"is_primary\":" + (primary ? "true" : "false") +
+        ",\"label\":" + (label.empty() ? std::string("null")
+                          : "\"" + json_escape_str(label) + "\"") + "}";
+}
+} // namespace
+
+std::string diagnostic_to_json(const Diagnostic& d) {
+    std::string out = "{\"message\":\"" + json_escape_str(d.message) +
+        "\",\"code\":" + (d.code.empty() ? std::string("null")
+            : "{\"code\":\"" + json_escape_str(d.code) +
+              "\",\"explanation\":null}") +
+        ",\"level\":\"" + severity_str(d.severity) + "\",\"spans\":[" +
+        span_json(d.span, true, "", d.underline_len);
+    if (d.has_secondary)
+        out += "," + span_json(d.secondary_span, false,
+                               d.secondary_label, 1);
+    out += "],\"children\":[";
+    bool first = true;
+    if (d.help) {
+        out += "{\"message\":\"" + json_escape_str(*d.help) +
+               "\",\"code\":null,\"level\":\"help\",\"spans\":[],"
+               "\"children\":[],\"rendered\":null}";
+        first = false;
+    }
+    if (d.suggested_replacement) {
+        if (!first) out += ",";
+        out += "{\"message\":\"suggested replacement: " +
+               json_escape_str(*d.suggested_replacement) +
+               "\",\"code\":null,\"level\":\"help\",\"spans\":[],"
+               "\"children\":[],\"rendered\":null}";
+    }
+    out += "],\"rendered\":\"" +
+        json_escape_str(format_diagnostic(d, read_diag_source(d), false)) +
+        "\"}";
+    return out;
 }
 
 } // namespace xphage::diag

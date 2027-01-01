@@ -6,6 +6,7 @@
 // ============================================================
 #include "xphage/ast.hpp"
 #include "zone.hpp"
+#include "diagnostic.hpp"
 #include <string>
 #include <vector>
 #include <cctype>
@@ -28,6 +29,7 @@ struct CompileConfig {
     bool        optimize      = false;
     bool        verbose       = false;
     bool        emit_warnings = true;
+    bool        message_format_json = false; // --message-format=json
     bool        allocation_report = false; // print Lysogen Phase 2 report, no codegen
     bool        unsafe_report = false;     // print Lysogen Phase 4 unsafe-surface report, no codegen
     bool        layout_report = false;     // print Lysogen Phase 5 layout report, no codegen
@@ -57,6 +59,10 @@ struct CompileResult {
     std::string              output_path;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
+    // Structured form of the sema/pass diagnostics above, for
+    // --message-format=json (errors/warnings keep the rendered
+    // text for the human format).
+    std::vector<xphage::diag::Diagnostic> diagnostics;
     double                   elapsed_ms = 0.0;
 };
 

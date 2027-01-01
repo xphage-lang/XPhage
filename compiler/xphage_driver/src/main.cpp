@@ -116,6 +116,7 @@ R"(Usage:
                          --export=<pulse> exports a pulse to the
                          host, e.g. for a browser shell)
   )" << prog << R"( --explain XP3001             Explain a diagnostic code
+  )" << prog << R"( --message-format=json|human  Diagnostic format (default human; json = one JSON object per diagnostic on stderr, rustc-style)
   )" << prog << R"( --allocation-report <files...>  Lysogen escape-class report
   )" << prog << R"( --no-auto-capsule            Disable automatic loop-body arena placement
   )" << prog << R"( --unsafe-report <files...>    Lysogen trust-zone unsafe-surface report
@@ -410,6 +411,16 @@ int main(int argc, char* argv[]) {
         if (a == "-v" || a == "--verbose") { cfg.verbose  = true; continue; }
         if (a == "-O" || a == "-O3")       { cfg.optimize = true; continue; }
         if (a == "--emit=cpp")  { cfg.emit = EmitKind::Transpiled; continue; }
+        if (a.rfind("--message-format=", 0) == 0) {
+            std::string mf = a.substr(17);
+            if (mf == "json") cfg.message_format_json = true;
+            else if (mf == "human") cfg.message_format_json = false;
+            else {
+                std::cerr << "\033[1;31m[error]\033[0m --message-format expects json or human, got: " << mf << "\n";
+                return 1;
+            }
+            continue;
+        }
         if (a == "--allocation-report") { cfg.allocation_report = true; continue; }
         if (a == "--no-auto-capsule") { cfg.auto_capsule = false; continue; }
         if (a == "--unsafe-report") { cfg.unsafe_report = true; continue; }
@@ -515,6 +526,36 @@ int main(int argc, char* argv[]) {
         res = compile_multi(sources, cfg);
     }
 
+    if (cfg.message_format_json) {
+        for (auto& d : res.diagnostics)
+            std::cerr << xphage::diag::diagnostic_to_json(d) << "\n";
+        // Plain (non-structured) errors/warnings — lexer/parser,
+        // IO, link failures — still reach JSON consumers, wrapped
+        // in the same object shape with a null code. Formatted
+        // diagnostics start with an ANSI escape and are already
+        // emitted above in structured form.
+        auto plain_json = [](const std::string& msg,
+                             const char* level) {
+            std::string esc;
+            for (unsigned char c : msg) {
+                if (c == '"' || c == '\\') { esc += '\\'; esc += (char)c; }
+                else if (c == '\n') esc += "\\n";
+                else if (c >= 0x20) esc += (char)c;
+            }
+            return std::string("{\"message\":\"") + esc +
+                   "\",\"code\":null,\"level\":\"" + level +
+                   "\",\"spans\":[],\"children\":[],\"rendered\":null}";
+        };
+        for (auto& w : res.warnings)
+            if (w.rfind("\033[", 0) != 0)
+                std::cerr << plain_json(w, "warning") << "\n";
+        if (!res.success) {
+            for (auto& e : res.errors)
+                if (e.rfind("\033[", 0) != 0)
+                    std::cerr << plain_json(e, "error") << "\n";
+            return 1;
+        }
+    } else {
     // Warnings first, even on failure: a trust-zone or sema
     // warning must not vanish because a later stage failed.
     for (auto& w : res.warnings) {
@@ -542,6 +583,7 @@ int main(int argc, char* argv[]) {
             }
         }
         return 1;
+    }
     }
 
     if (build_only || cfg.unsafe_report || cfg.allocation_report || cfg.layout_report || cfg.emit != EmitKind::Binary) {

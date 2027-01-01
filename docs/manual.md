@@ -1045,7 +1045,7 @@ declarative `.xui` screens natively: a `fusion Name { ... }` block
 with `Scaffold` slots, `Orbit`/`OrbitH`/`Signal`/`Mesh` layout,
 `Vision`/`Trigger`/`Input`/`Toggle`/`Slider`/`Image`/`Spacer`/
 `Divider`, `weave()` modifier chains, `atom` styles and
-`flux` + `emit`/`absorb` compiles directly to Fusion engine
+`flux` + `emit`/`absorb` compiles directly to PhageUI engine
 builder-API calls on every backend, and the compiler's dependency
 observer re-renders exactly the flux-bound `Vision` nodes whose
 flux changed — no hand-written update pulse.
@@ -1066,7 +1066,7 @@ lowers to the real engine divider. Vocabulary the lowering
 cannot express yet is a hard `XP2100` error naming the
 construct, never a silent approximation. XPM builds full `.xui`
 apps (`xpm new --template=fusion`, then `xpm run`) against the
-`fusion-ui` package. There is no Fusion release yet: it ships
+`phageui` package. There is no PhageUI release yet: it ships
 when a stable version builds real Android and web apps.
 
 ---
@@ -1085,6 +1085,7 @@ xphage --backend=llvm <file>   Compile + run via the LLVM backend
 xphage --backend=xil  <file>   Compile + run via the XIL backend
 xphage --backend=lysogen <file>  Lysogen (x86_64/AArch64 ELF, no LLVM/C++)
 xphage --explain XP3001        Long-form diagnostic explanation
+xphage --message-format=json <file>  One JSON object per diagnostic (stderr)
 xphage --allocation-report <file>  Lysogen escape-class report
 xphage --unsafe-report <file>  Lysogen trust-zone unsafe-surface report
 xphage --layout-report <file>  Lysogen layout + check-elimination report
@@ -1114,7 +1115,7 @@ Implemented and golden-tested on every change:
 | Lysogen | AST → XPIR → XCU object → native binary (no LLVM, no C++; own linker for x86_64 Linux glibc/musl and AArch64 Linux glibc/musl, Android, FreeBSD, NetBSD and OpenBSD — macOS/Windows/DragonFly and x86_64 BSD/Android use the system linker driver; unsupported constructs are a hard error naming the construct, never a silent fallback; `tests/native/`) |
 | LLVM | AST → LLVM IR → native binary (build with `make LLVM=1 LLVM_ROOT=<dir>`) |
 
-Roadmap (not implemented): Vulkan/Metal/D3D12/WebGPU Fusion backends and a Vulkan window swapchain, async/await runtime, generic nexuses with
+Roadmap (not implemented): async/await runtime, generic nexuses with
 associated types, dynamic dispatch (`dyn`), NPU/GPU `accelerate`,
 bare-metal/no-std mode, self-hosting. `ai` and `solver` remain
 declared-only. See `docs/STDLIB_ROADMAP.md` for the measured

@@ -32,7 +32,7 @@ not listed here is not part of the working language today.
 | `emit` / `absorb` | `emit "name" {}` / `absorb "name" { ... }` | Event bus (golden-tested in `tests/golden/events/`) |
 | `own` / `ref` / `mut_ref` | `param: mut_ref T` | Ownership qualifiers on parameters |
 | `capsule` | `capsule request { ... }` | Lexical arena region (Lysogen Phase 2) |
-| `vortex` / `finally` | `vortex { ... } finally { ... }` | Cleanup block that runs on every exit path — fallthrough, `return`, `break`, `continue`, `?` — on every backend; the return value is computed before it runs, and a transfer escaping it is XP2079. `panic` exits the process and does not run it. An optional `catch (e) { ... }` may sit between the two blocks, but catch is transpiler-only today (it catches C++ exceptions; the LLVM backend rejects it, XIL/Lysogen do not lower it) |
+| `vortex` / `finally` | `vortex { ... } finally { ... }` | Cleanup block that runs on every exit path — fallthrough, `return`, `break`, `continue`, `?` — on every backend; the return value is computed before it runs, and a transfer escaping it is XP2079. `panic` exits the process and does not run it. An optional `catch (e) { ... }` may sit between the two blocks, but catch is transpiler-only today (it catches C++ exceptions; every other backend rejects it loudly with XP2080 instead of dropping it). `quantum` is likewise transpiler-only (XP2080 elsewhere, never run inline), and `yield` is rejected on every backend (XP2080) until generator lowering lands |
 | `?` | `expr?` | Propagate `Err`/`None` from a `Result`/`Option`-returning pulse |
 | `\|>` | `x \|> f \|> g` | Pipeline: `g(f(x))` |
 | lambda | `\|x: int\| x * 2`, `\|\| -> int { ... }` | Closure value of type `pulse(int) -> int`; captures by value (snapshot; mutated captured `shadow` persists inside the closure, shared between copies) |
@@ -61,7 +61,7 @@ general registry variable; neither is accurate.)
 
 ## Standard library imports
 
-The only import form is `~link "<module>"` with one of the thirteen module
+The only import form is `~link "<module>"` with one of the 31 module
 names. There are no path-style imports: `~link io/file`, `~link core/types`,
 `~link net/http` and similar do not exist and never did in the working
 compiler.
@@ -78,6 +78,23 @@ compiler.
 ~link "crypt"        // hashing/HMAC/AES-GCM/RSA/Ed25519/X25519/random/UUID/encoding (XPhage source over runtime-loaded OpenSSL)
 ~link "task"         // OS-thread tasks/channels/atomic/mutex (XPhage source; threads, not async/await)
 ~link "gfx"          // window + 2D/GL drawing, Vulkan enumeration/compute/offscreen rendering with custom SPIR-V shaders (XPhage source over runtime-loaded SDL2/OpenGL/Vulkan; no window swapchain yet)
+~link "agent"        // capability-scoped tools, budgets, traces
+~link "algo"         // graph/search algorithms
+~link "bytes"        // byte buffers, LEB128, CRC32/FNV
+~link "clock"        // monotonic/wall clock helpers
+~link "csv"          // CSV parse/serialize
+~link "datetime"     // date/time arithmetic
+~link "diagnostics"  // structured diagnostic values
+~link "ffi"          // stored-callback lifetime guards
+~link "filelock"     // advisory file locking
+~link "glob"         // glob matching
+~link "mmap"         // memory-mapped files
+~link "proptest"     // property-based testing with shrinking
+~link "regex"        // regular expressions
+~link "semver"       // semantic-version parsing/comparison
+~link "signal"       // OS signal handling
+~link "toml"         // TOML parse/serialize
+~link "world"        // World<T>/Handle<T> slot tables
 ~link "ai"           // DECLARED ONLY — no implementation yet (XP2072)
 ~link "solver"       // DECLARED ONLY — placeholder
 ```

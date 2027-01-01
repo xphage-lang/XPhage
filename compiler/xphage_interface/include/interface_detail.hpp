@@ -87,22 +87,89 @@
 namespace xphage::interface {
 namespace detail {
 
+
+// Records one structured diagnostic: rendered text into
+// errors/warnings (human format) and the Diagnostic itself into
+// res.diagnostics (JSON format). Returns true for an error.
+inline bool record_diagnostic(const xphage::diag::Diagnostic& d,
+                              CompileResult& res, bool emit_warnings) {
+    std::string formatted = xphage::diag::format_diagnostic(
+        d, xphage::diag::read_diag_source(d), true);
+    if (d.severity == xphage::diag::Severity::Error) {
+        res.errors.push_back(formatted);
+        res.diagnostics.push_back(d);
+        return true;
+    }
+    if (emit_warnings) {
+        res.warnings.push_back(formatted);
+        res.diagnostics.push_back(d);
+    }
+    return false;
+}
+
+// Backend-parity gate: constructs a backend cannot honour must
+// fail loudly here, never silently change meaning (catch dropped
+// by IR lowering, quantum run inline, yield emitted as co_yield
+// into a non-coroutine). Returns false when compilation stops.
+inline bool check_backend_parity(const Program& prog,
+                                 const CompileConfig& cfg,
+                                 CompileResult& res) {
+    if (cfg.emit == EmitKind::AST) return true;
+    bool ok = true;
+    std::function<void(const ASTNodePtr&)> walk =
+        [&](const ASTNodePtr& n) {
+            if (!n) return;
+            auto reject = [&](const std::string& what,
+                              const std::string& hint) {
+                xphage::diag::Diagnostic d;
+                d.code = "XP2080";
+                d.severity = xphage::diag::Severity::Error;
+                d.message = what;
+                d.span = n->span;
+                d.help = hint;
+                record_diagnostic(d, res, true);
+                ok = false;
+            };
+            if (n->kind == NodeKind::YieldStmt)
+                reject("`yield` is not supported yet: generator "
+                       "lowering is not implemented on any backend",
+                       "collect values into a Vec and return it, or "
+                       "use a closure/callback");
+            if (n->kind == NodeKind::QuantumStmt &&
+                cfg.backend != Backend::Transpiler)
+                reject("`quantum` is only supported by the "
+                       "transpiler backend today; other backends "
+                       "would run the block inline instead of on "
+                       "a thread",
+                       "use --backend=transpiler, or the `task` "
+                       "stdlib module for OS threads");
+            if (n->kind == NodeKind::VortexStmt &&
+                cfg.backend != Backend::Transpiler) {
+                for (size_t i = 1; i < n->children.size(); i++) {
+                    auto& c = n->children[i];
+                    if (c && c->kind != NodeKind::FinallyStmt)
+                        reject("`vortex` with a `catch` block is "
+                               "only supported by the transpiler "
+                               "backend today",
+                               "use --backend=transpiler, or drop "
+                               "the catch block (`finally` works "
+                               "on every backend)");
+                }
+            }
+            for (auto& c : n->children) walk(c);
+        };
+    for (auto& n : prog) walk(n);
+    return ok;
+}
+
 // Renders diagnostics produced by a pass that runs after semantic analysis
 // (the numeric typer) exactly like the analyzer's own: source line + caret.
 // Returns true when any of them is an error.
 inline bool report_pass_diagnostics(const std::vector<xphage::diag::Diagnostic>& diags,
                                     CompileResult& res, bool emit_warnings) {
     bool any_error = false;
-    for (auto& d : diags) {
-        // Best-effort snippet lines (primary first/last,
-        // secondary first/last) read from the files the
-        // diagnostic's own spans name — a secondary span
-        // may live in a different file than the primary.
-        std::string formatted = xphage::diag::format_diagnostic(
-            d, xphage::diag::read_diag_source(d), true);
-        if (d.severity == xphage::diag::Severity::Error) { res.errors.push_back(formatted); any_error = true; }
-        else if (emit_warnings) res.warnings.push_back(formatted);
-    }
+    for (auto& d : diags)
+        if (record_diagnostic(d, res, emit_warnings)) any_error = true;
     return any_error;
 }
 

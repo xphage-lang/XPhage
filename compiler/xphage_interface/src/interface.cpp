@@ -86,20 +86,10 @@ CompileResult compile(const CompileConfig& cfg) {
         xphage::sema::SemanticAnalyzer analyzer(src);
         auto analysis = analyzer.analyze(ast);
         region_summaries = analysis.region_summaries;
-        for (auto& d : analysis.diagnostics) {
-            // Best-effort snippet lines (primary first/last,
-            // secondary first/last) read from the files the
-            // diagnostic's own spans name — a secondary span
-            // may live in a different file than the primary.
-            std::string formatted = xphage::diag::format_diagnostic(
-                d, xphage::diag::read_diag_source(d), true);
-            if (d.severity == xphage::diag::Severity::Error) {
-                res.errors.push_back(formatted);
-            } else if (cfg.emit_warnings) {
-                res.warnings.push_back(formatted);
-            }
-        }
+        for (auto& d : analysis.diagnostics)
+            record_diagnostic(d, res, cfg.emit_warnings);
         if (!analysis.ok) return res;
+        if (!check_backend_parity(ast, cfg, res)) return res;
         if (cfg.allocation_report) {
             std::cout << analysis.allocation_report << auto_capsule_report(ast, region_summaries);
             res.success = true;

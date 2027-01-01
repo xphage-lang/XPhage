@@ -415,9 +415,9 @@ The `crypt` module is implemented: SHA-256/512, HMAC-SHA256, AES-256-GCM, RSA (O
 
 ---
 
-## PhageUI — Roadmap
+## PhageUI
 
-PhageUI is XPhage's planned native cross-platform GPU rendering framework — the centrepiece of the roadmap. **The `.xui` layer is real in the compiler today** (layer classification, validation, `split`, sibling discovery, and compiler-native lowering of declarative `fusion` screens to the Fusion engine builder API, with a flux dependency observer re-rendering bound `Vision` text on flux change); the full GPU framework behind it is still future work. The API below is the **target design**; the declarative subset (`fusion`/`Orbit`/`Vision`/`Trigger`/`flux`/`emit`/`absorb`, weave chains) compiles today when the Fusion engine modules are part of the build.
+PhageUI is XPhage's native cross-platform GPU UI framework, developed in its own repository ([xphage-lang/PhageUI](https://github.com/xphage-lang/PhageUI)) with desktop (Linux/macOS/Windows Vulkan), web (WebGPU) and Android backends; its stable release is held until Android and web are fully hardened. **The `.xui` layer is real in the compiler today** (layer classification, validation, `split`, sibling discovery, and compiler-native lowering of declarative `fusion` screens to the PhageUI engine builder API, with a flux dependency observer re-rendering bound `Vision` text on flux change). The declarative subset (`fusion`/`Orbit`/`Vision`/`Trigger`/`flux`/`emit`/`absorb`, weave chains) compiles today when the PhageUI engine modules are part of the build.
 
 **Same `.xui` file → identical pixels everywhere** is the goal:
 
@@ -702,7 +702,7 @@ Version numbers before v0.1.0 were internal stub milestones, never shipped relea
 | Backend / networking | 🟡 **Partial** — TCP/UDP + HTTP/HTTPS client and server (OpenSSL), WebSocket, keep-alive, cookies, readiness-based async IO, one OS-thread task per connection via `task`; no event-loop async/await runtime yet |
 | AI/ML inference | 🔜 Roadmap — `ai` module is declared-only |
 | Desktop GUI app | 🔜 Roadmap — PhageUI |
-| Web app (WASM) | 🟡 **Partial** — `wasm32-wasi` target + Fusion web demo (software rasteriser frames in the browser); WebGPU path is roadmap |
+| Web app (WASM) | 🟡 **Partial** — `wasm32-wasi` target + PhageUI web backend (WebGPU display list in a real browser, software-rasteriser fallback); wasm64 linking waits on an upstream wasi-sdk sysroot |
 | Android / iOS mobile | 🔜 Roadmap — PhageUI |
 | OS kernel / embedded | 🔜 Roadmap — bare metal |
 

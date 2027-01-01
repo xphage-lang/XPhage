@@ -102,6 +102,11 @@ std::string format_diagnostic(const Diagnostic& d,
                                const std::string& source_line = "",
                                bool use_color = true);
 
+// One diagnostic as a single-line JSON object (rustc
+// --message-format=json shape): message, code, level, spans
+// (primary + secondary), children (help), rendered (plain text).
+std::string diagnostic_to_json(const Diagnostic& d);
+
 // The source text a rendering may draw on: the first and last
 // line of the primary span and of the secondary span.  Any
 // field may be empty when that line is unavailable (file not
