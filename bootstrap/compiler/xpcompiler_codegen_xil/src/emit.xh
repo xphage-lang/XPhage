@@ -27,8 +27,17 @@
 // insertion-ordered keys/values/to_vec snapshots, order-
 // independent equality, sorted-key ordering, Map.get's panic
 // contract; float/container keys fail loudly, as stage 0's
-// XP2074 rejects them). Anything else (generic forge/enum/pulse,
-// nexus/impl, closures, ~link, other methods,
+// XP2074 rejects them) and closures (pulse(...) -> ... types
+// as std::function, lambda literals with snapshot captures in
+// a shared heap environment exactly as stage 0's transpiler
+// emits them -- mutated captures persist across calls and are
+// shared between copies, never touching the outer binding;
+// globals/flux stay live; named pulses as values; calls
+// through locals, fields, index/get results and call results
+// with stage 0's empty-closure panic contract; closures in
+// Vec/Map/forge fields/enum payloads, passed and returned).
+// Anything else (generic forge/enum/pulse,
+// nexus/impl, ~link, other methods,
 // tuple/list spawn) fails loudly with
 // the construct named -- never a silent wrong binary.
 // Coverage grows phase by phase toward stage-0 parity; see
@@ -44,8 +53,25 @@ forge XilCtx {
     error: str = ""
     sig_names: Vec<str>
     sig_rets: Vec<str>
+    // Parameter type texts per pulse, newline-joined ("" = none).
+    sig_params: Vec<str>
     // ND_FORGE / ND_ENUM declaration node indices, source order.
     type_decls: Vec<int>
+    // Top-level `flux` names: live inside closures, not captures.
+    flux_names: Vec<str>
+    // Expected type for the expression being emitted ("" = none);
+    // a lambda literal reads its parameter/return types from it.
+    expected: str = ""
+    // Return type of the pulse/closure body being emitted.
+    ret_ty: str = "void"
+    // Closure-body scope stack: parameter/capture/local types,
+    // and capture renames (name -> env slot expression; an
+    // identity entry shadows an outer rename). Looked up from
+    // the top, truncated on scope exit.
+    scope_names: Vec<str>
+    scope_tys: Vec<str>
+    rename_names: Vec<str>
+    rename_exprs: Vec<str>
 }
 
 // Element type of a Vec<T> type text ("" when not a Vec).
@@ -80,6 +106,63 @@ pulse xil_set_elem(ty: str) -> str {
     return ""
 }
 
+// Closure type text: "pulse(A, B) -> R" (return defaults void).
+pulse xil_is_closure_type(ty: str) -> bool {
+    atom bare: str = xil_bare_type(str_trim(ty))
+    return str_starts_with(bare, "pulse(") || str_starts_with(bare, "pulse (")
+}
+
+// Index of the ')' matching the '(' at `open`, -1 if none.
+pulse xil_matching_paren(text: str, open: int) -> int {
+    shadow depth: int = 0
+    shadow i: int = open
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 40 { depth += 1 }
+        if b == 41 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+pulse xil_closure_params(ty: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom bare: str = xil_bare_type(str_trim(ty))
+    atom open: int = str_find(bare, "(")
+    if open < 0 { return out }
+    atom close: int = xil_matching_paren(bare, open)
+    if close < 0 { return out }
+    return xil_split_types(bare.slice(open + 1, close))
+}
+
+pulse xil_closure_ret(ty: str) -> str {
+    atom bare: str = xil_bare_type(str_trim(ty))
+    atom open: int = str_find(bare, "(")
+    if open < 0 { return "void" }
+    atom close: int = xil_matching_paren(bare, open)
+    if close < 0 { return "void" }
+    atom rest: str = str_trim(bare.slice(close + 1, bare.len()))
+    if str_starts_with(rest, "->") {
+        return str_trim(rest.slice(2, rest.len()))
+    }
+    return "void"
+}
+
+// Canonical closure type text from parameter/return texts.
+pulse xil_closure_type_text(params: ref Vec<str>, ret: str) -> str {
+    shadow out: str = "pulse("
+    shadow i: int = 0
+    while i < params.len() {
+        if i > 0 { out = f"{out}, " }
+        out = f"{out}{params.get(i)}"
+        i += 1
+    }
+    return f"{out}) -> {ret}"
+}
+
 pulse xil_cpp_type(ty: str) -> str {
     if ty == "int" { return "long long" }
     if ty == "float" || ty == "double" || ty == "f64" { return "double" }
@@ -104,6 +187,17 @@ pulse xil_cpp_type(ty: str) -> str {
     }
     if str_starts_with(ty, "own ") {
         return xil_cpp_type(ty.slice(4, ty.len()))
+    }
+    if xil_is_closure_type(ty) {
+        atom params: Vec<str> = xil_closure_params(ty)
+        shadow out: str = f"std::function<{xil_cpp_type(xil_closure_ret(ty))}("
+        shadow i: int = 0
+        while i < params.len() {
+            if i > 0 { out = f"{out}, " }
+            out = f"{out}{xil_cpp_type(params.get(i))}"
+            i += 1
+        }
+        return f"{out})>"
     }
     atom elem: str = xil_vec_elem(ty)
     if elem != "" {
@@ -165,6 +259,15 @@ pulse xil_type_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool
     if bare == "u8" || bare == "i8" || bare == "u16" || bare == "i16" { return true }
     if bare == "u32" || bare == "i32" || bare == "u64" || bare == "i64" { return true }
     if bare == "usize" || bare == "isize" { return true }
+    if xil_is_closure_type(bare) {
+        atom params: Vec<str> = xil_closure_params(bare)
+        shadow i: int = 0
+        while i < params.len() {
+            if !xil_type_supported(ctx, nodes, params.get(i)) { return false }
+            i += 1
+        }
+        return xil_type_supported(ctx, nodes, xil_closure_ret(bare))
+    }
     atom elem: str = xil_vec_elem(bare)
     if elem != "" { return xil_type_supported(ctx, nodes, elem) }
     atom kv: Vec<str> = xil_map_args(bare)
@@ -214,8 +317,17 @@ pulse xil_check_type(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, ty: str) -> int 
         ctx.error = f"type {ty}"
         return 0
     }
-    // Recurse through container layers so a bad key nested
-    // inside a Vec/Map/Set value is caught too.
+    // Recurse through container/closure layers so a bad key
+    // nested inside a Vec/Map/Set/closure type is caught too.
+    if xil_is_closure_type(ty) {
+        atom params: Vec<str> = xil_closure_params(ty)
+        shadow i: int = 0
+        while i < params.len() {
+            xil_check_type(ctx, nodes, params.get(i))
+            i += 1
+        }
+        return xil_check_type(ctx, nodes, xil_closure_ret(ty))
+    }
     atom elem: str = xil_vec_elem(ty)
     if elem != "" { return xil_check_type(ctx, nodes, elem) }
     atom kv: Vec<str> = xil_map_args(ty)
@@ -233,8 +345,9 @@ pulse xil_check_type(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, ty: str) -> int 
     return 0
 }
 
-// Split a payload type list ("int,str", "Vec<int>,str") on
-// top-level commas only.
+// Split a payload type list ("int,str", "Vec<int>,str",
+// "pulse(int, int) -> int,str") on top-level commas only:
+// commas inside <...> and (...) belong to the nested type.
 pulse xil_split_types(text: str) -> Vec<str> {
     shadow out: Vec<str> = spawn Vec<str> {}
     if str_trim(text) == "" { return out }
@@ -243,8 +356,10 @@ pulse xil_split_types(text: str) -> Vec<str> {
     shadow i: int = 0
     while i < text.len() {
         atom b: int = cast(text.byte_at(i), int)
-        if b == 60 { depth += 1 }
-        if b == 62 { depth -= 1 }
+        if b == 60 || b == 40 { depth += 1 }
+        // The '>' of a closure return arrow is not a closer.
+        if b == 41 { depth -= 1 }
+        if b == 62 && (i == 0 || cast(text.byte_at(i - 1), int) != 45) { depth -= 1 }
         if b == 44 && depth == 0 {
             out.push(str_trim(text.slice(start, i)))
             start = i + 1
@@ -332,6 +447,8 @@ pulse xil_default(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> str {
     if xil_vec_elem(ty) != "" { return "{}" }
     if xil_map_args(ty).len() == 2 { return "{}" }
     if xil_set_elem(ty) != "" { return "{}" }
+    // An empty closure: calling it is stage 0's named panic.
+    if xil_is_closure_type(ty) { return "{}" }
     atom cpp: str = xil_cpp_type(ty)
     if cpp == "std::string" { return "\"\"" }
     if cpp == "bool" { return "false" }
@@ -349,6 +466,119 @@ pulse xil_sig_ret(ctx: ref XilCtx, name: str) -> str {
     return ""
 }
 
+// Parameter type texts of a declared pulse (empty if unknown).
+pulse xil_sig_params(ctx: ref XilCtx, name: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < ctx.sig_names.len() {
+        if ctx.sig_names.get(i) == name {
+            if i < ctx.sig_params.len() && ctx.sig_params.get(i) != "" {
+                return str_split(ctx.sig_params.get(i), "\n")
+            }
+            return out
+        }
+        i += 1
+    }
+    return out
+}
+
+// Closure type text of a declared pulse used as a value
+// ("" when `name` is not a declared pulse).
+pulse xil_pulse_value_type(ctx: ref XilCtx, name: str) -> str {
+    if xil_sig_ret(ctx, name) == "" { return "" }
+    atom params: Vec<str> = xil_sig_params(ctx, name)
+    return xil_closure_type_text(params, xil_sig_ret(ctx, name))
+}
+
+// Closure-body scope stack lookup (topmost wins; "" if absent).
+pulse xil_scope_type(ctx: ref XilCtx, name: str) -> str {
+    shadow i: int = ctx.scope_names.len() - 1
+    while i >= 0 {
+        if ctx.scope_names.get(i) == name { return ctx.scope_tys.get(i) }
+        i -= 1
+    }
+    return ""
+}
+
+pulse xil_scope_push(ctx: mut_ref XilCtx, name: str, ty: str) -> int {
+    ctx.scope_names.push(name)
+    ctx.scope_tys.push(ty)
+    ctx.rename_names.push(name)
+    ctx.rename_exprs.push(name)
+    return ctx.scope_names.len()
+}
+
+pulse xil_scope_truncate(ctx: mut_ref XilCtx, mark: int) -> int {
+    while ctx.scope_names.len() > mark {
+        ctx.scope_names.pop()
+        ctx.scope_tys.pop()
+        ctx.rename_names.pop()
+        ctx.rename_exprs.pop()
+    }
+    return mark
+}
+
+// Capture rename for `name` (the name itself when not renamed;
+// an identity entry from an inner declaration shadows outer).
+pulse xil_renamed(ctx: ref XilCtx, name: str) -> str {
+    shadow i: int = ctx.rename_names.len() - 1
+    while i >= 0 {
+        if ctx.rename_names.get(i) == name { return ctx.rename_exprs.get(i) }
+        i -= 1
+    }
+    return name
+}
+
+// Whether a type contains a closure anywhere inside (forge
+// fields, enum payloads, container elements): such values
+// have no equality/ordering/printing in stage 0 (XP2064/67).
+pulse xil_type_contains_closure(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str, depth: int) -> bool {
+    if depth > 32 { return false }
+    atom bare: str = xil_bare_type(ty)
+    if xil_is_closure_type(bare) { return true }
+    atom elem: str = xil_vec_elem(bare)
+    if elem != "" { return xil_type_contains_closure(ctx, nodes, elem, depth + 1) }
+    atom kv: Vec<str> = xil_map_args(bare)
+    if kv.len() == 2 {
+        return xil_type_contains_closure(ctx, nodes, kv.get(0), depth + 1) || xil_type_contains_closure(ctx, nodes, kv.get(1), depth + 1)
+    }
+    atom set_elem: str = xil_set_elem(bare)
+    if set_elem != "" { return xil_type_contains_closure(ctx, nodes, set_elem, depth + 1) }
+    atom decl: int = xil_find_type(ctx, nodes, bare)
+    if decl < 0 { return false }
+    shadow item: int = nodes.get(decl).a
+    while item >= 0 {
+        if nodes.get(decl).kind == ND_FORGE {
+            if xil_type_contains_closure(ctx, nodes, nodes.get(item).aux, depth + 1) { return true }
+        } else {
+            atom payload: Vec<str> = xil_split_types(nodes.get(item).aux)
+            shadow pi: int = 0
+            while pi < payload.len() {
+                if xil_type_contains_closure(ctx, nodes, payload.get(pi), depth + 1) { return true }
+                pi += 1
+            }
+        }
+        item = nodes.get(item).c
+    }
+    return false
+}
+
+// Whether `name` is a value binding visible here (closure
+// scope, this pulse's locals, or a top-level binding), as
+// opposed to a pulse/type name.
+pulse xil_is_bound_name(ctx: ref XilCtx, body: ref MirBody, name: str) -> bool {
+    if xil_scope_type(ctx, name) != "" { return true }
+    shadow i: int = 0
+    while i < body.locals.len() {
+        atom local = body.locals.get(i)
+        if local.name == name && (local.owner == ctx.owner || local.owner == "") {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
     if idx < 0 { return "int" }
     atom node = nodes.get(idx)
@@ -357,13 +587,27 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
     if node.kind == ND_STR || node.kind == ND_CHAR { return "str" }
     if node.kind == ND_BOOL { return "bool" }
     if node.kind == ND_IDENT {
+        // Closure-body scope (params, captures, inner locals)
+        // shadows every outer binding of the same name.
+        atom scoped: str = xil_scope_type(ctx, node.text)
+        if scoped != "" { return scoped }
         atom local: str = mir_local_ty(body, ctx.owner, node.text)
         if local != "" { return local }
         atom global_ty: str = mir_local_ty(body, "", node.text)
         if global_ty != "" { return global_ty }
         // Inferred binding (atom v = make(), probe payload,
-        // loop variable): type from its defining statement.
-        return xil_binding_type(ctx, nodes, body, node.text, "")
+        // loop variable): type from its defining statement,
+        // when one exists in this body.
+        if xil_is_bound_name(ctx, body, node.text) {
+            return xil_binding_type(ctx, nodes, body, node.text, "")
+        }
+        // A declared pulse used as a closure value.
+        atom pulse_ty: str = xil_pulse_value_type(ctx, node.text)
+        if pulse_ty != "" { return pulse_ty }
+        return "int"
+    }
+    if node.kind == ND_CLOSURE {
+        return xil_closure_signature(ctx, nodes, body, idx, ctx.expected)
     }
     if node.kind == ND_BINARY {
         if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "&&" || node.text == "||" {
@@ -380,8 +624,22 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
         return xil_expr_type(ctx, nodes, body, node.a)
     }
     if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
+        // A closure-typed local/parameter/global shadows a
+        // pulse of the same name (stage 0's resolution order).
+        if xil_is_bound_name(ctx, body, nodes.get(node.a).text) {
+            atom callee_ty: str = xil_expr_type(ctx, nodes, body, node.a)
+            if xil_is_closure_type(callee_ty) { return xil_closure_ret(callee_ty) }
+            return "int"
+        }
         atom ret: str = xil_sig_ret(ctx, nodes.get(node.a).text)
         if ret != "" { return ret }
+        return "int"
+    }
+    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind != ND_FIELD {
+        // Call through a closure value: index/get/call-result/
+        // immediate lambda callee.
+        atom callee_ty: str = xil_expr_type(ctx, nodes, body, node.a)
+        if xil_is_closure_type(callee_ty) { return xil_closure_ret(callee_ty) }
         return "int"
     }
     if node.kind == ND_SPAWN {
@@ -406,6 +664,9 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
     }
     if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
         atom callee = nodes.get(node.a)
+        // A closure stored in a forge field, called through it.
+        atom field_ty: str = xil_expr_type(ctx, nodes, body, node.a)
+        if xil_is_closure_type(field_ty) { return xil_closure_ret(field_ty) }
         if callee.text == "len" || callee.text == "size" { return "int" }
         if callee.a >= 0 && nodes.get(callee.a).kind == ND_IDENT && xil_is_enum(ctx, nodes, nodes.get(callee.a).text) {
             return nodes.get(callee.a).text
@@ -530,7 +791,7 @@ pulse xil_string_literal(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref Mi
                 return "\"\""
             }
             atom interp_ty: str = xil_bare_type(xil_expr_type(ctx, arena, body, expr_idx))
-            if xil_vec_elem(interp_ty) != "" || xil_map_args(interp_ty).len() == 2 || xil_set_elem(interp_ty) != "" || xil_find_type(ctx, arena, interp_ty) >= 0 {
+            if xil_vec_elem(interp_ty) != "" || xil_map_args(interp_ty).len() == 2 || xil_set_elem(interp_ty) != "" || xil_find_type(ctx, arena, interp_ty) >= 0 || xil_is_closure_type(interp_ty) {
                 ctx.error = f"f-string interpolation of {interp_ty}"
                 return "\"\""
             }
@@ -548,13 +809,34 @@ pulse xil_string_literal(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref Mi
     return out
 }
 
+// Emit an expression with an expected type (a lambda literal
+// reads unannotated parameter/return types from it).
+pulse xil_expr_exp(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int, expected: str) -> str {
+    atom saved: str = ctx.expected
+    ctx.expected = expected
+    atom out: str = xil_expr(ctx, nodes, body, idx)
+    ctx.expected = saved
+    return out
+}
+
 // Argument list of a call node, emitted left to right.
 pulse xil_args(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, first: int) -> Vec<str> {
+    shadow none: Vec<str> = spawn Vec<str> {}
+    return xil_args_exp(ctx, nodes, body, first, none)
+}
+
+// Argument list with per-argument expected types (missing
+// entries mean no expectation).
+pulse xil_args_exp(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, first: int, expected: ref Vec<str>) -> Vec<str> {
     shadow out: Vec<str> = spawn Vec<str> {}
     shadow arg: int = first
+    shadow i: int = 0
     while arg >= 0 {
-        out.push(xil_expr(ctx, nodes, body, arg))
+        shadow want: str = ""
+        if i < expected.len() { want = expected.get(i) }
+        out.push(xil_expr_exp(ctx, nodes, body, arg, want))
         arg = nodes.get(arg).c
+        i += 1
     }
     return out
 }
@@ -573,7 +855,11 @@ pulse xil_vec_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     atom callee = nodes.get(node.a)
     atom method: str = callee.text
     atom recv: str = xil_expr(ctx, nodes, body, callee.a)
-    atom args: Vec<str> = xil_args(ctx, nodes, body, node.b)
+    atom elem_ty: str = xil_vec_elem(xil_expr_type(ctx, nodes, body, callee.a))
+    shadow want: Vec<str> = spawn Vec<str> {}
+    if method == "push" { want.push(elem_ty) }
+    if method == "set" { want.push("") want.push(elem_ty) }
+    atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, want)
     atom bind: str = f"auto&& _xp_v = {recv}; "
     if method == "push" && args.len() == 1 {
         return "([&]{ " + f"{bind}_xp_v.push_back({args.get(0)}); " + "}())"
@@ -632,7 +918,9 @@ pulse xil_map_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     }
     xil_check_type(ctx, nodes, xil_expr_type(ctx, nodes, body, callee.a))
     atom recv: str = xil_expr(ctx, nodes, body, callee.a)
-    atom args: Vec<str> = xil_args(ctx, nodes, body, node.b)
+    shadow want: Vec<str> = spawn Vec<str> {}
+    if method == "set" || method == "get_or" { want.push(kv.get(0)) want.push(kv.get(1)) }
+    atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, want)
     atom bind: str = f"auto&& _xp_m = {recv}; "
     if method == "set" && args.len() == 2 {
         return "([&]{ " + f"auto _xp_pv = {args.get(1)}; {bind}auto _xp_k = {args.get(0)}; _xp_m.xp_at(_xp_k) = _xp_pv; return _xp_pv; " + "}())"
@@ -682,7 +970,9 @@ pulse xil_set_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     }
     xil_check_type(ctx, nodes, xil_expr_type(ctx, nodes, body, callee.a))
     atom recv: str = xil_expr(ctx, nodes, body, callee.a)
-    atom args: Vec<str> = xil_args(ctx, nodes, body, node.b)
+    shadow want: Vec<str> = spawn Vec<str> {}
+    if method == "add" { want.push(elem) }
+    atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, want)
     atom bind: str = f"auto&& _xp_m = {recv}; "
     if method == "add" && args.len() == 1 {
         return "([&]{ " + f"{bind}return _xp_m.xp_insert({args.get(0)}); " + "}())"
@@ -709,6 +999,11 @@ pulse xil_set_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
 pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
     if idx < 0 { return "0" }
     atom node = nodes.get(idx)
+    // The expected type belongs to this expression alone; a
+    // lambda literal reads it, children get their own through
+    // xil_expr_exp where a type is actually expected.
+    atom expected: str = ctx.expected
+    ctx.expected = ""
     if node.kind == ND_INT {
         // Strip a sized suffix (0u8) the way stage 0 casts it.
         shadow end: int = 0
@@ -733,11 +1028,33 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         return xil_string_literal(ctx, nodes, body, node.text)
     }
     if node.kind == ND_IDENT {
+        if xil_is_bound_name(ctx, body, node.text) {
+            return xil_renamed(ctx, node.text)
+        }
+        // A declared pulse used as a closure value.
+        atom pulse_ty: str = xil_pulse_value_type(ctx, node.text)
+        if pulse_ty != "" {
+            if node.text == "main" {
+                ctx.error = "pulse main as a closure value"
+                return "0"
+            }
+            xil_check_type(ctx, nodes, pulse_ty)
+            return f"{xil_cpp_type(pulse_ty)}(&::{node.text})"
+        }
         return node.text
+    }
+    if node.kind == ND_CLOSURE {
+        return xil_closure_expr(ctx, nodes, body, idx, expected)
     }
     if node.kind == ND_BINARY {
         if node.text == ".." || node.text == "..=" {
             ctx.error = "range expression outside for"
+            return "0"
+        }
+        // Closures (and values containing them) have no
+        // operators in stage 0 (XP2064); fail loudly by type.
+        if xil_type_contains_closure(ctx, nodes, xil_expr_type(ctx, nodes, body, node.a), 0) || xil_type_contains_closure(ctx, nodes, xil_expr_type(ctx, nodes, body, node.b), 0) {
+            ctx.error = f"operator {node.text} on a closure value"
             return "0"
         }
         atom left: str = xil_expr(ctx, nodes, body, node.a)
@@ -747,6 +1064,10 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
     if node.kind == ND_UNARY {
         if node.text == "?" {
             ctx.error = "try operator (?)"
+            return "0"
+        }
+        if xil_type_contains_closure(ctx, nodes, xil_expr_type(ctx, nodes, body, node.a), 0) {
+            ctx.error = f"operator {node.text} on a closure value"
             return "0"
         }
         atom operand: str = xil_expr(ctx, nodes, body, node.a)
@@ -785,6 +1106,10 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         return "0"
     }
     if node.kind == ND_CALL {
+        if node.generics != "" {
+            ctx.error = f"generic call {node.generics}"
+            return "0"
+        }
         // Enum.Variant(args) -> Enum::make_Variant(args).
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && nodes.get(nodes.get(node.a).a).kind == ND_IDENT && xil_is_enum(ctx, nodes, nodes.get(nodes.get(node.a).a).text) {
             atom enum_name: str = nodes.get(nodes.get(node.a).a).text
@@ -793,18 +1118,18 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
                 ctx.error = f"variant {enum_name}.{variant}"
                 return "0"
             }
+            atom payload: Vec<str> = xil_variant_payload(ctx, nodes, enum_name, variant)
+            atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, payload)
             shadow out: str = f"{enum_name}::make_{variant}("
-            shadow arg: int = node.b
-            shadow first: int = 1
-            while arg >= 0 {
-                if first == 0 { out = f"{out}, " }
-                first = 0
-                out = f"{out}{xil_expr(ctx, nodes, body, arg)}"
-                arg = nodes.get(arg).c
+            shadow i: int = 0
+            while i < args.len() {
+                if i > 0 { out = f"{out}, " }
+                out = f"{out}{args.get(i)}"
+                i += 1
             }
             return f"{out})"
         }
-        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && (nodes.get(node.a).text == "len" || nodes.get(node.a).text == "size") {
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && (nodes.get(node.a).text == "len" || nodes.get(node.a).text == "size") && !xil_is_closure_type(xil_expr_type(ctx, nodes, body, node.a)) {
             atom base: str = xil_expr(ctx, nodes, body, nodes.get(node.a).a)
             return f"((long long)({base}).size())"
         }
@@ -817,22 +1142,48 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_set_elem(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) != "" {
             return xil_set_method(ctx, nodes, body, idx)
         }
-        if node.a < 0 || nodes.get(node.a).kind != ND_IDENT {
+        // Call through a closure value (local/parameter/global,
+        // forge field, Vec index/get, call result, immediate
+        // lambda): callee evaluated once, stage 0's
+        // empty-closure panic before the arguments run.
+        shadow callee_ty: str = ""
+        if node.a >= 0 { callee_ty = xil_expr_type(ctx, nodes, body, node.a) }
+        shadow plain_pulse: int = 0
+        if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && !xil_is_bound_name(ctx, body, nodes.get(node.a).text) && xil_sig_ret(ctx, nodes.get(node.a).text) != "" {
+            plain_pulse = 1
+        }
+        if plain_pulse == 0 && xil_is_closure_type(callee_ty) {
+            atom callee: str = xil_expr(ctx, nodes, body, node.a)
+            atom params: Vec<str> = xil_closure_params(callee_ty)
+            atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, params)
+            shadow joined: str = ""
+            shadow i: int = 0
+            while i < args.len() {
+                if i > 0 { joined = f"{joined}, " }
+                joined = f"{joined}{args.get(i)}"
+                i += 1
+            }
+            return "([&]{ " + f"auto&& _xp_f = ({callee}); if (!_xp_f) xp_panic(\"called an empty closure (it was never assigned a value)\"); return _xp_f({joined}); " + "}())"
+        }
+        if node.a < 0 || nodes.get(node.a).kind != ND_IDENT || xil_is_bound_name(ctx, body, nodes.get(node.a).text) {
             shadow what: str = "method call"
             if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
                 what = f"method call {nodes.get(node.a).text}"
             }
+            if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
+                what = f"call of {nodes.get(node.a).text}"
+            }
             ctx.error = what
             return "0"
         }
-        shadow out: str = f"{nodes.get(node.a).text}("
-        shadow arg: int = node.b
-        shadow first: int = 1
-        while arg >= 0 {
-            if first == 0 { out = f"{out}, " }
-            first = 0
-            out = f"{out}{xil_expr(ctx, nodes, body, arg)}"
-            arg = nodes.get(arg).c
+        atom params: Vec<str> = xil_sig_params(ctx, nodes.get(node.a).text)
+        atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, params)
+        shadow out: str = f"::{nodes.get(node.a).text}("
+        shadow i: int = 0
+        while i < args.len() {
+            if i > 0 { out = f"{out}, " }
+            out = f"{out}{args.get(i)}"
+            i += 1
         }
         return f"{out})"
     }
@@ -895,7 +1246,7 @@ pulse xil_spawn_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
             ctx.error = f"spawn field {node.text}.{field_name}"
             return "0"
         }
-        out = f"{out}_xp_r.{field_name} = {xil_expr(ctx, nodes, body, fnode.a)}; "
+        out = f"{out}_xp_r.{field_name} = {xil_expr_exp(ctx, nodes, body, fnode.a, xil_forge_field_type(ctx, nodes, node.text, field_name))}; "
         position += 1
         field = fnode.c
     }
@@ -976,7 +1327,7 @@ pulse xil_lvalue(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, i
         return "0"
     }
     atom node = nodes.get(idx)
-    if node.kind == ND_IDENT { return node.text }
+    if node.kind == ND_IDENT { return xil_renamed(ctx, node.text) }
     if node.kind == ND_FIELD {
         atom base: str = xil_lvalue(ctx, nodes, body, node.a)
         return f"{base}.{node.text}"
@@ -1000,7 +1351,9 @@ pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stm
     }
     if stmt.kind == "let" {
         if stmt.expr < 0 { return "" }
-        return f"    {stmt.dest} = {xil_expr(ctx, nodes, body, stmt.expr)};\n"
+        shadow declared: str = mir_local_ty(body, ctx.owner, stmt.dest)
+        if declared == "" { declared = mir_local_ty(body, "", stmt.dest) }
+        return f"    {stmt.dest} = {xil_expr_exp(ctx, nodes, body, stmt.expr, declared)};\n"
     }
     if stmt.kind == "let_zero" {
         return f"    {stmt.dest} = 0;\n"
@@ -1011,9 +1364,19 @@ pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stm
         return f"    {stmt.dest} = {stmt.op}[(size_t)_xp_for_idx_{stmt.expr}];\n"
     }
     if stmt.kind == "assign" {
+        shadow want: str = ""
+        if stmt.dest != "" {
+            want = xil_scope_type(ctx, stmt.dest)
+            if want == "" { want = mir_local_ty(body, ctx.owner, stmt.dest) }
+            if want == "" { want = mir_local_ty(body, "", stmt.dest) }
+            if want == "" { want = xil_binding_type(ctx, nodes, body, stmt.dest, "") }
+        } else { if stmt.target >= 0 {
+            want = xil_expr_type(ctx, nodes, body, stmt.target)
+        } }
         shadow value: str = "1"
-        if stmt.expr >= 0 { value = xil_expr(ctx, nodes, body, stmt.expr) }
+        if stmt.expr >= 0 { value = xil_expr_exp(ctx, nodes, body, stmt.expr, want) }
         shadow dest: str = stmt.dest
+        if dest != "" { dest = xil_renamed(ctx, dest) }
         if dest == "" { dest = xil_lvalue(ctx, nodes, body, stmt.target) }
         return f"    {dest} {stmt.op} {value};\n"
     }
@@ -1023,7 +1386,7 @@ pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stm
         // (no printable rendering); fail loudly by type rather
         // than leaking a missing xp_str overload to C++.
         atom beam_ty: str = xil_bare_type(xil_expr_type(ctx, nodes, body, stmt.expr))
-        if xil_vec_elem(beam_ty) != "" || xil_map_args(beam_ty).len() == 2 || xil_set_elem(beam_ty) != "" || xil_find_type(ctx, nodes, beam_ty) >= 0 {
+        if xil_vec_elem(beam_ty) != "" || xil_map_args(beam_ty).len() == 2 || xil_set_elem(beam_ty) != "" || xil_find_type(ctx, nodes, beam_ty) >= 0 || xil_is_closure_type(beam_ty) {
             ctx.error = f"beam of {beam_ty}"
             return ""
         }
@@ -1059,6 +1422,7 @@ pulse xil_pulse_signature(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, idx: int, n
 
 pulse xil_emit_pulse(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, flow: ref MirDataflow, signature: str, pulse_name: str, ret_ty: str) -> str {
     ctx.owner = pulse_name
+    ctx.ret_ty = ret_ty
     shadow out: str = f"{signature} " + "{\n"
     // Declare locals up front: goto must never jump over an
     // initialisation in C++.
@@ -1116,7 +1480,7 @@ pulse xil_emit_pulse(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
                 out = f"{out}    if ({cond}) goto bb{b.target};\n    goto bb{b.target2};\n"
             } else { if b.terminator == "return" {
                 if b.cond >= 0 && ret_ty != "void" {
-                    out = f"{out}    return {xil_expr(ctx, nodes, body, b.cond)};\n"
+                    out = f"{out}    return {xil_expr_exp(ctx, nodes, body, b.cond, ret_ty)};\n"
                 } else {
                     if ret_ty == "void" {
                         out = f"{out}    return;\n"
@@ -1153,12 +1517,26 @@ pulse xil_emit_forge(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
         xil_check_type(ctx, nodes, ty)
         out = f"{out}    {xil_cpp_type(ty)} {fnode.text}"
         if fnode.a >= 0 {
-            out = f"{out} = {xil_expr(ctx, nodes, body, fnode.a)}"
+            out = f"{out} = {xil_expr_exp(ctx, nodes, body, fnode.a, ty)}"
         } else {
             out = f"{out} = {xil_default(ctx, nodes, ty)}"
         }
         out = f"{out};\n"
         field = fnode.c
+    }
+    // A forge containing a closure has no equality/ordering
+    // in stage 0 (XP2064): the operators exist only so the
+    // struct definition compiles, and panic if ever reached
+    // (a direct comparison is rejected in xil_expr first).
+    if xil_type_contains_closure(ctx, nodes, node.text, 0) {
+        out = f"{out}    bool operator==(const {node.text}& o) const " + "{ xp_panic(\"closure equality is not supported\"); return false; }\n"
+        out = f"{out}    bool operator!=(const {node.text}& o) const " + "{ return !(*this == o); }\n"
+        out = f"{out}    bool operator<(const {node.text}& o) const " + "{ xp_panic(\"closure ordering is not supported\"); return false; }\n"
+        out = f"{out}    bool operator>(const {node.text}& o) const " + "{ return o < *this; }\n"
+        out = f"{out}    bool operator<=(const {node.text}& o) const " + "{ return !(o < *this); }\n"
+        out = f"{out}    bool operator>=(const {node.text}& o) const " + "{ return !(*this < o); }\n"
+        out = f"{out}" + "};\n\n"
+        return out
     }
     // Structural equality/ordering over field values only.
     shadow eq: str = "true"
@@ -1272,6 +1650,16 @@ pulse xil_emit_enum(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
         variant = nodes.get(variant).c
     }
     out = f"{out}    using payload_t = decltype(payload);\n"
+    if xil_type_contains_closure(ctx, nodes, node.text, 0) {
+        out = f"{out}    bool operator==(const {node.text}& o) const " + "{ xp_panic(\"closure equality is not supported\"); return false; }\n"
+        out = f"{out}    bool operator!=(const {node.text}& o) const " + "{ return !(*this == o); }\n"
+        out = f"{out}    bool operator<(const {node.text}& o) const " + "{ xp_panic(\"closure ordering is not supported\"); return false; }\n"
+        out = f"{out}    bool operator>(const {node.text}& o) const " + "{ return o < *this; }\n"
+        out = f"{out}    bool operator<=(const {node.text}& o) const " + "{ return !(o < *this); }\n"
+        out = f"{out}    bool operator>=(const {node.text}& o) const " + "{ return !(*this < o); }\n"
+        out = f"{out}" + "};\n\n"
+        return out
+    }
     out = f"{out}    bool operator==(const {node.text}& o) const " + "{ return xp_tag == o.xp_tag && payload == o.payload; }\n"
     out = f"{out}    bool operator!=(const {node.text}& o) const " + "{ return !(*this == o); }\n"
     out = f"{out}    bool operator<(const {node.text}& o) const " + "{\n"
@@ -1293,6 +1681,15 @@ pulse xil_emit_enum(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
 // text: Map<str, Vec<Forge>> yields ["str", "Forge"].
 pulse xil_collect_type_names(ty: str, out: mut_ref Vec<str>) -> int {
     atom bare: str = xil_bare_type(ty)
+    if xil_is_closure_type(bare) {
+        atom params: Vec<str> = xil_closure_params(bare)
+        shadow i: int = 0
+        while i < params.len() {
+            xil_collect_type_names(params.get(i), out)
+            i += 1
+        }
+        return xil_collect_type_names(xil_closure_ret(bare), out)
+    }
     atom elem: str = xil_vec_elem(bare)
     if elem != "" { return xil_collect_type_names(elem, out) }
     atom kv: Vec<str> = xil_map_args(bare)
@@ -1466,7 +1863,18 @@ pulse xil_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> X
             ctx.sig_names.push(node.text)
             shadow ret: str = node.aux
             if ret == "" { ret = "void" }
+            if node.text == "main" { ret = "int" }
             ctx.sig_rets.push(ret)
+            shadow param_tys: str = ""
+            shadow param: int = node.a
+            while param >= 0 {
+                shadow pty: str = nodes.get(param).aux
+                if pty == "" { pty = "int" }
+                if param_tys != "" { param_tys = f"{param_tys}\n" }
+                param_tys = f"{param_tys}{pty}"
+                param = nodes.get(param).c
+            }
+            ctx.sig_params.push(param_tys)
             if node.text == "main" { has_main = 1 }
         } else { if node.kind == ND_FORGE || node.kind == ND_ENUM {
             if node.generics != "" {
@@ -1482,10 +1890,30 @@ pulse xil_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> X
             return result
         } else {
             has_implicit = 1
+            if node.kind == ND_SHADOW && node.value == 1 {
+                ctx.flux_names.push(node.text)
+            }
         } } } }
         item = node.c
     }
-    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cstdlib>\n#include <iostream>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
+    // Stage 0 rejects a closure in flux (XP2063) and a
+    // top-level closure beside pulse main (XP2061, the
+    // top-level statements would never run): fail loudly
+    // rather than emitting an empty closure.
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom top = nodes.get(item)
+        if top.kind == ND_SHADOW && top.value == 1 && (xil_is_closure_type(top.aux) || (top.a >= 0 && nodes.get(top.a).kind == ND_CLOSURE)) {
+            result.error = f"flux closure {top.text}"
+            return result
+        }
+        if has_main == 1 && (top.kind == ND_ATOM || top.kind == ND_SHADOW) && top.a >= 0 && nodes.get(top.a).kind == ND_CLOSURE {
+            result.error = f"top-level closure {top.text} with pulse main"
+            return result
+        }
+        item = top.c
+    }
+    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cstdlib>\n#include <functional>\n#include <iostream>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
     code = f"{code}{xil_container_preamble()}"
     code = f"{code}[[noreturn]] static void xp_panic(const std::string& msg) " + "{ std::cerr << \"panic: \" << msg << std::endl; std::exit(101); }\n\n"
     code = f"{code}static std::string xp_str(const std::string& v) " + "{ return v; }\n"

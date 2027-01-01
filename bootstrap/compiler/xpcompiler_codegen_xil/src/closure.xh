@@ -1,0 +1,686 @@
+// xpcompiler_codegen_xil/closure -- closure codegen for the
+// XIL backend, mirroring stage 0's transpiler model exactly:
+// a closure value is std::function<Ret(Params)> wrapping a
+// C++ lambda whose captures live in a shared heap environment
+// (std::make_shared<std::tuple<...>>). Captures are by-value
+// snapshots taken at creation; mutating a captured shadow
+// persists across calls and is shared between copies of the
+// closure, and never touches the outer binding. Module
+// globals and flux are live references, not captures.
+//
+// MIR has no closure-body statements, so the body is emitted
+// structured, directly from the AST. A nested closure
+// snapshots from the enclosing environment slot at its own
+// creation, exactly as stage 0 renames captures.
+
+// ------------------------------------------------------------
+// Signature determination
+// ------------------------------------------------------------
+
+pulse xil_name_in(list: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < list.len() {
+        if list.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+// Type of a closure body expression, knowing the parameter
+// names/types (the general xil_expr_type cannot see them).
+pulse xil_closure_body_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int, param_names: ref Vec<str>, param_tys: ref Vec<str>) -> str {
+    if idx < 0 { return "void" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        shadow i: int = 0
+        while i < param_names.len() {
+            if param_names.get(i) == node.text { return param_tys.get(i) }
+            i += 1
+        }
+        return xil_expr_type(ctx, nodes, body, idx)
+    }
+    if node.kind == ND_BINARY {
+        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "&&" || node.text == "||" {
+            return "bool"
+        }
+        atom left: str = xil_closure_body_type(ctx, nodes, body, node.a, param_names, param_tys)
+        if left == "str" { return "str" }
+        atom right: str = xil_closure_body_type(ctx, nodes, body, node.b, param_names, param_tys)
+        if right == "float" { return "float" }
+        return left
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "!" { return "bool" }
+        return xil_closure_body_type(ctx, nodes, body, node.a, param_names, param_tys)
+    }
+    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
+        shadow i: int = 0
+        while i < param_names.len() {
+            if param_names.get(i) == nodes.get(node.a).text {
+                if xil_is_closure_type(param_tys.get(i)) {
+                    return xil_closure_ret(param_tys.get(i))
+                }
+                return "int"
+            }
+            i += 1
+        }
+        return xil_expr_type(ctx, nodes, body, idx)
+    }
+    if node.kind == ND_FIELD && node.a >= 0 {
+        atom base_ty: str = xil_bare_type(xil_closure_body_type(ctx, nodes, body, node.a, param_names, param_tys))
+        if xil_is_forge(ctx, nodes, base_ty) {
+            atom field_ty: str = xil_forge_field_type(ctx, nodes, base_ty, node.text)
+            if field_ty != "" { return field_ty }
+        }
+        return xil_expr_type(ctx, nodes, body, idx)
+    }
+    if node.kind == ND_INDEX && node.a >= 0 {
+        atom elem: str = xil_vec_elem(xil_closure_body_type(ctx, nodes, body, node.a, param_names, param_tys))
+        if elem != "" { return elem }
+        return "int"
+    }
+    return xil_expr_type(ctx, nodes, body, idx)
+}
+
+// First return-statement type in a block body ("" if none).
+pulse xil_closure_block_ret(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int, param_names: ref Vec<str>, param_tys: ref Vec<str>) -> str {
+    if idx < 0 { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_RETURN {
+        if node.a < 0 { return "void" }
+        return xil_closure_body_type(ctx, nodes, body, node.a, param_names, param_tys)
+    }
+    if node.kind == ND_BLOCK {
+        shadow stmt: int = node.a
+        while stmt >= 0 {
+            atom found: str = xil_closure_block_ret(ctx, nodes, body, stmt, param_names, param_tys)
+            if found != "" { return found }
+            stmt = nodes.get(stmt).c
+        }
+        return ""
+    }
+    if node.kind == ND_IF {
+        atom then_ret: str = xil_closure_block_ret(ctx, nodes, body, node.b, param_names, param_tys)
+        if then_ret != "" { return then_ret }
+        if node.b >= 0 { return xil_closure_block_ret(ctx, nodes, body, nodes.get(node.b).c, param_names, param_tys) }
+        return ""
+    }
+    if node.kind == ND_WHILE || node.kind == ND_FOR {
+        return xil_closure_block_ret(ctx, nodes, body, node.b, param_names, param_tys)
+    }
+    if node.kind == ND_PROBE {
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom found: str = xil_closure_block_ret(ctx, nodes, body, nodes.get(arm).a, param_names, param_tys)
+            if found != "" { return found }
+            arm = nodes.get(arm).c
+        }
+        return ""
+    }
+    return ""
+}
+
+// Closure type text of a lambda literal: parameter types from
+// annotations, else the expected closure type; return type
+// from annotation, else expected, else the body. An
+// unannotated parameter with no expected type reads as int
+// here; xil_closure_expr rejects it loudly by name.
+pulse xil_closure_signature(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    shadow param_names: Vec<str> = spawn Vec<str> {}
+    shadow param_tys: Vec<str> = spawn Vec<str> {}
+    shadow expected_params: Vec<str> = spawn Vec<str> {}
+    if xil_is_closure_type(expected) {
+        expected_params = xil_closure_params(expected)
+    }
+    shadow param: int = node.a
+    shadow i: int = 0
+    while param >= 0 {
+        param_names.push(nodes.get(param).text)
+        shadow ty: str = nodes.get(param).aux
+        if ty == "" && i < expected_params.len() { ty = expected_params.get(i) }
+        if ty == "" { ty = "int" }
+        param_tys.push(ty)
+        param = nodes.get(param).c
+        i += 1
+    }
+    shadow ret: str = node.aux
+    if ret == "" && xil_is_closure_type(expected) {
+        ret = xil_closure_ret(expected)
+    }
+    if ret == "" {
+        if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+            ret = xil_closure_block_ret(ctx, nodes, body, node.b, param_names, param_tys)
+            if ret == "" { ret = "void" }
+        } else {
+            ret = xil_closure_body_type(ctx, nodes, body, node.b, param_names, param_tys)
+        }
+    }
+    return xil_closure_type_text(param_tys, ret)
+}
+
+// ------------------------------------------------------------
+// Capture analysis: free variables of the closure body, in
+// first-use order, with sequential block scoping.
+// ------------------------------------------------------------
+
+// Whether a free name is snapshot-captured (true), a live
+// global/flux reference, or not a value binding at all.
+pulse xil_is_capture(ctx: ref XilCtx, body: ref MirBody, name: str) -> bool {
+    // Enclosing closure parameter/capture/local.
+    if xil_scope_type(ctx, name) != "" { return true }
+    // A local/parameter of the enclosing pulse (a local
+    // shadowing a flux name captures, as stage 0 resolves it).
+    if ctx.owner != "" && mir_local_ty(body, ctx.owner, name) != "" { return true }
+    shadow i: int = 0
+    while i < body.locals.len() {
+        atom local = body.locals.get(i)
+        if local.name == name && local.owner == ctx.owner && ctx.owner != "" {
+            return true
+        }
+        i += 1
+    }
+    // Flux is live module state, never a snapshot.
+    if xil_name_in(ctx.flux_names, name) { return false }
+    // Top-level bindings: inside a pulse they are globals
+    // (live); in implicit main they are the enclosing locals
+    // (snapshot), matching stage 0's two shapes.
+    i = 0
+    while i < body.locals.len() {
+        atom local = body.locals.get(i)
+        if local.name == name && local.owner == "" {
+            return ctx.owner == ""
+        }
+        i += 1
+    }
+    return false
+}
+
+pulse xil_collect_free(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int, bound: mut_ref Vec<str>, free: mut_ref Vec<str>) -> int {
+    if idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        if !xil_name_in(bound, node.text) && !xil_name_in(free, node.text) && xil_is_capture(ctx, body, node.text) {
+            free.push(node.text)
+        }
+        return 0
+    }
+    if node.kind == ND_STR {
+        // f-string interpolations capture like any expression.
+        shadow arena: Vec<Node> = spawn Vec<Node> {}
+        shadow j: int = 0
+        while j < nodes.len() {
+            arena.push(nodes.get(j))
+            j += 1
+        }
+        shadow i: int = 0
+        while i < node.text.len() {
+            if cast(node.text.byte_at(i), int) == 123 {
+                shadow depth: int = 1
+                shadow start: int = i + 1
+                shadow k: int = start
+                while k < node.text.len() && depth > 0 {
+                    atom b: int = cast(node.text.byte_at(k), int)
+                    if b == 123 { depth += 1 }
+                    if b == 125 { depth -= 1 }
+                    k += 1
+                }
+                if depth == 0 {
+                    atom inner: str = node.text.slice(start, k - 1)
+                    shadow toks: Vec<Token> = spawn Vec<Token> {}
+                    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+                    lex(inner, toks, diags)
+                    shadow parser: Parser = spawn Parser { pos: 0 }
+                    atom expr_idx: int = p_parse_expr(parser, toks, arena, diags, 0)
+                    if expr_idx >= 0 && diags.len() == 0 {
+                        xil_collect_free(ctx, arena, body, expr_idx, bound, free)
+                    }
+                    i = k
+                } else {
+                    i = node.text.len()
+                }
+            } else {
+                i += 1
+            }
+        }
+        return 0
+    }
+    if node.kind == ND_BLOCK {
+        atom mark: int = bound.len()
+        shadow stmt: int = node.a
+        while stmt >= 0 {
+            xil_collect_free(ctx, nodes, body, stmt, bound, free)
+            stmt = nodes.get(stmt).c
+        }
+        while bound.len() > mark { bound.pop() }
+        return 0
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        xil_collect_free(ctx, nodes, body, node.a, bound, free)
+        bound.push(node.text)
+        return 0
+    }
+    if node.kind == ND_CLOSURE {
+        atom mark: int = bound.len()
+        shadow param: int = node.a
+        while param >= 0 {
+            bound.push(nodes.get(param).text)
+            param = nodes.get(param).c
+        }
+        xil_collect_free(ctx, nodes, body, node.b, bound, free)
+        while bound.len() > mark { bound.pop() }
+        return 0
+    }
+    if node.kind == ND_FOR {
+        xil_collect_free(ctx, nodes, body, node.a, bound, free)
+        atom mark: int = bound.len()
+        bound.push(node.text)
+        xil_collect_free(ctx, nodes, body, node.b, bound, free)
+        while bound.len() > mark { bound.pop() }
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        xil_collect_free(ctx, nodes, body, node.a, bound, free)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom mark: int = bound.len()
+            if nodes.get(arm).aux != "" {
+                atom bindings: Vec<str> = str_split(nodes.get(arm).aux, ",")
+                shadow bi: int = 0
+                while bi < bindings.len() {
+                    bound.push(bindings.get(bi))
+                    bi += 1
+                }
+            }
+            xil_collect_free(ctx, nodes, body, nodes.get(arm).a, bound, free)
+            while bound.len() > mark { bound.pop() }
+            arm = nodes.get(arm).c
+        }
+        return 0
+    }
+    if node.kind == ND_FIELD {
+        // Field name is not a variable; an Enum.Variant base
+        // is not a binding either (xil_is_capture rejects it).
+        return xil_collect_free(ctx, nodes, body, node.a, bound, free)
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 {
+            xil_collect_free(ctx, nodes, body, nodes.get(field).a, bound, free)
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        xil_collect_free(ctx, nodes, body, node.a, bound, free)
+        shadow arg: int = node.b
+        while arg >= 0 {
+            xil_collect_free(ctx, nodes, body, arg, bound, free)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    if node.kind == ND_IF {
+        xil_collect_free(ctx, nodes, body, node.a, bound, free)
+        xil_collect_free(ctx, nodes, body, node.b, bound, free)
+        if node.b >= 0 {
+            xil_collect_free(ctx, nodes, body, nodes.get(node.b).c, bound, free)
+        }
+        return 0
+    }
+    // Binary/unary/index/assign/return/expr-stmt/while and the
+    // rest: walk both children (never the c sibling chain,
+    // which list parents above walk themselves).
+    xil_collect_free(ctx, nodes, body, node.a, bound, free)
+    xil_collect_free(ctx, nodes, body, node.b, bound, free)
+    return 0
+}
+
+// Owned snapshot type of a captured name ("" if unknown):
+// ownership qualifiers strip, the environment owns the copy.
+pulse xil_capture_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, name: str) -> str {
+    atom scoped: str = xil_scope_type(ctx, name)
+    if scoped != "" { return xil_bare_type(scoped) }
+    atom local: str = mir_local_ty(body, ctx.owner, name)
+    if local != "" { return xil_bare_type(local) }
+    atom bound_ty: str = xil_binding_type(ctx, nodes, body, name, "")
+    if bound_ty != "" { return xil_bare_type(bound_ty) }
+    return ""
+}
+
+// ------------------------------------------------------------
+// Structured closure-body statements (AST -> C++), with the
+// scope/rename stack tracking inner declarations.
+// ------------------------------------------------------------
+
+pulse xil_struct_block(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    if idx < 0 { return "" }
+    if nodes.get(idx).kind != ND_BLOCK {
+        return xil_struct_stmt(ctx, nodes, body, idx)
+    }
+    atom mark: int = ctx.scope_names.len()
+    shadow out: str = ""
+    shadow stmt: int = nodes.get(idx).a
+    while stmt >= 0 {
+        out = f"{out}{xil_struct_stmt(ctx, nodes, body, stmt)}"
+        stmt = nodes.get(stmt).c
+    }
+    xil_scope_truncate(ctx, mark)
+    return out
+}
+
+pulse xil_struct_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    if idx < 0 { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK {
+        return "    {\n" + xil_struct_block(ctx, nodes, body, idx) + "    }\n"
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        shadow ty: str = node.aux
+        if ty == "" && node.a >= 0 {
+            ty = xil_expr_type(ctx, nodes, body, node.a)
+        }
+        if ty == "" { ty = "int" }
+        xil_check_type(ctx, nodes, ty)
+        shadow out: str = f"    {xil_cpp_type(ty)} {node.text}"
+        if node.a >= 0 {
+            out = f"{out} = {xil_expr_exp(ctx, nodes, body, node.a, ty)}"
+        } else {
+            out = f"{out} = {xil_default(ctx, nodes, ty)}"
+        }
+        xil_scope_push(ctx, node.text, ty)
+        return f"{out};\n"
+    }
+    if node.kind == ND_ASSIGN {
+        atom want: str = xil_expr_type(ctx, nodes, body, node.a)
+        atom value: str = xil_expr_exp(ctx, nodes, body, node.b, want)
+        atom dest: str = xil_lvalue(ctx, nodes, body, node.a)
+        return f"    {dest} {node.text} {value};\n"
+    }
+    if node.kind == ND_RETURN {
+        if node.a < 0 {
+            if ctx.ret_ty == "void" { return "    return;\n" }
+            return f"    return {xil_default(ctx, nodes, ctx.ret_ty)};\n"
+        }
+        return f"    return {xil_expr_exp(ctx, nodes, body, node.a, ctx.ret_ty)};\n"
+    }
+    if node.kind == ND_IF {
+        shadow out: str = f"    if ({xil_expr(ctx, nodes, body, node.a)}) " + "{\n"
+        out = f"{out}{xil_struct_block(ctx, nodes, body, node.b)}"
+        out = f"{out}" + "    }"
+        if node.b >= 0 && nodes.get(node.b).c >= 0 {
+            atom else_idx: int = nodes.get(node.b).c
+            if nodes.get(else_idx).kind == ND_IF {
+                out = f"{out} else {xil_struct_stmt(ctx, nodes, body, else_idx)}"
+                return out
+            }
+            out = f"{out} else " + "{\n"
+            out = f"{out}{xil_struct_block(ctx, nodes, body, else_idx)}"
+            out = f"{out}" + "    }"
+        }
+        return f"{out}\n"
+    }
+    if node.kind == ND_WHILE {
+        shadow out: str = f"    while ({xil_expr(ctx, nodes, body, node.a)}) " + "{\n"
+        out = f"{out}{xil_struct_block(ctx, nodes, body, node.b)}"
+        return f"{out}" + "    }\n"
+    }
+    if node.kind == ND_FOR {
+        return xil_struct_for(ctx, nodes, body, idx)
+    }
+    if node.kind == ND_PROBE {
+        return xil_struct_probe(ctx, nodes, body, idx)
+    }
+    if node.kind == ND_EXPR_STMT {
+        if node.text == "break" || node.text == "continue" {
+            return f"    {node.text};\n"
+        }
+        if node.text == "beam" {
+            if node.a < 0 { return "    std::cout << \"\\n\";\n" }
+            atom beam_ty: str = xil_bare_type(xil_expr_type(ctx, nodes, body, node.a))
+            if xil_vec_elem(beam_ty) != "" || xil_map_args(beam_ty).len() == 2 || xil_set_elem(beam_ty) != "" || xil_find_type(ctx, nodes, beam_ty) >= 0 || xil_is_closure_type(beam_ty) {
+                ctx.error = f"beam of {beam_ty}"
+                return ""
+            }
+            return f"    std::cout << xp_str({xil_expr(ctx, nodes, body, node.a)}) << \"\\n\";\n"
+        }
+        if node.a >= 0 {
+            return f"    (void)({xil_expr(ctx, nodes, body, node.a)});\n"
+        }
+        return ""
+    }
+    ctx.error = f"closure body statement {ast_kind_name(node.kind)}"
+    return ""
+}
+
+pulse xil_struct_for(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    // Range form: for i in lo..hi / lo..=hi, bound re-read
+    // each iteration as the MIR for-range header does.
+    if node.a >= 0 && nodes.get(node.a).kind == ND_BINARY && (nodes.get(node.a).text == ".." || nodes.get(node.a).text == "..=") {
+        atom range = nodes.get(node.a)
+        shadow cmp: str = "<"
+        if range.text == "..=" { cmp = "<=" }
+        atom lo: str = xil_expr(ctx, nodes, body, range.a)
+        atom hi: str = xil_expr(ctx, nodes, body, range.b)
+        atom mark: int = ctx.scope_names.len()
+        xil_scope_push(ctx, node.text, "int")
+        shadow out: str = f"    for (long long {node.text} = ({lo}); {node.text} {cmp} ({hi}); ++{node.text}) " + "{\n"
+        out = f"{out}{xil_struct_block(ctx, nodes, body, node.b)}"
+        xil_scope_truncate(ctx, mark)
+        return f"{out}" + "    }\n"
+    }
+    // Vec iteration: iterable evaluated once, element copied
+    // by value each step, as stage 0 iterates.
+    atom elem: str = xil_vec_elem(xil_expr_type(ctx, nodes, body, node.a))
+    if elem == "" {
+        ctx.error = f"for-in over {xil_expr_type(ctx, nodes, body, node.a)} in a closure"
+        return ""
+    }
+    atom iter: str = xil_expr(ctx, nodes, body, node.a)
+    atom mark: int = ctx.scope_names.len()
+    xil_scope_push(ctx, node.text, elem)
+    shadow out: str = "    {\n"
+    out = f"{out}        auto _xp_iter_{idx} = {iter};\n"
+    out = f"{out}        for (size_t _xp_i_{idx} = 0; _xp_i_{idx} < _xp_iter_{idx}.size(); ++_xp_i_{idx}) " + "{\n"
+    out = f"{out}            {xil_cpp_type(elem)} {node.text} = _xp_iter_{idx}[_xp_i_{idx}];\n"
+    out = f"{out}{xil_struct_block(ctx, nodes, body, node.b)}"
+    xil_scope_truncate(ctx, mark)
+    out = f"{out}" + "        }\n    }\n"
+    return out
+}
+
+pulse xil_struct_probe(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom scrut_ty: str = xil_bare_type(xil_expr_type(ctx, nodes, body, node.a))
+    if !xil_is_enum(ctx, nodes, scrut_ty) {
+        ctx.error = f"probe of {scrut_ty} in a closure"
+        return ""
+    }
+    atom scrut: str = xil_expr(ctx, nodes, body, node.a)
+    shadow out: str = "    {\n"
+    out = f"{out}        {xil_cpp_type(scrut_ty)} _xp_scrut_{idx} = {scrut};\n"
+    shadow arm: int = node.b
+    shadow first: int = 1
+    while arm >= 0 {
+        atom anode = nodes.get(arm)
+        shadow test: str = "true"
+        shadow variant: str = ""
+        atom dot: int = str_find(anode.text, ".")
+        if dot >= 0 {
+            variant = anode.text.slice(dot + 1, anode.text.len())
+            atom paren: int = str_find(variant, "(")
+            if paren >= 0 { variant = variant.slice(0, paren) }
+            test = f"_xp_scrut_{idx}.xp_tag == {scrut_ty}::XpTag::{variant}"
+        }
+        if first == 1 {
+            out = f"{out}        if ({test}) " + "{\n"
+        } else {
+            out = f"{out}        else if ({test}) " + "{\n"
+        }
+        first = 0
+        atom mark: int = ctx.scope_names.len()
+        if anode.aux != "" {
+            shadow bind_stmt: MirStmt = spawn MirStmt {}
+            bind_stmt.kind = "bind"
+            bind_stmt.expr = arm
+            bind_stmt.op = f"_xp_scrut_{idx}"
+            atom payload: Vec<str> = xil_variant_payload(ctx, nodes, scrut_ty, variant)
+            atom bindings: Vec<str> = str_split(anode.aux, ",")
+            shadow bi: int = 0
+            while bi < bindings.len() {
+                shadow bty: str = "int"
+                if bi < payload.len() { bty = payload.get(bi) }
+                bind_stmt.dest = bindings.get(bi)
+                bind_stmt.target = bi
+                out = f"{out}            {xil_cpp_type(bty)} {bindings.get(bi)} = {xil_bind_expr(ctx, nodes, bind_stmt)};\n"
+                xil_scope_push(ctx, bindings.get(bi), bty)
+                bi += 1
+            }
+        }
+        if anode.a >= 0 && nodes.get(anode.a).kind == ND_BLOCK {
+            out = f"{out}{xil_struct_block(ctx, nodes, body, anode.a)}"
+        } else { if anode.a >= 0 && (nodes.get(anode.a).kind == ND_RETURN || nodes.get(anode.a).kind == ND_EXPR_STMT) {
+            out = f"{out}{xil_struct_stmt(ctx, nodes, body, anode.a)}"
+        } else { if anode.a >= 0 {
+            out = f"{out}            (void)({xil_expr(ctx, nodes, body, anode.a)});\n"
+        } } }
+        xil_scope_truncate(ctx, mark)
+        out = f"{out}" + "        }\n"
+        arm = anode.c
+    }
+    out = f"{out}" + "    }\n"
+    return out
+}
+
+// ------------------------------------------------------------
+// Lambda literal emission
+// ------------------------------------------------------------
+
+pulse xil_closure_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    shadow param_names: Vec<str> = spawn Vec<str> {}
+    shadow param_tys: Vec<str> = spawn Vec<str> {}
+    shadow expected_params: Vec<str> = spawn Vec<str> {}
+    if xil_is_closure_type(expected) {
+        expected_params = xil_closure_params(expected)
+    }
+    shadow param: int = node.a
+    shadow i: int = 0
+    while param >= 0 {
+        param_names.push(nodes.get(param).text)
+        shadow ty: str = nodes.get(param).aux
+        if ty == "" && i < expected_params.len() { ty = expected_params.get(i) }
+        if ty == "" {
+            ctx.error = f"closure parameter {nodes.get(param).text} without a type"
+            return "0"
+        }
+        param_tys.push(ty)
+        param = nodes.get(param).c
+        i += 1
+    }
+    shadow ret: str = node.aux
+    if ret == "" && xil_is_closure_type(expected) {
+        ret = xil_closure_ret(expected)
+    }
+    if ret == "" {
+        if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+            ret = xil_closure_block_ret(ctx, nodes, body, node.b, param_names, param_tys)
+            if ret == "" { ret = "void" }
+        } else {
+            ret = xil_closure_body_type(ctx, nodes, body, node.b, param_names, param_tys)
+        }
+    }
+    atom sig_ty: str = xil_closure_type_text(param_tys, ret)
+    xil_check_type(ctx, nodes, sig_ty)
+    if ctx.error != "" { return "0" }
+    // Captures: free variables, snapshot at creation.
+    shadow bound: Vec<str> = spawn Vec<str> {}
+    i = 0
+    while i < param_names.len() {
+        bound.push(param_names.get(i))
+        i += 1
+    }
+    shadow free: Vec<str> = spawn Vec<str> {}
+    xil_collect_free(ctx, nodes, body, node.b, bound, free)
+    shadow cap_tys: Vec<str> = spawn Vec<str> {}
+    shadow cap_values: Vec<str> = spawn Vec<str> {}
+    i = 0
+    while i < free.len() {
+        // A closure capturing the binding it initializes
+        // would snapshot the empty closure (stage 0 XP2066).
+        shadow si: int = 0
+        while si < body.stmts.len() {
+            atom def_stmt = body.stmts.get(si)
+            if def_stmt.kind == "let" && def_stmt.dest == free.get(i) && def_stmt.expr == idx {
+                ctx.error = f"closure capturing itself ({free.get(i)})"
+                return "0"
+            }
+            si += 1
+        }
+        atom cap_ty: str = xil_capture_type(ctx, nodes, body, free.get(i))
+        if cap_ty == "" {
+            ctx.error = f"capture of {free.get(i)}"
+            return "0"
+        }
+        xil_check_type(ctx, nodes, cap_ty)
+        if ctx.error != "" { return "0" }
+        cap_tys.push(cap_ty)
+        cap_values.push(xil_renamed(ctx, free.get(i)))
+        i += 1
+    }
+    // Emit the body with captures renamed to environment
+    // slots and parameters/inner locals in scope.
+    atom mark: int = ctx.scope_names.len()
+    i = 0
+    while i < free.len() {
+        ctx.scope_names.push(free.get(i))
+        ctx.scope_tys.push(cap_tys.get(i))
+        ctx.rename_names.push(free.get(i))
+        ctx.rename_exprs.push(f"std::get<{i}>(*_xp_env)")
+        i += 1
+    }
+    i = 0
+    while i < param_names.len() {
+        xil_scope_push(ctx, param_names.get(i), param_tys.get(i))
+        i += 1
+    }
+    atom saved_ret: str = ctx.ret_ty
+    ctx.ret_ty = ret
+    shadow body_code: str = ""
+    if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+        body_code = xil_struct_block(ctx, nodes, body, node.b)
+        if ret != "void" {
+            body_code = f"{body_code}    xp_panic(\"reached the end of a closure without returning a value\");\n"
+        }
+    } else {
+        if ret == "void" {
+            body_code = f"    (void)({xil_expr_exp(ctx, nodes, body, node.b, ret)});\n"
+        } else {
+            body_code = f"    return {xil_expr_exp(ctx, nodes, body, node.b, ret)};\n"
+        }
+    }
+    ctx.ret_ty = saved_ret
+    xil_scope_truncate(ctx, mark)
+    if ctx.error != "" { return "0" }
+    shadow tuple_tys: str = ""
+    shadow tuple_values: str = ""
+    i = 0
+    while i < cap_tys.len() {
+        if i > 0 {
+            tuple_tys = f"{tuple_tys}, "
+            tuple_values = f"{tuple_values}, "
+        }
+        tuple_tys = f"{tuple_tys}{xil_cpp_type(cap_tys.get(i))}"
+        tuple_values = f"{tuple_values}{cap_values.get(i)}"
+        i += 1
+    }
+    shadow params_code: str = ""
+    i = 0
+    while i < param_names.len() {
+        if i > 0 { params_code = f"{params_code}, " }
+        params_code = f"{params_code}{xil_cpp_type(param_tys.get(i))} {param_names.get(i)}"
+        i += 1
+    }
+    return f"{xil_cpp_type(sig_ty)}([_xp_env = std::make_shared<std::tuple<{tuple_tys}>>({tuple_values})]({params_code}) -> {xil_cpp_type(ret)} " + "{\n" + body_code + "})"
+}

@@ -299,6 +299,39 @@ pulse main() -> int {
     atom ck_summary: CompileSummary = run_compiler("pulse main() -> int { shadow s: Set<Vec<int>> = spawn Set<Vec<int>> {} return s.len() }", ck_toks, ck_nodes, ck_hir, ck_body, ck_diags)
     check("xil: container set element fails loudly", str_contains(xil_emit_module(ck_nodes, ck_summary.module, ck_body).error, "Set element type Vec<int>"))
 
+    // Codegen closures: std::function type, shared snapshot
+    // environment with renamed captures, empty-closure panic
+    // contract, named pulse as a value, untyped parameter
+    // from the expected type; closure Map keys and untyped
+    // parameters without an expected type fail loudly.
+    shadow cl_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow cl_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow cl_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow cl_body: MirBody = spawn MirBody {}
+    shadow cl_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom cl_src: str = "pulse apply(f: pulse(int) -> int, x: int) -> int { return f(x) } pulse double_it(x: int) -> int { return x * 2 } pulse main() -> int { shadow c: int = 0 atom inc = || -> int { c += 1 return c } beam inc() beam apply(|x| x + 1, 41) atom named: pulse(int) -> int = double_it beam named(21) return 0 }"
+    atom cl_summary: CompileSummary = run_compiler(cl_src, cl_toks, cl_nodes, cl_hir, cl_body, cl_diags)
+    atom cl_xil: XilResult = xil_emit_module(cl_nodes, cl_summary.module, cl_body)
+    check("xil: closure type emitted", cl_xil.error == "" && str_contains(cl_xil.code, "std::function<long long(long long)>"))
+    check("xil: closure snapshot env emitted", str_contains(cl_xil.code, "std::make_shared<std::tuple<long long>>(c)") && str_contains(cl_xil.code, "std::get<0>(*_xp_env) += 1"))
+    check("xil: empty closure panic contract emitted", str_contains(cl_xil.code, "called an empty closure (it was never assigned a value)"))
+    check("xil: named pulse value emitted", str_contains(cl_xil.code, "(&::double_it)"))
+    check("xil: untyped closure parameter from expected type", str_contains(cl_xil.code, "(long long x) -> long long"))
+    shadow mk_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow mk_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow mk_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow mk_body: MirBody = spawn MirBody {}
+    shadow mk_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom mk_summary: CompileSummary = run_compiler("pulse main() -> int { shadow m: Map<pulse(int) -> int, int> = spawn Map<pulse(int) -> int, int> {} return m.len() }", mk_toks, mk_nodes, mk_hir, mk_body, mk_diags)
+    check("xil: closure map key fails loudly", str_contains(xil_emit_module(mk_nodes, mk_summary.module, mk_body).error, "Map key type"))
+    shadow ut_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow ut_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow ut_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow ut_body: MirBody = spawn MirBody {}
+    shadow ut_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom ut_summary: CompileSummary = run_compiler("pulse main() -> int { atom f = |x| x + 1 return f(1) }", ut_toks, ut_nodes, ut_hir, ut_body, ut_diags)
+    check("xil: untyped closure parameter fails loudly", str_contains(xil_emit_module(ut_nodes, ut_summary.module, ut_body).error, "closure parameter x without a type"))
+
     // Incremental cache: key depends on source+path+links,
     // records round-trip, stale keys never replay.
     shadow no_libs: Vec<str> = spawn Vec<str> {}

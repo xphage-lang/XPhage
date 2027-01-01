@@ -74,6 +74,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_query_system/src/query_cache.xh \
        bootstrap/compiler/xpcompiler_incremental/src/cache.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/emit.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/closure.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
@@ -122,11 +123,14 @@ ownership checking (XP3001-XP3008, stage-0 codes/messages),
 lint, a real MIR CFG (blocks, terminators, locals;
 reachability + liveness dataflow) and XIL code generation
 for the scalar/str/bool/float subset plus non-generic
-forge/enum/probe and Vec<T>/Map<K, V>/Set<T> containers (pulses, locals,
+forge/enum/probe, Vec<T>/Map<K, V>/Set<T> containers and
+closures (pulses, locals,
 if/while/for-range/for-in, calls, beam, f-strings, spawn
 literals, variant construction, probe/diverge bindings,
-Vec/Map/Set methods and Vec indexing with stage 0's panic contract;
-anything else fails loudly by name) for the full surface
+Vec/Map/Set methods and Vec indexing with stage 0's panic contract,
+closure literals with snapshot captures, named pulses as
+values and calls through closure values; anything else
+fails loudly by name) for the full surface
 grammar the
 examples and stdlib use: generic/declared-only/extern pulses,
 forges/enums, nexus/impl, implicit main, `atom`/`shadow`/`flux`,
@@ -142,11 +146,11 @@ return unknown and a bound against a linked nexus is deferred
 unless an impl in the checked module satisfies it.
 
 Code generation covers the subset above -- examples 01/02
-and forge/enum/probe/Vec/Map/Set programs compile through
+and forge/enum/probe/Vec/Map/Set/closure programs compile through
 `--emit=xil` + a C++ compiler to binaries whose output,
 stderr and exit code match stage 0 exactly -- but
 xpcompiler cannot yet compile itself to a binary: that is
-the stage-2 goal, gated on generic/closure/`~link`
+the stage-2 goal, gated on generic/`~link`
 codegen and driver parity.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.

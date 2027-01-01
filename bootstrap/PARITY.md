@@ -61,16 +61,35 @@ proves it -- never on a claim.
   errors (XP2059/XP2078, already diagnosed by the front
   end); float/container keys or elements (stage 0 XP2074,
   not yet a front-end diagnostic) fail loudly by name in
-  codegen. F-string interpolations are parsed and emitted through the
+  codegen. Closures (`pulse(...) -> ...` types as
+  `std::function`, lambda literals with snapshot captures in
+  a shared heap environment exactly as stage 0's transpiler
+  emits them: mutated captures persist across calls and are
+  shared between copies, never touching the outer binding;
+  globals/flux stay live; named pulses as values; calls
+  through locals, parameters, forge fields, Vec index/get
+  results, call results and immediate lambdas, callee
+  evaluated once with stage 0's empty-closure panic and
+  exit 101; closures passed, returned and stored in Vec/Map
+  values, forge fields and enum payloads; untyped parameters
+  from the expected type; structured closure bodies with
+  if/while/for/probe/beam/break/continue and nested
+  closures). F-string interpolations are parsed and emitted through the
   same expression emitter, so method calls interpolate
   correctly. Gate met for that subset: examples 01/02 and
   forge/enum/probe/Vec/Map/Set programs (nested forge/enum embedding,
   later-declared types, probe return/break/continue arms,
   `ref`/`mut_ref` parameters, implicit main, Vec/Map panic paths)
   emitted, compiled with a C++ compiler and run, output,
-  stderr and exit code byte-identical to stage 0.
+  stderr and exit code byte-identical to stage 0; closure
+  gate programs (the golden closures_basic/empty/toplevel/
+  sized files plus snapshot/nested/compose, Vec/Map/forge/
+  enum storage, higher-order map/filter, captured-container
+  mutation, void/multi-parameter/immediate lambdas, control
+  flow and probe inside closures, live flux, field defaults,
+  fall-off-end panic) likewise byte-identical.
   Unsupported constructs (generic forge/enum/pulse, nexus/impl
-  declarations, `~link`, closures,
+  declarations, `~link`,
   tuple/list spawn, enum discriminants, recursive forge/enum
   definitions, other methods, unsupported types at any use
   site) fail loudly by name. Example 03 still stops at its
@@ -151,7 +170,7 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): closures, generic forge/enum/pulse
+   dependency -- then LLVM): generic forge/enum/pulse
    (monomorphisation), nexus/impl methods, `~link` stdlib
    bodies. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.

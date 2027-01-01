@@ -477,7 +477,7 @@ pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expe
             }
         }
         param_tys.push(param_ty)
-        tc_push(ctx, param_node.text, param_ty, false)
+        tc_push(ctx, param_node.text, param_ty, str_starts_with(param_node.aux, "mut_ref"))
         position += 1
         param = param_node.c
     }

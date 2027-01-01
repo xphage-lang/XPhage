@@ -25,6 +25,18 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) XIL codegen now compiles
+  closures: `pulse(...) -> ...` types, lambda literals with
+  snapshot captures in a shared heap environment (mutated
+  captures persist across calls and are shared between
+  copies, never touching the outer binding; globals/flux
+  stay live), named pulses as values, calls through locals,
+  parameters, forge fields, Vec index/get results, call
+  results and immediate lambdas with the empty-closure
+  panic contract, and closures passed, returned and stored
+  in Vec/Map values, forge fields and enum payloads.
+  Generic/nexus/impl/`~link` codegen still fails loudly by
+  name; xpcompiler is not yet self-hosting.
 - `--message-format=json` (rustc-style): one JSON object per
   diagnostic on stderr with message, code, level, primary and
   secondary spans, help children and the rendered text, for

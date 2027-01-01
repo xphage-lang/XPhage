@@ -442,6 +442,13 @@ pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
         shadow kind: int = ND_ATOM
         if tok.text == "shadow" || tok.text == "flux" { kind = ND_SHADOW }
         atom node: int = ast_new(nodes, kind, name.text, tok.lo, name.hi)
+        if tok.text == "flux" {
+            // value=1 marks flux: module-level mutable state,
+            // live inside closures rather than snapshot-captured.
+            shadow fdecl = nodes.get(node)
+            fdecl.value = 1
+            nodes.set(node, fdecl)
+        }
         if p_eat(p, toks, ":") {
             shadow decl = nodes.get(node)
             decl.aux = p_parse_type(p, toks)

@@ -374,7 +374,7 @@ pulse tc_pulse(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int, self
             atom default_ty: int = tc_expr(ctx, nodes, param_node.a, param_ty, diags)
             tc_expect(ctx, param_ty, default_ty, param_node, "default value", false, diags)
         }
-        tc_push(ctx, param_node.text, param_ty, false)
+        tc_push(ctx, param_node.text, param_ty, str_starts_with(param_node.aux, "mut_ref"))
         param = param_node.c
     }
     if node.b >= 0 { tc_block(ctx, nodes, node.b, diags) }
