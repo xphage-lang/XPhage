@@ -43,8 +43,8 @@ AST.
 ## Design
 
 Types are structured arena values (`xpcompiler_middle::ty`),
-not name codes: unknown (error recovery / `~link` signatures
-not loaded), named parameter (`T`, `Self`), inference
+not name codes: unknown (error recovery / signatures not in
+the module), named parameter (`T`, `Self`), inference
 variable, constructor (`Vec<T>`, `Option<T>`, a forge/enum,
 sized numerics), tuple, pulse (closure) type, and the
 `ref`/`mut_ref`/`own` qualifiers as wrappers that unification
@@ -86,15 +86,14 @@ builtin `Vec`/`Map`/`Set`/`str` method tables.
 
 ## Honest limits
 
-- Declarations are collected from the module being checked.
-  A `~link`-ed stdlib pulse's signature is not loaded, so a
-  call to it returns unknown and its arguments are checked
-  only for internal consistency — the same limit borrowck
-  records for `own` sinks. Likewise an obligation against a
-  nexus declared in a linked module is deferred (no XP2012)
-  unless an impl in this module satisfies it, because the
-  linked module may provide the impl; a nexus declared in
-  this module is checked in full.
+- Linked stdlib declarations are merged into the module
+  being checked (bodies included), so a `~link`-ed pulse's
+  signature is checked in full and an obligation against a
+  linked nexus resolves against the linked impls. The
+  remaining name-only surface is other input files of a
+  multi-file program and unresolved package links: calls
+  into those return unknown and their bound obligations
+  stay deferred.
 - No subtyping or coercion beyond qualifier stripping and
   the numeric aliases (`int` = `i64`, `float` = `f64`,
   `byte` = `u8`); sized numerics must match exactly

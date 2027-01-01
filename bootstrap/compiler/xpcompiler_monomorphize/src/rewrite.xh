@@ -843,21 +843,39 @@ pulse monomorphize_module(nodes: mut_ref Vec<Node>, module: int) -> MonoResult {
             ctx.gen_kinds.push(node.kind)
             ctx.gen_params.push(mono_join_newline(mono_generic_params(node.generics)))
         } else {
-            mono_append_item(ctx, nodes, cloned)
+            // Linked declarations are appended only when
+            // reached (reach.xh); the program's own items
+            // and linked top-level statements always enter.
+            if !(mono_is_linked(node) && mono_reach_gated(node)) {
+                mono_append_item(ctx, nodes, cloned)
+            }
             plain_items.push(cloned)
         } } }
         item = nodes.get(item).c
     }
     mono_collect_methods(ctx, nodes, nexus_items, impl_items, plain_items)
-    // ~link stdlib bodies are a later phase; name that
-    // phase, not the first generic type it would have
-    // provided (Option<int> from ~link "core").
+    // A remaining ~link item names a package/path the
+    // driver could not resolve to a stdlib module (stdlib
+    // links are merged and consumed before this pass):
+    // fail loudly by name until package loading exists.
     shadow li: int = 0
     while li < plain_items.len() {
         atom lnode = nodes.get(plain_items.get(li))
         if lnode.kind == ND_IDENT && lnode.aux == "link" {
-            result.error = "~link stdlib modules"
+            result.error = f"~link {lnode.text} (not a stdlib module)"
             return result
+        }
+        li += 1
+    }
+    // Emit only the linked declarations the program reaches
+    // (reach.xh); unreachable stdlib bodies, declared-only
+    // runtime signatures included, are not obligations.
+    atom reachable: Vec<int> = mono_reachable_items(ctx, nodes, plain_items)
+    li = 0
+    while li < plain_items.len() {
+        atom lnode = nodes.get(plain_items.get(li))
+        if mono_is_linked(lnode) && mono_reach_gated(lnode) && reachable.get(li) == 1 {
+            mono_append_item(ctx, nodes, plain_items.get(li))
         }
         li += 1
     }
@@ -887,11 +905,13 @@ pulse monomorphize_module(nodes: mut_ref Vec<Node>, module: int) -> MonoResult {
     }
     ctx.global_count = ctx.scope_names.len()
     // Concretise plain declared types, instantiating every
-    // generic type they mention.
+    // generic type they mention. Unreached linked
+    // declarations are skipped: their signature types are
+    // not obligations either.
     i = 0
     while i < plain_items.len() {
         atom node = nodes.get(plain_items.get(i))
-        if node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM {
+        if reachable.get(i) == 1 && (node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM) {
             mono_concretize_decl_types(ctx, nodes, plain_items.get(i))
         }
         i += 1
@@ -906,7 +926,7 @@ pulse monomorphize_module(nodes: mut_ref Vec<Node>, module: int) -> MonoResult {
     i = 0
     while i < plain_items.len() {
         atom node = nodes.get(plain_items.get(i))
-        if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        if (node.kind == ND_ATOM || node.kind == ND_SHADOW) && reachable.get(i) == 1 {
             shadow ty: str = node.aux
             if ty != "" {
                 atom concrete: str = mono_instantiate_type(ctx, nodes, ty)
@@ -940,7 +960,7 @@ pulse monomorphize_module(nodes: mut_ref Vec<Node>, module: int) -> MonoResult {
     }
     i = 0
     while i < plain_items.len() {
-        if nodes.get(plain_items.get(i)).kind == ND_PULSE {
+        if reachable.get(i) == 1 && nodes.get(plain_items.get(i)).kind == ND_PULSE {
             mono_rewrite_pulse_body(ctx, nodes, plain_items.get(i))
         }
         i += 1
@@ -948,7 +968,7 @@ pulse monomorphize_module(nodes: mut_ref Vec<Node>, module: int) -> MonoResult {
     i = 0
     while i < plain_items.len() {
         atom kind: int = nodes.get(plain_items.get(i)).kind
-        if kind == ND_FORGE || kind == ND_ENUM {
+        if reachable.get(i) == 1 && (kind == ND_FORGE || kind == ND_ENUM) {
             mono_rewrite_type_defaults(ctx, nodes, plain_items.get(i))
         }
         i += 1

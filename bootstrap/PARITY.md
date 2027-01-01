@@ -103,8 +103,8 @@ proves it -- never on a claim.
   nested/explicit/recursive generics, generic containers,
   closures over generic pulses, bound parameters, generic
   calls in f-strings and probe scrutinees) likewise
-  byte-identical, except the two golden files that use
-  `~link "core"`, which stop loudly at the `~link` phase.
+  byte-identical, including the two golden files that use
+  `~link "core"`.
   Nexus/impl methods desugar in `xpcompiler_monomorphize`
   to pulses with an explicit receiver -- `mut_ref self`
   when the body mutates through `self` (directly, through
@@ -120,16 +120,37 @@ proves it -- never on a claim.
   impls, default override, `Self::` associated calls,
   method calls in f-strings, explicit-`self` closure
   factories, method-over-closure-field shadowing) likewise
-  byte-identical. Realm declarations are not parsed yet and
-  stop loudly in the front end. Unsupported constructs
-  (`~link`, tuple/list spawn, enum discriminants, recursive
+  byte-identical. `~link` stdlib bodies load and merge
+  ahead of the program, dependencies first, each module
+  once (the driver's transitive closure plus the interface
+  merge, mirroring stage 0's resolve_stdlib_links; library
+  root from $XPHAGE_HOME, ./library or ../library; a typo
+  one edit from a stdlib name and a missing module file
+  are XP2071, as stage 0). Linked declarations are
+  reach-gated in codegen (monomorphize/reach.xh): only the
+  linked pulses/types/globals the program reaches are
+  emitted, so an unreached declared-only runtime signature
+  or unsupported stdlib body is not an obligation, while a
+  reached one fails loudly by name. Gate: examples 01/02/
+  03/04/07 and core/string/collections/algo helper programs
+  byte-identical to stage 0, including the option_unwrap
+  panic path; examples 05/06 stop loudly at reached
+  declared-only runtime pulses (xprt_task_spawn,
+  xprt_crypt_hash), 08 at recursive forge/enum definitions,
+  09 at a reached declared-only runtime pulse. The panic
+  builtin and the str byte_at/char_len_at/slice methods
+  the stdlib bodies are written with emit with stage 0's
+  panic contract; char_at stays loud (this backend's char
+  is a C++ char, stage 0's is a Unicode scalar). Realm
+  declarations are not parsed yet and stop loudly in the
+  front end. Unsupported constructs (unresolved package
+  `~link`, tuple/list spawn, enum discriminants, recursive
   forge/enum definitions, unsupported types at any use
-  site) fail loudly by name. Example 03 still stops at its
-  `~link "core"` line (Result/Option are generic stdlib
-  enums), so it is not yet a codegen gate.
+  site) fail loudly by name.
 - Incremental check is wired in the driver (default on,
   `--no-incremental` to bypass): results cache under a
-  fingerprint of source + path + linked names + compiler
+  fingerprint of source + path + linked module bodies +
+  compiler
   version in `.xpcompiler-cache/` and replay diagnostics +
   summary on a hit. Measured on `library/string/string.xh`:
   0.400s cold, 0.009s cached.
@@ -141,8 +162,8 @@ statements, atom/shadow/flux, if/elif/else, while, for/range
 arms), closures, spawn literals (struct/Vec/Map/Set, nested
 generics `Vec<Vec<int>>`), tuple literals, index, field, `::`
 paths, generic calls, `?` try, bitwise/shift, numeric suffixes
-(`0u8`), f-strings, `~link` with real stdlib name loading
-(transitive), multi-file programs.
+(`0u8`), f-strings, `~link` with real stdlib body loading
+(transitive, dependencies first), multi-file programs.
 
 Diagnostics: XP1002/XP1003/XP1005/XP1006 parse, XP2001
 unresolved, XP2030 atom assignment, XP2065 type mismatch,
@@ -171,14 +192,13 @@ variant, XP2022 duplicate impl, XP2023 orphan impl, XP2042
 XP2052 unsigned negation, XP2055 char arithmetic, XP2057/
 XP2058 str methods, XP2059 indexing, XP2060 closure
 parameter, XP2065 mismatched types, XP2078 iterating a
-non-Vec. Known limit: declarations come from the module
-being checked, so a `~link`-ed stdlib pulse's signature is
-not loaded (its call returns unknown, its arguments are
-checked only internally) and an obligation against a linked
-nexus is deferred unless an impl in the checked module
-satisfies it, because the linked module may provide the
-impl; a nexus declared in the checked module is checked in
-full. Parser now also keeps explicit generic call arguments,
+non-Vec. Linked stdlib declarations are merged into the
+module being checked, so a `~link`-ed pulse's signature
+type-checks and a bound against a linked nexus is checked
+against the linked impls; the remaining name-only surface
+is other input files of a multi-file program and
+unresolved package links, whose obligations stay deferred.
+Parser now also keeps explicit generic call arguments,
 associated (`pulse`-marked) methods, inherent and generic
 impls, and char literals as their own node kind.
 
@@ -192,18 +212,18 @@ XP3001 use after move, XP3002 double mutable borrow in one
 call, XP3003 mutation through a read-only `ref`, XP3004 loop
 move, XP3005 return `ref` to a local, XP3006 move borrowed
 into `own`, XP3007 stored borrow, XP3008 invalidated borrow
-or container iteration. Known limit: callee signatures are
-collected from the module being checked, so an `own`
-parameter of a `~link`-ed stdlib pulse is not yet a move sink;
-capsule (XP3009), zone (XP3010-XP3014), task (XP3015-XP3019)
+or container iteration. Linked stdlib signatures are merged,
+so an `own` parameter of a `~link`-ed pulse is a move sink.
+Capsule (XP3009), zone (XP3010-XP3014), task (XP3015-XP3019)
 and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 ## Next phases, in order
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): `~link`
-   stdlib bodies, realm declarations. Gate per construct: examples using it compile to
+   dependency -- then LLVM): realm declarations, the `?`
+   try operator, recursive forge/enum definitions, reached
+   declared-only runtime pulses. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.
 2. **MIR operand lowering + transforms**: expressions to
    operands/temporaries, move-path dataflow for borrowck

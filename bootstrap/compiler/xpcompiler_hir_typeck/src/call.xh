@@ -205,7 +205,8 @@ pulse tc_method_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, 
         tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
         return infer_unknown(ctx.infer)
     }
-    // A type from a linked module: its impls are not loaded.
+    // A type whose impls are not in this module (another
+    // input file, an unresolved package link): unknown.
     tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
     return infer_unknown(ctx.infer)
 }
@@ -333,9 +334,10 @@ pulse tc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
             shadow no_vars: Vec<int> = spawn Vec<int> {}
             return tc_call_signature(ctx, nodes, pulse_node, node, arg_nodes, expected, none, no_vars, diags)
         }
-        // A ~link-ed stdlib pulse: its signature is not
-        // loaded, so the result is unknown and the arguments
-        // are checked only for internal consistency.
+        // A pulse whose signature is not in this module
+        // (another input file, an unresolved package link):
+        // the result is unknown and the arguments are
+        // checked only for internal consistency.
         tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
         return infer_unknown(ctx.infer)
     }

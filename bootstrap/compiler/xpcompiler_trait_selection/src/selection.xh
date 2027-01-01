@@ -4,9 +4,11 @@
 // a type parameter in the environment satisfies it, or an
 // impl whose header unifies with the type does -- nested
 // bounds on the impl's own generics become nested
-// obligations. With an unbound variable, or a nexus declared
-// in a ~link-ed module whose impls are not loaded, the
-// answer is "deferred", never a guessed error.
+// obligations. With an unbound variable, or a nexus whose
+// impls are not in this module (another input file, an
+// unresolved package link), the answer is "deferred",
+// never a guessed error. Linked stdlib impls are merged,
+// so a bound against a linked nexus resolves for real.
 //
 // The same registry validates impls against their nexus
 // (XP2015 missing method, XP2016 unknown nexus, XP2017
@@ -260,9 +262,9 @@ pulse trait_try_method_impl(ctx: mut_ref InferCtx, db: ref DeclDb, nodes: ref Ve
 
 // Select the method for a receiver: inherent impl, then
 // nexus impls, then a bound on a type parameter. When the
-// receiver is a parameter whose bound nexus is declared in
-// a linked module, the hit is deferred (the method may
-// exist there; its signature is not loaded).
+// receiver is a parameter whose bound nexus is not in this
+// module, the hit is deferred (the method may exist
+// there; its signature is not loaded).
 pulse trait_select_method(ctx: mut_ref InferCtx, db: ref DeclDb, nodes: ref Vec<Node>, recv: int, method: str, assoc_wanted: bool, env_names: ref Vec<str>, env_bounds: ref Vec<str>, lib_names: ref Vec<str>, hit: mut_ref MethodHit) -> bool {
     atom resolved: int = infer_resolve(ctx, recv)
     if resolved < 0 || resolved >= ctx.tys.len() { return false }

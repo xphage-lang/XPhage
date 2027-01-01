@@ -8,10 +8,11 @@
 // their target type text. Node indices point into the AST
 // arena; the registry copies no declaration bodies.
 //
-// Known limit, shared with borrowck: declarations come from
-// the module being checked. A ~link-ed stdlib module exports
-// names to the driver, not signatures, so a linked pulse or
-// nexus is known to exist but its shape is not in here.
+// Linked stdlib declarations are merged into the module
+// before this registry is collected (interface/link.xh), so
+// a ~link-ed pulse or nexus is in here with its shape. The
+// remaining name-only surface is other input files of a
+// multi-file program and unresolved package links.
 
 forge DeclDb {
     pulse_names: Vec<str> = spawn Vec<str> {}

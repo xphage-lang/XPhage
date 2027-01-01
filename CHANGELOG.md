@@ -25,6 +25,25 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) now loads `~link` stdlib
+  bodies: the driver resolves the transitive closure
+  (dependencies first, each module once; library root from
+  $XPHAGE_HOME, ./library or ../library) and the interface
+  merges the declarations ahead of the program, mirroring
+  the main compiler. Linked signatures type-check, linked
+  `own` parameters are move sinks, and linked generic
+  declarations specialise in XIL codegen; only linked
+  declarations the program reaches are emitted, so an
+  unreached declared-only runtime signature does not block
+  codegen, while a reached one fails loudly by name. A
+  `~link` typo one edit from a stdlib name and a missing
+  module file are XP2071, as the main compiler; an
+  unresolved package link fails loudly in codegen. The
+  panic builtin and str byte_at/char_len_at/slice methods
+  now emit with the main compiler's panic contract.
+  Examples 03/04/07 compile through xpcompiler to binaries
+  matching the main compiler byte for byte; xpcompiler is
+  not yet self-hosting.
 - xpcompiler (bootstrap compiler) XIL codegen now compiles
   nexus/impl methods: impl methods and inherited nexus
   default methods desugar to pulses with an explicit
@@ -33,9 +52,8 @@ of the release notes, not an afterthought.
   as the main compiler; `ref self` otherwise), associated
   functions take no receiver, generic impls specialise per
   receiver type, and nexus-bound dispatch resolves per
-  specialization. Realm declarations and `~link` codegen
-  still fail loudly by name; xpcompiler is not yet
-  self-hosting.
+  specialization. Realm declarations still fail loudly by
+  name; xpcompiler is not yet self-hosting.
 - xpcompiler (bootstrap compiler) XIL codegen now compiles
   generic forge/enum/pulse declarations: a new
   `xpcompiler_monomorphize` module specialises them

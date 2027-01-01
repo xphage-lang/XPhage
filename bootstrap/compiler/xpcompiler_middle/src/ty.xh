@@ -1,6 +1,6 @@
 // xpcompiler_middle/ty -- structured types (rustc_middle::ty).
 // A type is an arena value addressed by index, like AST nodes:
-//   TY_UNKNOWN  error recovery / a ~link signature not loaded;
+//   TY_UNKNOWN  error recovery / a signature not in module;
 //               unifies with anything so one error does not
 //               cascade into a page of follow-on errors
 //   TY_PARAM    a named generic parameter (T, Self); only ever

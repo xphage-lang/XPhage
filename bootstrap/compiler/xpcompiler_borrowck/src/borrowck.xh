@@ -17,9 +17,9 @@
 // Branch state merges as moved-in-either-branch (use after a
 // possible move is XP3001), loops merge pre-loop with body-end
 // state, and assignment re-initialises a moved place.
-// Known limit: signatures are collected from the module being
-// checked, so an `own` parameter of a ~link-ed stdlib pulse is
-// not yet seen as a move sink (full type inference phase).
+// Linked stdlib signatures are merged into the module being
+// checked, so an `own` parameter of a ~link-ed pulse is a
+// move sink like any other.
 
 forge BorrowCtx {
     names: Vec<str> = spawn Vec<str> {}

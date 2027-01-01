@@ -1,0 +1,151 @@
+// xpcompiler_interface/link -- `~link` stdlib body loading.
+//
+// Stage 0 resolves a `~link "core"` line by locating
+// library/core/core.xh, parsing it like any source file and
+// merging its declarations -- bodies included -- ahead of the
+// program being compiled, dependencies first, each module at
+// most once (compiler/xphage_interface/src/
+// interface_multifile.cpp, resolve_stdlib_links). This file
+// is the same merge for xpcompiler: the driver reads the
+// linked module sources from disk (transitively, in
+// dependency order) and hands them here; each is lexed and
+// parsed into the same arena and its items are spliced in
+// front of the program's own items, so signatures, nexus
+// declarations, impls and bodies are all visible to resolve,
+// type checking, borrow checking and code generation -- not
+// just the exported names the driver used to collect.
+//
+// A merged item is marked by adding 2 to its node `value`
+// (flux globals already carry value 1, so a linked flux
+// global is 3; an extern block's first signature carries 1
+// likewise). Code generation uses the mark to emit only the
+// linked declarations the program actually reaches, the
+// demand-driven rule generic declarations already follow:
+// an unused stdlib pulse with an unsupported construct (or a
+// declared-only runtime signature) must not block a program
+// that never calls it, exactly as stage 0's Lysogen backend
+// only emits reachable code.
+//
+// `~link` lines naming a stdlib module are consumed by the
+// merge. A `~link` naming anything else (a Spore package, a
+// project path) is left in the module, as stage 0 leaves it:
+// checking proceeds and code generation fails loudly by
+// name until package loading exists. A bare name one edit
+// away from a stdlib module is a typo (stage 0 XP2071); the
+// driver reports it before the pipeline runs.
+//
+// Known limit: node spans of merged items are offsets into
+// their own module source, while the driver renders
+// diagnostics against the program source, so a diagnostic
+// inside a linked body renders with the program's file name
+// and a position computed in the wrong text. The code and
+// message are exact; the position is not. Per-file spans are
+// a later phase (stage 0 carries a file in every span).
+
+// The stdlib module names stage 0 resolves; keep in step
+// with stdlib_module_names() in interface_multifile.cpp.
+pulse link_is_stdlib(name: str) -> bool {
+    if name == "core" || name == "io" || name == "math" { return true }
+    if name == "string" || name == "collections" || name == "algo" { return true }
+    if name == "net" || name == "os" || name == "crypt" { return true }
+    if name == "ai" || name == "solver" || name == "json" { return true }
+    if name == "task" || name == "gfx" || name == "csv" { return true }
+    if name == "regex" || name == "datetime" || name == "world" { return true }
+    if name == "ffi" || name == "process" || name == "clock" { return true }
+    if name == "filelock" || name == "signal" || name == "mmap" { return true }
+    if name == "agent" || name == "bytes" || name == "toml" { return true }
+    if name == "semver" || name == "diagnostics" || name == "glob" { return true }
+    if name == "proptest" { return true }
+    return false
+}
+
+// The parser records the link target as the string token
+// text, quotes included.
+pulse link_target_name(text: str) -> str {
+    if text.len() >= 2 && text.byte_at(0) == 34u8 {
+        return text.slice(1, text.len() - 1)
+    }
+    return text
+}
+
+pulse link_is_link_item(nodes: ref Vec<Node>, idx: int) -> bool {
+    atom node = nodes.get(idx)
+    return node.kind == ND_IDENT && node.aux == "link"
+}
+
+// Splice the linked module sources into `module`, ahead of
+// its own items. Returns the number of items merged.
+pulse link_merge_sources(nodes: mut_ref Vec<Node>, module: int, lib_sources: ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+    if module < 0 || lib_sources.len() == 0 { return 0 }
+    // The program's own items, with consumed stdlib `~link`
+    // lines removed (an unrecognised target stays).
+    shadow own_first: int = -1
+    shadow own_last: int = -1
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom next: int = nodes.get(item).c
+        shadow keep: int = 1
+        if link_is_link_item(nodes, item) && link_is_stdlib(link_target_name(nodes.get(item).text)) {
+            keep = 0
+        }
+        if keep == 1 {
+            shadow kept = nodes.get(item)
+            kept.c = -1
+            nodes.set(item, kept)
+            if own_first < 0 {
+                own_first = item
+            } else {
+                shadow prev = nodes.get(own_last)
+                prev.c = item
+                nodes.set(own_last, prev)
+            }
+            own_last = item
+        }
+        item = next
+    }
+    // Linked items in the order the driver resolved them
+    // (dependencies first), marked as linked, their own
+    // `~link` lines dropped: the driver already followed
+    // them transitively.
+    shadow merged_first: int = -1
+    shadow merged_last: int = -1
+    shadow merged: int = 0
+    shadow si: int = 0
+    while si < lib_sources.len() {
+        shadow lib_toks: Vec<Token> = spawn Vec<Token> {}
+        lex(lib_sources.get(si), lib_toks, diags)
+        atom lib_module: int = parse_module(lib_toks, nodes, diags)
+        shadow lib_item: int = nodes.get(lib_module).a
+        while lib_item >= 0 {
+            atom next: int = nodes.get(lib_item).c
+            if !link_is_link_item(nodes, lib_item) {
+                shadow marked = nodes.get(lib_item)
+                marked.value += 2
+                marked.c = -1
+                nodes.set(lib_item, marked)
+                if merged_first < 0 {
+                    merged_first = lib_item
+                } else {
+                    shadow prev = nodes.get(merged_last)
+                    prev.c = lib_item
+                    nodes.set(merged_last, prev)
+                }
+                merged_last = lib_item
+                merged += 1
+            }
+            lib_item = next
+        }
+        si += 1
+    }
+    if merged_last >= 0 {
+        shadow tail = nodes.get(merged_last)
+        tail.c = own_first
+        nodes.set(merged_last, tail)
+    } else {
+        merged_first = own_first
+    }
+    shadow module_node = nodes.get(module)
+    module_node.a = merged_first
+    nodes.set(module, module_node)
+    return merged
+}

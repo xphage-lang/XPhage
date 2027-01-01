@@ -377,6 +377,88 @@ pulse main() -> int {
     atom ua_summary: CompileSummary = run_compiler("forge P { x: int = 0 } pulse main() -> int { atom a = P::nothing() return a.x }", ua_toks, ua_nodes, ua_hir, ua_body, ua_diags)
     check("xil: unknown associated function fails loudly", str_contains(xil_emit_module(ua_nodes, ua_summary.module, ua_body).error, "associated function P::nothing"))
 
+    // ~link stdlib bodies (xpcompiler_interface/link.xh):
+    // merged declarations carry signatures and bodies, so a
+    // linked pulse type-checks, its `own` parameter is a
+    // move sink, a generic stdlib enum specialises in
+    // codegen, and an unreached declared-only linked pulse
+    // is not a codegen obligation while a reached one fails
+    // loudly by name. An unresolved package link likewise.
+    shadow link_lib: Vec<str> = spawn Vec<str> {}
+    link_lib.push("enum Opt<T> { Some(T) None } pulse opt_or<T>(o: Opt<T>, fallback: T) -> T { probe o { diverge Opt.Some(v) -> { return v } diverge Opt.None -> { return fallback } } return fallback } pulse consume_linked(xs: own Vec<int>) -> int { return xs.len() } pulse linked_double(x: int) -> int { return x * 2 } extern \"C\" pulse xprt_linked_thing(x: int) -> int")
+    shadow lk_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow lk_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow lk_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow lk_body: MirBody = spawn MirBody {}
+    shadow lk_diags: Vec<Diag> = spawn Vec<Diag> {}
+    shadow no_names: Vec<str> = spawn Vec<str> {}
+    atom lk_src: str = "~link \"core\" pulse main() -> int { atom o: Opt<int> = Opt.Some(41) atom v: int = opt_or(o, 0) beam v + linked_double(1) return 0 }"
+    atom lk_summary: CompileSummary = run_compiler_with_link_sources(lk_src, no_names, link_lib, lk_toks, lk_nodes, lk_hir, lk_body, lk_diags)
+    check("link: merged bodies check clean", lk_summary.diagnostics == 0)
+    atom lk_xil: XilResult = xil_emit_module(lk_nodes, lk_summary.module, lk_body)
+    check("link: generic stdlib enum specialises", lk_xil.error == "" && str_contains(lk_xil.code, "struct Opt__int") && str_contains(lk_xil.code, "opt_or__int"))
+    check("link: reached linked pulse emitted", str_contains(lk_xil.code, "linked_double"))
+    check("link: unreached declared-only pruned", !str_contains(lk_xil.code, "xprt_linked_thing") && !str_contains(lk_xil.code, "consume_linked"))
+    shadow lt_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow lt_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow lt_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow lt_body: MirBody = spawn MirBody {}
+    shadow lt_diags: Vec<Diag> = spawn Vec<Diag> {}
+    run_compiler_with_link_sources("~link \"core\" pulse main() -> int { atom s: str = linked_double(1) beam s return 0 }", no_names, link_lib, lt_toks, lt_nodes, lt_hir, lt_body, lt_diags)
+    shadow lt_found: int = 0
+    shadow lt_i: int = 0
+    while lt_i < lt_diags.len() {
+        if lt_diags.get(lt_i).code == "XP2065" { lt_found += 1 }
+        lt_i += 1
+    }
+    check("link: linked signature type-checks", lt_found >= 1)
+    shadow lo_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow lo_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow lo_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow lo_body: MirBody = spawn MirBody {}
+    shadow lo_diags: Vec<Diag> = spawn Vec<Diag> {}
+    run_compiler_with_link_sources("~link \"core\" pulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} beam consume_linked(xs) beam xs.len() return 0 }", no_names, link_lib, lo_toks, lo_nodes, lo_hir, lo_body, lo_diags)
+    shadow lo_found: int = 0
+    shadow lo_i: int = 0
+    while lo_i < lo_diags.len() {
+        if lo_diags.get(lo_i).code == "XP3001" { lo_found += 1 }
+        lo_i += 1
+    }
+    check("link: linked own parameter is a move sink", lo_found == 1)
+    shadow lx_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow lx_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow lx_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow lx_body: MirBody = spawn MirBody {}
+    shadow lx_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom lx_summary: CompileSummary = run_compiler_with_link_sources("~link \"core\" pulse main() -> int { return xprt_linked_thing(1) }", no_names, link_lib, lx_toks, lx_nodes, lx_hir, lx_body, lx_diags)
+    check("link: reached declared-only fails loudly", str_contains(xil_emit_module(lx_nodes, lx_summary.module, lx_body).error, "xprt_linked_thing"))
+    shadow lp_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow lp_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow lp_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow lp_body: MirBody = spawn MirBody {}
+    shadow lp_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom lp_summary: CompileSummary = run_compiler("~link \"some-package\" pulse main() -> int { return 0 }", lp_toks, lp_nodes, lp_hir, lp_body, lp_diags)
+    check("link: unresolved package link fails loudly", str_contains(xil_emit_module(lp_nodes, lp_summary.module, lp_body).error, "some-package"))
+    check("link: stdlib name table", link_is_stdlib("core") && link_is_stdlib("proptest") && !link_is_stdlib("some-package"))
+    // Sized literal suffixes and the panic/str builtins the
+    // stdlib bodies are written with.
+    shadow sz_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow sz_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow sz_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow sz_body: MirBody = spawn MirBody {}
+    shadow sz_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom sz_summary: CompileSummary = run_compiler("pulse main() -> int { atom s: str = \"hi\" beam s.byte_at(0) == 104u8 beam s.slice(0, 1) beam 0xFFu32 return 0 }", sz_toks, sz_nodes, sz_hir, sz_body, sz_diags)
+    atom sz_xil: XilResult = xil_emit_module(sz_nodes, sz_summary.module, sz_body)
+    check("xil: sized suffix stripped, not merged", sz_xil.error == "" && str_contains(sz_xil.code, "104") && !str_contains(sz_xil.code, "1048") && str_contains(sz_xil.code, "0xFF"))
+    check("xil: str byte_at/slice emitted", str_contains(sz_xil.code, "xp_str_byte_at") && str_contains(sz_xil.code, "xp_str_slice"))
+    shadow pn_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow pn_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow pn_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow pn_body: MirBody = spawn MirBody {}
+    shadow pn_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom pn_summary: CompileSummary = run_compiler("pulse main() -> int { panic(\"boom\") return 0 }", pn_toks, pn_nodes, pn_hir, pn_body, pn_diags)
+    check("xil: panic builtin emitted", str_contains(xil_emit_module(pn_nodes, pn_summary.module, pn_body).code, "xp_panic(std::string(\"boom\"))"))
+
     // Incremental cache: key depends on source+path+links,
     // records round-trip, stale keys never replay.
     shadow no_libs: Vec<str> = spawn Vec<str> {}

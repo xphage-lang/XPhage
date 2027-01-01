@@ -9,13 +9,20 @@
 ~link "collections"
 
 // ---- ~link loading -------------------------------------------------
-// A linked stdlib module exports its top-level pulse/forge/enum/
-// nexus names. The driver reads library/<name>/<name>.xh (and the
-// ../library form, for running inside a subfolder), collects those
-// names, and follows nested ~link lines transitively -- the same
-// modules the stage-0 compiler would link, never a hardcoded list.
+// A `~link "core"` line loads the stdlib module's bodies, not
+// just its names: the driver reads library/<name>/<name>.xh,
+// follows nested ~link lines transitively (dependencies
+// first, each module once -- stage 0's resolve_stdlib_links
+// order), and hands the sources to the interface merge
+// (xpcompiler_interface/link.xh). Library root resolution
+// mirrors stage 0: $XPHAGE_HOME/library, then ./library, then
+// ../library for running inside a subfolder. An unrecognised
+// target is a package link and is left alone, except a bare
+// name one edit from a stdlib module, which is a typo
+// (stage 0 XP2071). A stdlib module whose file cannot be
+// found is XP2071 too, never a silent name-only fallback.
 
-pulse driver_collect_names(source: str, names: mut_ref Vec<str>, links: mut_ref Vec<str>) -> int {
+pulse driver_collect_links(source: str, links: mut_ref Vec<str>) -> int {
     atom lines: Vec<str> = str_split_lines(source)
     shadow i: int = 0
     while i < lines.len() {
@@ -27,6 +34,19 @@ pulse driver_collect_names(source: str, names: mut_ref Vec<str>, links: mut_ref 
                 if close > open { links.push(line.slice(open + 1, close)) }
             }
         }
+        i += 1
+    }
+    return links.len()
+}
+
+// Top-level declaration names of one source, for the
+// name-only visibility other input files of a multi-file
+// program get (their bodies are checked as their own file).
+pulse driver_collect_names(source: str, names: mut_ref Vec<str>) -> int {
+    atom lines: Vec<str> = str_split_lines(source)
+    shadow i: int = 0
+    while i < lines.len() {
+        atom line: str = str_trim(lines.get(i))
         shadow kw_len: int = 0
         if str_starts_with(line, "pulse ") { kw_len = 6 }
         if str_starts_with(line, "forge ") { kw_len = 6 }
@@ -44,32 +64,168 @@ pulse driver_collect_names(source: str, names: mut_ref Vec<str>, links: mut_ref 
     return names.len()
 }
 
-pulse driver_load_links(source: str, names: mut_ref Vec<str>) -> int {
-    shadow queue: Vec<str> = spawn Vec<str> {}
-    shadow seen: Vec<str> = spawn Vec<str> {}
-    driver_collect_names(source, names, queue)
-    shadow qi: int = 0
-    while qi < queue.len() {
-        atom lib: str = queue.get(qi)
-        qi += 1
-        if vec_contains(seen, lib) { continue }
-        seen.push(lib)
+pulse driver_read_library_module(lib: str) -> str {
+    shadow home: str = ""
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(v) -> { home = v }
+        diverge Option.None -> { home = "" }
+    }
+    shadow roots: Vec<str> = spawn Vec<str> {}
+    if home != "" { roots.push(f"{home}/library") }
+    roots.push("library")
+    roots.push("../library")
+    shadow i: int = 0
+    while i < roots.len() {
         shadow text: str = ""
-        probe io_read(f"library/{lib}/{lib}.xh") {
+        probe io_read(f"{roots.get(i)}/{lib}/{lib}.xh") {
             diverge Result.Ok(t) -> { text = t }
             diverge Result.Err(e) -> { text = "" }
         }
-        if text == "" {
-            probe io_read(f"../library/{lib}/{lib}.xh") {
-                diverge Result.Ok(t) -> { text = t }
-                diverge Result.Err(e) -> { text = "" }
+        if text != "" { return text }
+        i += 1
+    }
+    return ""
+}
+
+// One edit (insert/delete/substitute) from a stdlib name?
+// Stage 0 caps the distance at 1 so real package names
+// (cli, test, log, http, rand) never trip the typo check.
+pulse driver_link_typo_of(name: str) -> str {
+    shadow modules: Vec<str> = spawn Vec<str> {}
+    modules.push("core") modules.push("io") modules.push("math")
+    modules.push("string") modules.push("collections") modules.push("algo")
+    modules.push("net") modules.push("os") modules.push("crypt")
+    modules.push("ai") modules.push("solver") modules.push("json")
+    modules.push("task") modules.push("gfx") modules.push("csv")
+    modules.push("regex") modules.push("datetime") modules.push("world")
+    modules.push("ffi") modules.push("process") modules.push("clock")
+    modules.push("filelock") modules.push("signal") modules.push("mmap")
+    modules.push("agent") modules.push("bytes") modules.push("toml")
+    modules.push("semver") modules.push("diagnostics") modules.push("glob")
+    modules.push("proptest")
+    shadow mi: int = 0
+    while mi < modules.len() {
+        atom mod: str = modules.get(mi)
+        shadow a: str = name
+        shadow b: str = mod
+        if a.len() > b.len() {
+            shadow swap: str = a
+            a = b
+            b = swap
+        }
+        if b.len() - a.len() <= 1 {
+            shadow i: int = 0
+            shadow j: int = 0
+            shadow edits: int = 0
+            while i < a.len() && j < b.len() {
+                if a.byte_at(i) == b.byte_at(j) {
+                    i += 1
+                    j += 1
+                } else {
+                    edits += 1
+                    if a.len() == b.len() {
+                        i += 1
+                        j += 1
+                    } else {
+                        j += 1
+                    }
+                }
+            }
+            if edits + (b.len() - j) <= 1 { return mod }
+        }
+        mi += 1
+    }
+    return ""
+}
+
+// Depth-first load of one module and its dependencies:
+// dependencies are appended before the module itself, each
+// module once. Returns "" on success, else the XP2071
+// message. `loaded`/`sources`/`names` accumulate across the
+// whole closure; names are the modules in merge order.
+pulse driver_load_module(lib: str, loaded: mut_ref Vec<str>, sources: mut_ref Vec<str>, names: mut_ref Vec<str>) -> str {
+    if vec_contains(loaded, lib) { return "" }
+    loaded.push(lib)
+    atom text: str = driver_read_library_module(lib)
+    if text == "" {
+        return f"error[XP2071]: ~link \"{lib}\": no such stdlib module (expected library/{lib}/{lib}.xh; set XPHAGE_HOME or run from a directory containing library/)"
+    }
+    shadow deps: Vec<str> = spawn Vec<str> {}
+    driver_collect_links(text, deps)
+    shadow i: int = 0
+    while i < deps.len() {
+        atom dep: str = deps.get(i)
+        if link_is_stdlib(dep) {
+            atom err: str = driver_load_module(dep, loaded, sources, names)
+            if err != "" { return err }
+        }
+        i += 1
+    }
+    sources.push(text)
+    names.push(lib)
+    return ""
+}
+
+// Resolve every ~link in one program source. On success
+// sources/names hold the merge closure; returns "" or the
+// XP2071 message. `self_module` is the stdlib module the
+// input file itself is (library/<m>/<m>.xh), seeded as
+// loaded so a module never merges a second copy of itself.
+pulse driver_resolve_links(source: str, self_module: str, sources: mut_ref Vec<str>, names: mut_ref Vec<str>) -> str {
+    shadow loaded: Vec<str> = spawn Vec<str> {}
+    if self_module != "" { loaded.push(self_module) }
+    shadow links: Vec<str> = spawn Vec<str> {}
+    driver_collect_links(source, links)
+    shadow i: int = 0
+    while i < links.len() {
+        atom lib: str = links.get(i)
+        if link_is_stdlib(lib) {
+            atom err: str = driver_load_module(lib, loaded, sources, names)
+            if err != "" { return err }
+        } else {
+            // Package/path links are left alone; a bare name
+            // one edit from a stdlib module is a typo.
+            if str_find(lib, "/") < 0 && str_find(lib, ".") < 0 {
+                atom typo_of: str = driver_link_typo_of(lib)
+                if typo_of != "" {
+                    return f"error[XP2071]: ~link \"{lib}\": no such standard library module; did you mean ~link \"{typo_of}\"? (if \"{lib}\" is a package, this name is too close to the stdlib module to tell apart -- rename the package)"
+                }
             }
         }
-        if text != "" {
-            driver_collect_names(text, names, queue)
-        }
+        i += 1
     }
-    return names.len()
+    return ""
+}
+
+// The stdlib module an input path is, "" for a program file:
+// .../library/<m>/<m>.xh (a build may list stdlib files
+// explicitly; stage 0 seeds its loaded set the same way).
+pulse driver_self_module(path: str) -> str {
+    shadow norm: str = ""
+    shadow i: int = 0
+    while i < path.len() {
+        if path.byte_at(i) == 92u8 {
+            norm = f"{norm}/"
+        } else {
+            norm = f"{norm}{path.slice(i, i + 1)}"
+        }
+        i += 1
+    }
+    shadow rest: str = ""
+    atom at: int = str_find_last(norm, "/library/")
+    if at >= 0 {
+        rest = norm.slice(at + 9, norm.len())
+    } else { if str_starts_with(norm, "library/") {
+        rest = norm.slice(8, norm.len())
+    } else {
+        return ""
+    } }
+    atom slash: int = str_find(rest, "/")
+    if slash <= 0 { return "" }
+    atom mod: str = rest.slice(0, slash)
+    if rest != f"{mod}/{mod}.xh" { return "" }
+    if link_is_stdlib(mod) { return mod }
+    return ""
 }
 
 pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) -> int {
@@ -81,13 +237,33 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
             return 2
         }
     }
+    // ~link closure for this file: stdlib bodies merged by
+    // the interface, dependencies first.
+    shadow lib_sources: Vec<str> = spawn Vec<str> {}
+    shadow linked_names: Vec<str> = spawn Vec<str> {}
+    atom link_error: str = driver_resolve_links(source, driver_self_module(path), lib_sources, linked_names)
+    if link_error != "" {
+        eprint(f"{path}: {link_error}\n")
+        return 1
+    }
     // Incremental check: replay a recorded result when source,
-    // path, linked names and compiler version all match.
-    // Dumps and emission always run the real pipeline.
+    // path, linked module bodies and compiler version all
+    // match. Dumps and emission always run the real pipeline.
     atom use_cache: bool = session.incremental && !session.dump_tokens && !session.dump_ast && !session.dump_mir && !session.emit_xil
     shadow key: str = ""
     if use_cache {
-        key = incremental_key(path, source, lib_names)
+        shadow key_material: Vec<str> = spawn Vec<str> {}
+        shadow ki: int = 0
+        while ki < lib_names.len() {
+            key_material.push(lib_names.get(ki))
+            ki += 1
+        }
+        ki = 0
+        while ki < linked_names.len() {
+            key_material.push(f"link:{linked_names.get(ki)}:{fingerprint_text(lib_sources.get(ki))}")
+            ki += 1
+        }
+        key = incremental_key(path, source, key_material)
         shadow cached_text: str = ""
         probe io_read(incremental_cache_path(key)) {
             diverge Result.Ok(t) -> { cached_text = t }
@@ -108,7 +284,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
     shadow body: MirBody = spawn MirBody {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
-    atom summary: CompileSummary = run_compiler_with_libs(source, lib_names, toks, nodes, hir, body, diags)
+    atom summary: CompileSummary = run_compiler_with_link_sources(source, lib_names, lib_sources, toks, nodes, hir, body, diags)
     if session.dump_tokens {
         shadow i: int = 0
         while i < toks.len() {
@@ -170,8 +346,9 @@ pulse main() -> int {
         return 2
     }
     // Names from every input file are visible to every other input
-    // file (one program, several files -- as stage-0 compiles it),
-    // plus the ~link-ed stdlib names.
+    // file (one program, several files -- as stage-0 compiles it).
+    // ~link-ed stdlib bodies are resolved per file in
+    // driver_check_file and merged with their signatures.
     shadow lib_names: Vec<str> = spawn Vec<str> {}
     shadow i: int = 0
     while i < session.inputs.len() {
@@ -180,7 +357,21 @@ pulse main() -> int {
             diverge Result.Ok(t) -> { text = t }
             diverge Result.Err(e) -> { text = "" }
         }
-        if text != "" { driver_load_links(text, lib_names) }
+        if text != "" {
+            driver_collect_names(text, lib_names)
+            // A multi-file program links as one program in
+            // stage 0: stdlib names another input file links
+            // are visible here too (bodies merge per file in
+            // driver_check_file; this is the name surface).
+            shadow union_sources: Vec<str> = spawn Vec<str> {}
+            shadow union_names: Vec<str> = spawn Vec<str> {}
+            driver_resolve_links(text, driver_self_module(session.inputs.get(i)), union_sources, union_names)
+            shadow ui: int = 0
+            while ui < union_sources.len() {
+                driver_collect_names(union_sources.get(ui), lib_names)
+                ui += 1
+            }
+        }
         i += 1
     }
     shadow worst: int = 0

@@ -15,9 +15,15 @@ forge CompileSummary {
     diagnostics: int = 0
 }
 
-pulse run_compiler_with_libs(source: str, lib_names: ref Vec<str>, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, body: mut_ref MirBody, diags: mut_ref Vec<Diag>) -> CompileSummary {
+// Full pipeline with `~link`-ed stdlib bodies merged in
+// (link.xh): lib_sources are the module sources the driver
+// resolved transitively, dependencies first. lib_names are
+// the remaining name-only exports (other input files of a
+// multi-file program, unrecognised package links).
+pulse run_compiler_with_link_sources(source: str, lib_names: ref Vec<str>, lib_sources: ref Vec<str>, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, body: mut_ref MirBody, diags: mut_ref Vec<Diag>) -> CompileSummary {
     lex(source, toks, diags)
     atom module: int = parse_module(toks, nodes, diags)
+    link_merge_sources(nodes, module, lib_sources, diags)
     resolve_module_with_libs(nodes, module, lib_names, diags)
     atom hir_module: int = lower_module(nodes, module, hir)
     typeck_module_with_libs(nodes, module, lib_names, diags)
@@ -34,6 +40,11 @@ pulse run_compiler_with_libs(source: str, lib_names: ref Vec<str>, toks: mut_ref
         mir_unreachable: flow.unreachable
         diagnostics: diags.len()
     }
+}
+
+pulse run_compiler_with_libs(source: str, lib_names: ref Vec<str>, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, body: mut_ref MirBody, diags: mut_ref Vec<Diag>) -> CompileSummary {
+    shadow no_sources: Vec<str> = spawn Vec<str> {}
+    return run_compiler_with_link_sources(source, lib_names, no_sources, toks, nodes, hir, body, diags)
 }
 
 pulse run_compiler(source: str, toks: mut_ref Vec<Token>, nodes: mut_ref Vec<Node>, hir: mut_ref Vec<HirNode>, body: mut_ref MirBody, diags: mut_ref Vec<Diag>) -> CompileSummary {

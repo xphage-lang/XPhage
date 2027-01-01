@@ -1,0 +1,177 @@
+// xpcompiler_monomorphize/reach -- which merged `~link`
+// declarations code generation must emit.
+//
+// Linked stdlib items arrive marked (node value >= 2, set by
+// xpcompiler_interface/link.xh). The program's own items are
+// always emitted, exactly as before ~link bodies existed.
+// A linked pulse/forge/enum/global is emitted only when the
+// program reaches it, transitively: the demand-driven rule
+// generic declarations already follow (an unused generic
+// emits nothing) and stage 0's Lysogen backend applies to
+// the whole program. Without it, linking a module would
+// make every unused stdlib body a codegen obligation --
+// declared-only runtime signatures and constructs this
+// backend does not cover yet would block programs that
+// never call them. A reached declared-only pulse still
+// fails loudly by name in the emitter; pruning is about
+// reach, never about hiding a used construct.
+//
+// Reach is name-based and deliberately over-approximate: a
+// subtree references every identifier, field/method name,
+// f-string interpolation word and type-text word inside it.
+// Over-reaching emits an extra stdlib body (observable
+// behaviour unchanged); under-reaching would drop a used
+// one, so every doubt resolves toward keeping the item.
+// Method pulses desugared from impls are reached by their
+// method name; generic templates contribute their references
+// once their base name is referenced (a specialization is
+// being demanded), which is how a generic stdlib helper
+// pulls in the plain pulses its body calls.
+
+pulse mono_is_linked(node: Node) -> bool {
+    return node.value >= 2
+}
+
+pulse mono_ref_add(refs: mut_ref Vec<str>, name: str) -> int {
+    if name == "" { return 0 }
+    shadow i: int = 0
+    while i < refs.len() {
+        if refs.get(i) == name { return 0 }
+        i += 1
+    }
+    refs.push(name)
+    return 1
+}
+
+pulse mono_ref_has(refs: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < refs.len() {
+        if refs.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+// Every identifier-shaped word in a text (type texts,
+// f-string bodies, probe patterns) is a reference.
+pulse mono_collect_words(text: str, refs: mut_ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < text.len() {
+        atom word: str = str_take_ident(text, i)
+        if word != "" {
+            mono_ref_add(refs, word)
+            i += word.len()
+        } else {
+            i += 1
+        }
+    }
+    return refs.len()
+}
+
+// References inside one item subtree. The item root's `c`
+// is -1 for cloned plain/generic items, so the walk stays
+// inside the item; child lists chain through `c` as usual.
+pulse mono_collect_refs(nodes: ref Vec<Node>, idx: int, refs: mut_ref Vec<str>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT || node.kind == ND_FIELD {
+        mono_ref_add(refs, node.text)
+    }
+    if node.kind == ND_STR || node.kind == ND_SPAWN || node.kind == ND_DIVERGE {
+        mono_collect_words(node.text, refs)
+    }
+    if node.aux != "" { mono_collect_words(node.aux, refs) }
+    if node.generics != "" { mono_collect_words(node.generics, refs) }
+    mono_collect_refs(nodes, node.a, refs)
+    mono_collect_refs(nodes, node.b, refs)
+    mono_collect_refs(nodes, node.c, refs)
+    return refs.len()
+}
+
+// Whether a plain item is a declaration whose emission is
+// reach-gated when linked (pulses, types, globals). Linked
+// top-level statements always run, as stage 0 runs them.
+pulse mono_reach_gated(node: Node) -> bool {
+    if node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM {
+        return true
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        return true
+    }
+    return false
+}
+
+// Method name of a desugared method pulse, "" for an
+// ordinary pulse (the meth registry in context.xh).
+pulse mono_method_name_of(ctx: ref MonoCtx, pulse_name: str) -> str {
+    shadow i: int = 0
+    while i < ctx.meth_pulses.len() {
+        if ctx.meth_pulses.get(i) == pulse_name {
+            return ctx.meth_names.get(i)
+        }
+        i += 1
+    }
+    return ""
+}
+
+// Reachability flags parallel to plain_items: 1 when the
+// item must be emitted/rewritten. The program's own items
+// and linked top-level statements are roots; linked
+// declarations join when referenced, to a fixpoint.
+pulse mono_reachable_items(ctx: ref MonoCtx, nodes: ref Vec<Node>, plain_items: ref Vec<int>) -> Vec<int> {
+    shadow flags: Vec<int> = spawn Vec<int> {}
+    shadow refs: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < plain_items.len() {
+        atom node = nodes.get(plain_items.get(i))
+        if mono_is_linked(node) && mono_reach_gated(node) {
+            flags.push(0)
+        } else {
+            flags.push(1)
+            mono_collect_refs(nodes, plain_items.get(i), refs)
+        }
+        i += 1
+    }
+    // Generic templates already scanned for references, by
+    // registry index, so the fixpoint terminates.
+    shadow scanned_generics: Vec<int> = spawn Vec<int> {}
+    shadow gi: int = 0
+    while gi < ctx.gen_names.len() {
+        scanned_generics.push(0)
+        gi += 1
+    }
+    shadow changed: int = 1
+    while changed == 1 {
+        changed = 0
+        gi = 0
+        while gi < ctx.gen_names.len() {
+            if scanned_generics.get(gi) == 0 && mono_ref_has(refs, ctx.gen_names.get(gi)) {
+                scanned_generics.set(gi, 1)
+                mono_collect_refs(nodes, ctx.gen_nodes.get(gi), refs)
+                changed = 1
+            }
+            gi += 1
+        }
+        i = 0
+        while i < plain_items.len() {
+            if flags.get(i) == 0 {
+                atom node = nodes.get(plain_items.get(i))
+                shadow reached: int = 0
+                if mono_ref_has(refs, node.text) { reached = 1 }
+                if reached == 0 && node.kind == ND_PULSE {
+                    atom method_name: str = mono_method_name_of(ctx, node.text)
+                    if method_name != "" && mono_ref_has(refs, method_name) {
+                        reached = 1
+                    }
+                }
+                if reached == 1 {
+                    flags.set(i, 1)
+                    mono_collect_refs(nodes, plain_items.get(i), refs)
+                    changed = 1
+                }
+            }
+            i += 1
+        }
+    }
+    return flags
+}

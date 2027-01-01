@@ -39,7 +39,7 @@
 // and generic forge/enum/pulse declarations, monomorphised
 // by xpcompiler_monomorphize into concrete specializations
 // before MIR building (unused generics emit nothing).
-// Anything else (nexus/impl, ~link, other methods,
+// Anything else (unresolved package ~link, other methods,
 // tuple/list spawn) fails loudly with
 // the construct named -- never a silent wrong binary.
 // Coverage grows phase by phase toward stage-0 parity; see
@@ -702,6 +702,15 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
                 if callee.text == "clear" { return "void" }
                 if callee.text == "to_vec" { return f"Vec<{set_elem}>" }
             }
+            // str builtin methods (same table): byte_at is a
+            // u8, char_len_at an int, slice a str. char_at
+            // stays loud in the emitter: this backend's char
+            // is a C++ char, stage 0's is a Unicode scalar.
+            if xil_bare_type(xil_expr_type(ctx, nodes, body, callee.a)) == "str" {
+                if callee.text == "byte_at" { return "u8" }
+                if callee.text == "char_len_at" { return "int" }
+                if callee.text == "slice" { return "str" }
+            }
         }
     }
     return "int"
@@ -841,6 +850,34 @@ pulse xil_args_exp(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody,
         i += 1
     }
     return out
+}
+
+// str builtin method call (byte_at / char_len_at / slice;
+// len is handled with the container lengths). Bounds
+// behaviour is stage 0's contract: panic with the exact
+// `str.<method>: index ... out of range (len ...)` message,
+// exit 101. The receiver is bound once, as for containers.
+pulse xil_str_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    atom method: str = callee.text
+    atom recv: str = xil_expr(ctx, nodes, body, callee.a)
+    shadow want: Vec<str> = spawn Vec<str> {}
+    want.push("int")
+    if method == "slice" { want.push("int") }
+    atom args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, want)
+    atom bind: str = f"auto&& _xp_s = {recv}; "
+    if method == "byte_at" && args.len() == 1 {
+        return "([&]{ " + f"{bind}return xp_str_byte_at(_xp_s, (long long)({args.get(0)})); " + "}())"
+    }
+    if method == "char_len_at" && args.len() == 1 {
+        return "([&]{ " + f"{bind}return xp_str_char_len_at(_xp_s, (long long)({args.get(0)})); " + "}())"
+    }
+    if method == "slice" && args.len() == 2 {
+        return "([&]{ " + f"{bind}return xp_str_slice(_xp_s, (long long)({args.get(0)}), (long long)({args.get(1)})); " + "}())"
+    }
+    ctx.error = f"method call {method}"
+    return "0"
 }
 
 // Vec<T> builtin method call. The receiver is bound once
@@ -1024,20 +1061,38 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
     atom expected: str = ctx.expected
     ctx.expected = ""
     if node.kind == ND_INT {
-        // Strip a sized suffix (0u8) the way stage 0 casts it.
-        shadow end: int = 0
-        while end < node.text.len() {
-            atom b: int = cast(node.text.byte_at(end), int)
-            if b < 48 || b > 57 { end = node.text.len() } else { end += 1 }
-        }
+        // Strip a sized suffix (32u8, 0xFFu32) the way stage
+        // 0 casts it: keep the numeric prefix (decimal, 0x
+        // hex or 0b binary, underscores dropped) and nothing
+        // after it -- collecting every digit in the token
+        // would turn 32u8 into 328.
         shadow digits: str = ""
         shadow i: int = 0
+        shadow radix: int = 10
+        if node.text.len() > 2 && node.text.byte_at(0) == 48u8 && (node.text.byte_at(1) == 120u8 || node.text.byte_at(1) == 88u8) {
+            radix = 16
+            digits = "0x"
+            i = 2
+        } else { if node.text.len() > 2 && node.text.byte_at(0) == 48u8 && (node.text.byte_at(1) == 98u8 || node.text.byte_at(1) == 66u8) {
+            radix = 2
+            digits = "0b"
+            i = 2
+        } }
         while i < node.text.len() {
             atom b: int = cast(node.text.byte_at(i), int)
-            if b >= 48 && b <= 57 { digits = f"{digits}{node.text.slice(i, i + 1)}" }
+            shadow keep: int = 0
+            if radix == 10 && b >= 48 && b <= 57 { keep = 1 }
+            if radix == 2 && (b == 48 || b == 49) { keep = 1 }
+            if radix == 16 && ((b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { keep = 1 }
+            if b == 95 {
+                i += 1
+                continue
+            }
+            if keep == 0 { break }
+            digits = f"{digits}{node.text.slice(i, i + 1)}"
             i += 1
         }
-        if digits == "" { return "0" }
+        if digits == "" || digits == "0x" || digits == "0b" { return "0" }
         return digits
     }
     if node.kind == ND_FLOAT || node.kind == ND_BOOL || node.kind == ND_CHAR {
@@ -1152,6 +1207,9 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             atom base: str = xil_expr(ctx, nodes, body, nodes.get(node.a).a)
             return f"((long long)({base}).size())"
         }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_bare_type(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) == "str" && (nodes.get(node.a).text == "byte_at" || nodes.get(node.a).text == "char_len_at" || nodes.get(node.a).text == "slice") {
+            return xil_str_method(ctx, nodes, body, idx)
+        }
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_vec_elem(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) != "" {
             return xil_vec_method(ctx, nodes, body, idx)
         }
@@ -1170,6 +1228,19 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         shadow plain_pulse: int = 0
         if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && !xil_is_bound_name(ctx, body, nodes.get(node.a).text) && xil_sig_ret(ctx, nodes.get(node.a).text) != "" {
             plain_pulse = 1
+        }
+        // The panic builtin: exact message on stderr, exit
+        // 101, never returns -- stage 0's contract, and the
+        // core stdlib's unwrap/expect bodies are built on it.
+        if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && nodes.get(node.a).text == "panic" && !xil_is_bound_name(ctx, body, "panic") && plain_pulse == 0 {
+            shadow panic_params: Vec<str> = spawn Vec<str> {}
+            panic_params.push("str")
+            atom panic_args: Vec<str> = xil_args_exp(ctx, nodes, body, node.b, panic_params)
+            if panic_args.len() == 1 {
+                return f"([&]() -> long long " + "{ " + f"xp_panic({panic_args.get(0)}); return 0; " + "}())"
+            }
+            ctx.error = "panic with other than one argument"
+            return "0"
         }
         if plain_pulse == 0 && xil_is_closure_type(callee_ty) {
             atom callee: str = xil_expr(ctx, nodes, body, node.a)
@@ -1936,7 +2007,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
             return result
         } else {
             has_implicit = 1
-            if node.kind == ND_SHADOW && node.value == 1 {
+            if node.kind == ND_SHADOW && (node.value == 1 || node.value == 3) {
                 ctx.flux_names.push(node.text)
             }
         } } } }
@@ -1949,7 +2020,7 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     item = nodes.get(module).a
     while item >= 0 {
         atom top = nodes.get(item)
-        if top.kind == ND_SHADOW && top.value == 1 && (xil_is_closure_type(top.aux) || (top.a >= 0 && nodes.get(top.a).kind == ND_CLOSURE)) {
+        if top.kind == ND_SHADOW && (top.value == 1 || top.value == 3) && (xil_is_closure_type(top.aux) || (top.a >= 0 && nodes.get(top.a).kind == ND_CLOSURE)) {
             result.error = f"flux closure {top.text}"
             return result
         }
@@ -1962,6 +2033,10 @@ pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirB
     shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cstdlib>\n#include <functional>\n#include <iostream>\n#include <memory>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
     code = f"{code}{xil_container_preamble()}"
     code = f"{code}[[noreturn]] static void xp_panic(const std::string& msg) " + "{ std::cerr << \"panic: \" << msg << std::endl; std::exit(101); }\n\n"
+    code = f"{code}[[noreturn]] static void xp_str_oob(const char* what, long long i, size_t n) " + "{ std::cerr << \"panic: str.\" << what << \": index \" << i << \" out of range (len \" << n << \")\" << std::endl; std::exit(101); }\n"
+    code = f"{code}static unsigned char xp_str_byte_at(const std::string& s, long long i) " + "{ if (i < 0 || (size_t)i >= s.size()) xp_str_oob(\"byte_at\", i, s.size()); return (unsigned char)s[(size_t)i]; }\n"
+    code = f"{code}static long long xp_str_char_len_at(const std::string& s, long long i) " + "{ if (i < 0 || (size_t)i >= s.size()) xp_str_oob(\"char_len_at\", i, s.size()); unsigned char b = (unsigned char)s[(size_t)i]; long long n = b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : (b >> 3) == 30 ? 4 : 1; return (size_t)i + (size_t)n <= s.size() ? n : 1; }\n"
+    code = f"{code}static std::string xp_str_slice(const std::string& s, long long a, long long b) " + "{ if (a < 0 || b < a || (size_t)b > s.size()) xp_str_oob(\"slice\", a < 0 || b < a ? a : b, s.size()); return s.substr((size_t)a, (size_t)(b - a)); }\n\n"
     code = f"{code}static std::string xp_str(const std::string& v) " + "{ return v; }\n"
     code = f"{code}static std::string xp_str(bool v) " + "{ return v ? \"true\" : \"false\"; }\n"
     code = f"{code}static std::string xp_str(char v) " + "{ return std::string(1, v); }\n"

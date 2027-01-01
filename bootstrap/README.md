@@ -78,6 +78,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/clone.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/context.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/methods.xh \
+       bootstrap/compiler/xpcompiler_monomorphize/src/reach.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/infer.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/fstring.xh \
        bootstrap/compiler/xpcompiler_monomorphize/src/rewrite.xh \
@@ -87,6 +88,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
        bootstrap/compiler/xpcompiler_session/session.xh \
+       bootstrap/compiler/xpcompiler_interface/src/link.xh \
        bootstrap/compiler/xpcompiler_interface/src/passes.xh \
        bootstrap/compiler/xpcompiler_driver/main.xp0
 ./a.out examples/02_basics.xp
@@ -150,18 +152,25 @@ bitwise/shift, numeric suffixes, f-strings, transitive `~link`
 stdlib loading and multi-file programs. Verified: the front-end
 tests pass under stage 0, and xpcompiler checks all shipped
 examples, every stdlib module and its own source clean.
-Declarations are collected from the module being checked, so a
-`~link`-ed stdlib pulse's signature is not loaded: calls to it
-return unknown and a bound against a linked nexus is deferred
-unless an impl in the checked module satisfies it.
+`~link` stdlib bodies are loaded transitively (dependencies
+first, each module once) and merged ahead of the program,
+so linked signatures type-check, linked `own` parameters
+are move sinks, and linked generic declarations
+specialise in codegen; linked declarations the program
+never reaches are not emitted. A typo one edit from a
+stdlib name and a missing module file are XP2071, as
+stage 0; an unresolved package link fails loudly in
+codegen by name.
 
-Code generation covers the subset above -- examples 01/02
-and forge/enum/probe/Vec/Map/Set/closure/generic programs compile through
+Code generation covers the subset above -- examples 01/02/
+03/04/07 and forge/enum/probe/Vec/Map/Set/closure/generic/
+nexus-method programs compile through
 `--emit=xil` + a C++ compiler to binaries whose output,
 stderr and exit code match stage 0 exactly -- but
 xpcompiler cannot yet compile itself to a binary: that is
-the stage-2 goal, gated on nexus/impl and `~link`
-codegen and driver parity.
+the stage-2 goal, gated on the remaining codegen coverage
+(realm, `?`, recursive types, declared-only runtime
+pulses) and driver parity.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 

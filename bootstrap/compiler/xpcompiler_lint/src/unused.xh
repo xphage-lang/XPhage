@@ -52,7 +52,17 @@ pulse lint_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -
     atom before: int = diags.len()
     if module >= 0 {
         lint_collect_uses(nodes, module, uses)
-        lint_check_bindings(nodes, module, uses, diags)
+        // Linked stdlib items (value >= 2, marked by the
+        // interface merge) are not linted: an unused binding
+        // inside a library body is not the program author's
+        // warning, and its span is in the library source.
+        shadow item: int = nodes.get(module).a
+        while item >= 0 {
+            if nodes.get(item).value < 2 {
+                lint_check_bindings(nodes, item, uses, diags)
+            }
+            item = nodes.get(item).c
+        }
     }
     return diags.len() - before
 }

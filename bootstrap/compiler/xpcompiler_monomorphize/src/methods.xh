@@ -150,7 +150,7 @@ pulse mono_body_mutates_self(ctx: ref MonoCtx, nodes: ref Vec<Node>, idx: int, t
 // register it. subst_names/subst_tys carry the nexus type
 // parameters for a default method (empty for an impl's own
 // method); Self always substitutes to the impl target.
-pulse mono_add_method(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, nexus_name: str, target: str, impl_generics: str, method_idx: int, subst_names: ref Vec<str>, subst_tys: ref Vec<str>) -> int {
+pulse mono_add_method(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, nexus_name: str, target: str, impl_generics: str, method_idx: int, subst_names: ref Vec<str>, subst_tys: ref Vec<str>, linked: int) -> int {
     atom method = nodes.get(method_idx)
     shadow assoc: int = 0
     if trait_method_is_assoc(nodes, method_idx) { assoc = 1 }
@@ -196,6 +196,10 @@ pulse mono_add_method(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, nexus_name
     decl.text = pulse_name
     decl.generics = generics_text
     decl.assoc = 0
+    // A method of a linked impl (or a default inherited
+    // from a linked nexus) is a linked declaration for
+    // reach-gated emission (reach.xh).
+    if linked == 1 && decl.value < 2 { decl.value += 2 }
     nodes.set(pulse_idx, decl)
     // Receiver: prepend `self` unless associated or the
     // method already declares an explicit self parameter.
@@ -273,7 +277,9 @@ pulse mono_collect_methods(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, nexus
         while method >= 0 {
             shadow none_names: Vec<str> = spawn Vec<str> {}
             shadow none_tys: Vec<str> = spawn Vec<str> {}
-            mono_add_method(ctx, nodes, nexus_base, target, impl_node.generics, method, none_names, none_tys)
+            shadow impl_linked: int = 0
+            if mono_is_linked(impl_node) { impl_linked = 1 }
+            mono_add_method(ctx, nodes, nexus_base, target, impl_node.generics, method, none_names, none_tys, impl_linked)
             provided.push(nodes.get(method).text)
             method = nodes.get(method).c
         }
@@ -297,7 +303,9 @@ pulse mono_collect_methods(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, nexus
                             pi += 1
                         }
                         if dnode.b >= 0 && overridden == 0 {
-                            mono_add_method(ctx, nodes, nexus_base, target, impl_node.generics, dmethod, nexus_params, nexus_args)
+                            shadow default_linked: int = 0
+                            if mono_is_linked(impl_node) || mono_is_linked(nexus_node) { default_linked = 1 }
+                            mono_add_method(ctx, nodes, nexus_base, target, impl_node.generics, dmethod, nexus_params, nexus_args, default_linked)
                         }
                         dmethod = dnode.c
                     }
@@ -348,7 +356,9 @@ pulse mono_collect_methods(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, nexus
             ctx.gen_kinds.push(ND_PULSE)
             ctx.gen_params.push(ctx.meth_params.get(i))
         } else {
-            mono_append_item(ctx, nodes, pulse_idx)
+            if !mono_is_linked(node) {
+                mono_append_item(ctx, nodes, pulse_idx)
+            }
             plain_items.push(pulse_idx)
         }
         i += 1

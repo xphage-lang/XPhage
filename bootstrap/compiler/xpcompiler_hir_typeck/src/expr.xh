@@ -319,7 +319,7 @@ pulse tc_field_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expect
         diag_emit(diags, "XP2019", f"no field `{node.text}` on type `{head}`", node.lo, node.hi)
         return infer_unknown(ctx.infer)
     }
-    // A type from a linked module: its fields are not loaded.
+    // A type whose fields are not in this module: unknown.
     return infer_unknown(ctx.infer)
 }
 
