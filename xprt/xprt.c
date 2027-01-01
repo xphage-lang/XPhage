@@ -4,13 +4,19 @@
 // AeonCoreX Lab
 // ============================================================
 #define _DEFAULT_SOURCE   /* useconds_t, popen */
-#ifndef __OpenBSD__
+#if !defined(__OpenBSD__) && !defined(__DragonFly__)
   /* OpenBSD: _POSIX_C_SOURCE hides BSD types (u_long in
    * sys/sysctl.h) and no feature macro restores them; the
-   * default visibility there is what this file needs. */
+   * default visibility there is what this file needs.
+   * DragonFly: same story, worse -- with _POSIX_C_SOURCE (and
+   * a hand-defined __BSD_VISIBLE, which is an output of
+   * sys/cdefs.h there, not an input) its headers hide even
+   * POSIX.1-2008 names this file uses (SA_RESTART in
+   * signal.h, realpath in stdlib.h), so the runtime did not
+   * compile at all. Default visibility is correct there. */
   #define _POSIX_C_SOURCE 200809L
 #endif
-#if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+#if defined(__FreeBSD__) || defined(__OpenBSD__)
   /* _POSIX_C_SOURCE alone hides BSD extensions this file uses
    * (sysctlbyname, gettimeofday, u_int in sys/sysctl.h). */
   #define __BSD_VISIBLE 1

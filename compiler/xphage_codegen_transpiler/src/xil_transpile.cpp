@@ -217,6 +217,18 @@ static void* _xp_task_box(std::function<long long()> f) {
         for (auto& imp : mod.imports) s << "// import: " << imp << "\n";
         if (!mod.imports.empty()) s << "\n";
 
+        // NetBSD/DragonFly <stdio.h> (pulled in by <iostream>)
+        // defines stdin/stdout/stderr as macros ((&__sF[0]) and
+        // friends). Those are ordinary XPhage identifiers -- the
+        // process module's ProcResult has stdout/stderr fields --
+        // so the macro would rewrite field declarations and
+        // spawn initialisers into syntax errors on those
+        // platforms. Generated code never uses the C streams
+        // (std::cout/std::cerr only), so undef them after every
+        // preamble include, before any user name is emitted.
+        // Matches the AST transpiler's identical guard.
+        s << "#undef stdin\n#undef stdout\n#undef stderr\n\n";
+
         // Struct/type declarations first, so functions below can
         // reference them — in DEPENDENCY order, not "all structs, then
         // all enums". A by-value field needs the COMPLETE definition of

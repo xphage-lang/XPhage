@@ -547,6 +547,16 @@ void* _xp_task_box(std::function<long long()> f) {
                 globals << ";\n";
             }
         }
+        // NetBSD/DragonFly <stdio.h> (pulled in by <iostream>)
+        // defines stdin/stdout/stderr as macros ((&__sF[0]) and
+        // friends). Those are ordinary XPhage identifiers -- the
+        // process module's ProcResult has stdout/stderr fields --
+        // so the macro would rewrite field declarations and
+        // spawn initialisers into syntax errors on those
+        // platforms. Generated code never uses the C streams
+        // (std::cout/std::cerr only), so undef them after every
+        // preamble include, before any user name is emitted.
+        hdr << "#undef stdin\n#undef stdout\n#undef stderr\n\n";
         if (globals.str().size() > 0) {
             hdr << "// ── Global variables ─────────────────────────\n";
             hdr << globals.str() << "\n";

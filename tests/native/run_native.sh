@@ -66,8 +66,8 @@ for src in "$DIR"/errors/*.xp; do
         echo -e "  ${R}✗${X} errors/$name (binary produced despite error — silent fallback?)"
         FAIL=$((FAIL+1)); continue
     fi
-    if grep -qi "unsupported" "$WORK/build.log"; then
-        echo -e "  ${G}✓${X} errors/$name (hard error: $(grep -oi 'unsupported[^)]*' "$WORK/build.log" | head -1))"
+    if grep -qiE "unsupported|not supported" "$WORK/build.log"; then
+        echo -e "  ${G}✓${X} errors/$name (hard error: $(grep -oiE '(unsupported|not supported)[^)]*' "$WORK/build.log" | head -1))"
         PASS=$((PASS+1))
     else
         echo -e "  ${R}✗${X} errors/$name (failed without naming the unsupported construct)"

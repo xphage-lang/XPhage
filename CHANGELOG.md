@@ -687,6 +687,22 @@ of the release notes, not an afterthought.
   error; `--help` now says PhageUI instead of the old Fusion
   name.
 
+### Fixed
+
+- CI builds that failed on every push: the Lean formal job
+  rejected its own "no `sorry`" comments (the grep exclusion
+  was case-sensitive), the Lysogen harness rejected the
+  `yield` hard error because the diagnostic says "not
+  supported" where the harness grepped for "unsupported",
+  the runtime did not compile on DragonFly BSD
+  (`_POSIX_C_SOURCE` plus a hand-defined `__BSD_VISIBLE`
+  hides `SA_RESTART`/`realpath` there; default header
+  visibility is now used, as on OpenBSD), and generated
+  C++ did not compile on NetBSD (its `<stdio.h>` defines
+  `stdin`/`stdout`/`stderr` as macros, rewriting the
+  process module's `ProcResult` fields; both C++ emitters
+  now `#undef` them before emitting user names).
+
 ### Removed
 
 - The pre-v0.1.0 stub files in `examples/` and `samples/`

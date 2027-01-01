@@ -477,7 +477,7 @@ if "$XPHAGE" build --backend=lysogen --target=aarch64-linux-gnu \
 elif [ -e "$WORK/agg.o" ]; then
     echo "  FAIL unsupported case produced an object despite error"
     FAIL=$((FAIL+1))
-elif grep -qi "unsupported" "$WORK/build.log"; then
+elif grep -qiE "unsupported|not supported" "$WORK/build.log"; then
     echo "  ok   unsupported case hard-errors naming the construct"
     PASS=$((PASS+1))
 else
