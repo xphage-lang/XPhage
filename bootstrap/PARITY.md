@@ -12,7 +12,7 @@ proves it -- never on a claim.
   passes under the stage-0 compiler.
 - xpcompiler checks all 9 shipped examples clean.
 - xpcompiler checks every stdlib module (`library/*/*.xh`,
-  30 modules) clean, with inferred types, not just names.
+  31 modules) clean, with inferred types, not just names.
 - xpcompiler checks its own source (all `bootstrap/compiler/**`
   modules, driver and tests, as one multi-file program) clean.
   That is front-end self-hosting evidence, not stage 2: it does
@@ -40,17 +40,37 @@ proves it -- never on a claim.
   iterable/index temp pair in MIR, Vec forge fields, enum
   payloads, `ref`/`mut_ref`/value parameters and returns,
   nested Vecs, copy semantics; stage 0's bounds/empty panic
-  messages and exit 101 exactly, receiver evaluated once).
-  F-string interpolations are parsed and emitted through the
+  messages and exit 101 exactly, receiver evaluated once) and
+  Map<K, V> / Set<T> containers (spawn, set/get/get_or/has/
+  remove/len/size/is_empty/clear/keys/values and add/has/
+  remove/len/size/is_empty/clear/to_vec, forge fields, enum
+  payloads, `ref`/`mut_ref`/value parameters and returns,
+  globals, nested containers such as Map<str, Vec<int>> and
+  Vec<Map<..>>, forge/enum keys, copy semantics). The emitted
+  representation is a small insertion-ordered container in
+  the generated preamble (dense entries, linear lookup), not
+  stage 0's hash table over the same dense entries: every
+  observable matches -- insertion-ordered keys/values/to_vec
+  snapshots, remove-then-re-add moving to the end,
+  order-independent equality, sorted-key ordering, `set`
+  returning the assigned value with the value evaluated
+  before the key, `get_or` evaluating its default only when
+  absent, `Map.get` panicking `Map.get: key not present`
+  with exit 101, receiver evaluated once -- only lookup cost
+  differs. Indexing and for-in over a Map/Set stay stage-0
+  errors (XP2059/XP2078, already diagnosed by the front
+  end); float/container keys or elements (stage 0 XP2074,
+  not yet a front-end diagnostic) fail loudly by name in
+  codegen. F-string interpolations are parsed and emitted through the
   same expression emitter, so method calls interpolate
   correctly. Gate met for that subset: examples 01/02 and
-  forge/enum/probe/Vec programs (nested forge/enum embedding,
+  forge/enum/probe/Vec/Map/Set programs (nested forge/enum embedding,
   later-declared types, probe return/break/continue arms,
-  `ref`/`mut_ref` parameters, implicit main, Vec panic paths)
+  `ref`/`mut_ref` parameters, implicit main, Vec/Map panic paths)
   emitted, compiled with a C++ compiler and run, output,
   stderr and exit code byte-identical to stage 0.
   Unsupported constructs (generic forge/enum/pulse, nexus/impl
-  declarations, `~link`, closures, Map/Set containers,
+  declarations, `~link`, closures,
   tuple/list spawn, enum discriminants, recursive forge/enum
   definitions, other methods, unsupported types at any use
   site) fail loudly by name. Example 03 still stops at its
@@ -131,8 +151,7 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): Map/Set containers and their
-   methods (Vec is done), closures, generic forge/enum/pulse
+   dependency -- then LLVM): closures, generic forge/enum/pulse
    (monomorphisation), nexus/impl methods, `~link` stdlib
    bodies. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.

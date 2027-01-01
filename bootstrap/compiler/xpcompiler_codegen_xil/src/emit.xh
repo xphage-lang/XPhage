@@ -16,13 +16,19 @@
 // enums (tagged union mirroring stage 0's shape: XpTag tag +
 // std::variant payload + make_<Variant> constructors) and
 // probe/diverge (enum patterns with payload bindings,
-// literal/wildcard patterns) and Vec<T> containers (spawn,
+// literal/wildcard patterns), Vec<T> containers (spawn,
 // push/get/at/set/pop/first/last/remove_at/len/size/is_empty/
 // clear/reserve, indexing and index assignment, for-in
 // iteration, Vec fields/payloads/parameters/returns, nested
 // Vecs -- stage 0's bounds/empty panic contract and messages
-// exactly). Anything else (generic forge/enum/pulse,
-// nexus/impl, closures, Map/Set, ~link, other methods,
+// exactly) and Map<K, V> / Set<T> containers (spawn,
+// set/get/get_or/has/remove/len/size/is_empty/clear/keys/
+// values and add/has/remove/len/size/is_empty/clear/to_vec,
+// insertion-ordered keys/values/to_vec snapshots, order-
+// independent equality, sorted-key ordering, Map.get's panic
+// contract; float/container keys fail loudly, as stage 0's
+// XP2074 rejects them). Anything else (generic forge/enum/pulse,
+// nexus/impl, closures, ~link, other methods,
 // tuple/list spawn) fails loudly with
 // the construct named -- never a silent wrong binary.
 // Coverage grows phase by phase toward stage-0 parity; see
@@ -48,6 +54,27 @@ forge XilCtx {
 pulse xil_vec_elem(ty: str) -> str {
     atom bare: str = xil_bare_type(ty)
     if str_starts_with(bare, "Vec<") && str_ends_with(bare, ">") {
+        return str_trim(bare.slice(4, bare.len() - 1))
+    }
+    return ""
+}
+
+// Key/value type texts of a Map<K, V> (empty when not a Map).
+// Nested types keep their inner text whole: Map<str, Vec<int>>
+// yields ["str", "Vec<int>"].
+pulse xil_map_args(ty: str) -> Vec<str> {
+    atom bare: str = xil_bare_type(ty)
+    if str_starts_with(bare, "Map<") && str_ends_with(bare, ">") {
+        return xil_split_types(bare.slice(4, bare.len() - 1))
+    }
+    shadow out: Vec<str> = spawn Vec<str> {}
+    return out
+}
+
+// Element type of a Set<T> type text ("" when not a Set).
+pulse xil_set_elem(ty: str) -> str {
+    atom bare: str = xil_bare_type(ty)
+    if str_starts_with(bare, "Set<") && str_ends_with(bare, ">") {
         return str_trim(bare.slice(4, bare.len() - 1))
     }
     return ""
@@ -81,6 +108,14 @@ pulse xil_cpp_type(ty: str) -> str {
     atom elem: str = xil_vec_elem(ty)
     if elem != "" {
         return f"std::vector<{xil_cpp_type(elem)}>"
+    }
+    atom kv: Vec<str> = xil_map_args(ty)
+    if kv.len() == 2 {
+        return f"xp_map<{xil_cpp_type(kv.get(0))}, {xil_cpp_type(kv.get(1))}>"
+    }
+    atom set_elem: str = xil_set_elem(ty)
+    if set_elem != "" {
+        return f"xp_set<{xil_cpp_type(set_elem)}>"
     }
     return ty
 }
@@ -117,11 +152,12 @@ pulse xil_bare_type(ty: str) -> str {
     return ty
 }
 
-// Types this backend can emit today. Anything else (Map/Set,
-// other generic instantiations, tuple/pulse types, names from
-// a ~link-ed module) is a loud error at the use site, never an
-// invalid C++ type leaked to the C++ compiler. Vec<T> is
-// supported exactly when T is, recursively.
+// Types this backend can emit today. Anything else (other
+// generic instantiations, tuple/pulse types, names from a
+// ~link-ed module) is a loud error at the use site, never an
+// invalid C++ type leaked to the C++ compiler. Vec<T>,
+// Map<K, V> and Set<T> are supported exactly when their
+// element/key/value types are, recursively.
 pulse xil_type_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool {
     atom bare: str = xil_bare_type(ty)
     if bare == "int" || bare == "float" || bare == "double" || bare == "f64" || bare == "f32" { return true }
@@ -131,12 +167,68 @@ pulse xil_type_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> bool
     if bare == "usize" || bare == "isize" { return true }
     atom elem: str = xil_vec_elem(bare)
     if elem != "" { return xil_type_supported(ctx, nodes, elem) }
+    atom kv: Vec<str> = xil_map_args(bare)
+    if kv.len() == 2 {
+        return xil_type_supported(ctx, nodes, kv.get(0)) && xil_type_supported(ctx, nodes, kv.get(1))
+    }
+    atom set_elem: str = xil_set_elem(bare)
+    if set_elem != "" { return xil_type_supported(ctx, nodes, set_elem) }
     return xil_find_type(ctx, nodes, bare) >= 0
 }
 
+// Stage 0's XP2074 key rule: Map keys and Set elements are
+// int-family, bool, char, str, or a forge/enum built only from
+// those -- no float, container or closure anywhere inside.
+// The front end does not diagnose XP2074 yet, so codegen fails
+// loudly by name instead of emitting a program stage 0
+// rejects. Depth-bounded so a recursive forge cannot loop.
+pulse xil_key_supported(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str, depth: int) -> bool {
+    if depth > 32 { return false }
+    atom bare: str = xil_bare_type(ty)
+    if bare == "int" || bare == "bool" || bare == "str" || bare == "char" { return true }
+    if bare == "u8" || bare == "i8" || bare == "u16" || bare == "i16" { return true }
+    if bare == "u32" || bare == "i32" || bare == "u64" || bare == "i64" { return true }
+    if bare == "usize" || bare == "isize" { return true }
+    atom decl: int = xil_find_type(ctx, nodes, bare)
+    if decl < 0 { return false }
+    shadow item: int = nodes.get(decl).a
+    while item >= 0 {
+        if nodes.get(decl).kind == ND_FORGE {
+            if !xil_key_supported(ctx, nodes, nodes.get(item).aux, depth + 1) { return false }
+        } else {
+            atom payload: Vec<str> = xil_split_types(nodes.get(item).aux)
+            shadow pi: int = 0
+            while pi < payload.len() {
+                if !xil_key_supported(ctx, nodes, payload.get(pi), depth + 1) { return false }
+                pi += 1
+            }
+        }
+        item = nodes.get(item).c
+    }
+    return true
+}
+
 pulse xil_check_type(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, ty: str) -> int {
-    if !xil_type_supported(ctx, nodes, ty) && ctx.error == "" {
+    if ctx.error != "" { return 0 }
+    if !xil_type_supported(ctx, nodes, ty) {
         ctx.error = f"type {ty}"
+        return 0
+    }
+    // Recurse through container layers so a bad key nested
+    // inside a Vec/Map/Set value is caught too.
+    atom elem: str = xil_vec_elem(ty)
+    if elem != "" { return xil_check_type(ctx, nodes, elem) }
+    atom kv: Vec<str> = xil_map_args(ty)
+    if kv.len() == 2 {
+        if !xil_key_supported(ctx, nodes, kv.get(0), 0) {
+            ctx.error = f"Map key type {kv.get(0)}"
+            return 0
+        }
+        return xil_check_type(ctx, nodes, kv.get(1))
+    }
+    atom set_elem: str = xil_set_elem(ty)
+    if set_elem != "" && !xil_key_supported(ctx, nodes, set_elem, 0) {
+        ctx.error = f"Set element type {set_elem}"
     }
     return 0
 }
@@ -214,6 +306,8 @@ pulse xil_pattern_head(pattern: str) -> str {
 
 pulse xil_pattern_enum(pattern: str) -> str {
     atom head: str = xil_pattern_head(pattern)
+    atom cc: int = str_find_last(head, "::")
+    if cc > 0 { return head.slice(0, cc) }
     atom dot: int = str_find_last(head, ".")
     if dot <= 0 { return "" }
     return head.slice(0, dot)
@@ -221,6 +315,8 @@ pulse xil_pattern_enum(pattern: str) -> str {
 
 pulse xil_pattern_variant(pattern: str) -> str {
     atom head: str = xil_pattern_head(pattern)
+    atom cc: int = str_find_last(head, "::")
+    if cc > 0 { return head.slice(cc + 2, head.len()) }
     atom dot: int = str_find_last(head, ".")
     if dot <= 0 { return "" }
     return head.slice(dot + 1, head.len())
@@ -234,6 +330,8 @@ pulse xil_default(ctx: ref XilCtx, nodes: ref Vec<Node>, ty: str) -> str {
         return f"{xil_bare_type(ty)}" + "{}"
     }
     if xil_vec_elem(ty) != "" { return "{}" }
+    if xil_map_args(ty).len() == 2 { return "{}" }
+    if xil_set_elem(ty) != "" { return "{}" }
     atom cpp: str = xil_cpp_type(ty)
     if cpp == "std::string" { return "\"\"" }
     if cpp == "bool" { return "false" }
@@ -322,6 +420,24 @@ pulse xil_expr_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, id
                 if callee.text == "remove_at" { return elem }
                 if callee.text == "is_empty" { return "bool" }
                 if callee.text == "push" || callee.text == "clear" || callee.text == "reserve" { return "void" }
+            }
+            // Map<K, V> / Set<T> builtin methods (same table):
+            // value/element, snapshot Vec, int, bool, void.
+            atom kv: Vec<str> = xil_map_args(xil_expr_type(ctx, nodes, body, callee.a))
+            if kv.len() == 2 {
+                if callee.text == "set" || callee.text == "get" || callee.text == "get_or" { return kv.get(1) }
+                if callee.text == "has" || callee.text == "is_empty" { return "bool" }
+                if callee.text == "remove" { return "int" }
+                if callee.text == "clear" { return "void" }
+                if callee.text == "keys" { return f"Vec<{kv.get(0)}>" }
+                if callee.text == "values" { return f"Vec<{kv.get(1)}>" }
+            }
+            atom set_elem: str = xil_set_elem(xil_expr_type(ctx, nodes, body, callee.a))
+            if set_elem != "" {
+                if callee.text == "add" || callee.text == "has" || callee.text == "is_empty" { return "bool" }
+                if callee.text == "remove" { return "int" }
+                if callee.text == "clear" { return "void" }
+                if callee.text == "to_vec" { return f"Vec<{set_elem}>" }
             }
         }
     }
@@ -413,6 +529,11 @@ pulse xil_string_literal(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref Mi
                 ctx.error = "f-string interpolation " + expr_src
                 return "\"\""
             }
+            atom interp_ty: str = xil_bare_type(xil_expr_type(ctx, arena, body, expr_idx))
+            if xil_vec_elem(interp_ty) != "" || xil_map_args(interp_ty).len() == 2 || xil_set_elem(interp_ty) != "" || xil_find_type(ctx, arena, interp_ty) >= 0 {
+                ctx.error = f"f-string interpolation of {interp_ty}"
+                return "\"\""
+            }
             out = f"{out}_xp_s += xp_str({xil_expr(ctx, arena, body, expr_idx)}); "
             i = j
             lit_start = j
@@ -490,6 +611,101 @@ pulse xil_vec_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     return "0"
 }
 
+// Map<K, V> builtin method call. Same receiver-bound-once
+// shape as Vec. Stage 0's contract: get on a missing key
+// panics with the exact message, exit 101; get_or evaluates
+// its default only when the key is absent; set returns the
+// assigned value and evaluates the value before the key
+// (stage 0 emits a plain subscript assignment, whose right
+// side is sequenced first); remove returns how many entries
+// were removed (0 or 1); keys/values are insertion-ordered
+// snapshots. Indexing and for-in over a Map are stage-0
+// errors (XP2059/XP2078), never emitted here.
+pulse xil_map_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    atom method: str = callee.text
+    atom kv: Vec<str> = xil_map_args(xil_expr_type(ctx, nodes, body, callee.a))
+    if kv.len() != 2 {
+        ctx.error = f"Map method {method}"
+        return "0"
+    }
+    xil_check_type(ctx, nodes, xil_expr_type(ctx, nodes, body, callee.a))
+    atom recv: str = xil_expr(ctx, nodes, body, callee.a)
+    atom args: Vec<str> = xil_args(ctx, nodes, body, node.b)
+    atom bind: str = f"auto&& _xp_m = {recv}; "
+    if method == "set" && args.len() == 2 {
+        return "([&]{ " + f"auto _xp_pv = {args.get(1)}; {bind}auto _xp_k = {args.get(0)}; _xp_m.xp_at(_xp_k) = _xp_pv; return _xp_pv; " + "}())"
+    }
+    if method == "get" && args.len() == 1 {
+        return "([&]{ " + f"{bind}auto* _xp_p = _xp_m.xp_find({args.get(0)}); if (!_xp_p) xp_panic(\"Map.get: key not present\"); return *_xp_p; " + "}())"
+    }
+    if method == "get_or" && args.len() == 2 {
+        // Explicit return type: the stored value and the
+        // default literal may deduce different C++ types
+        // (long long vs int) for a plain lambda.
+        return f"([&]() -> {xil_cpp_type(kv.get(1))} " + "{ " + f"{bind}auto* _xp_p = _xp_m.xp_find({args.get(0)}); if (_xp_p) return *_xp_p; return {args.get(1)}; " + "}())"
+    }
+    if method == "has" && args.len() == 1 {
+        return "([&]{ " + f"{bind}return _xp_m.has({args.get(0)}); " + "}())"
+    }
+    if method == "remove" && args.len() == 1 {
+        return "([&]{ " + f"{bind}return _xp_m.xp_erase({args.get(0)}); " + "}())"
+    }
+    if method == "clear" && args.len() == 0 {
+        return "([&]{ " + f"{bind}_xp_m.clear(); " + "}())"
+    }
+    if method == "is_empty" && args.len() == 0 {
+        return "([&]{ " + f"{bind}return _xp_m.empty(); " + "}())"
+    }
+    if method == "keys" && args.len() == 0 {
+        return "([&]{ " + f"{bind}std::vector<{xil_cpp_type(kv.get(0))}> _xp_vs; _xp_vs.reserve(_xp_m.size()); for (const auto& _xp_p : _xp_m.xp_entries()) _xp_vs.push_back(_xp_p.first); return _xp_vs; " + "}())"
+    }
+    if method == "values" && args.len() == 0 {
+        return "([&]{ " + f"{bind}std::vector<{xil_cpp_type(kv.get(1))}> _xp_vs; _xp_vs.reserve(_xp_m.size()); for (const auto& _xp_p : _xp_m.xp_entries()) _xp_vs.push_back(_xp_p.second); return _xp_vs; " + "}())"
+    }
+    ctx.error = f"Map method {method}"
+    return "0"
+}
+
+// Set<T> builtin method call: add returns whether the element
+// was newly inserted, remove returns 0/1, to_vec is an
+// insertion-ordered snapshot -- stage 0's contract exactly.
+pulse xil_set_method(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    atom method: str = callee.text
+    atom elem: str = xil_set_elem(xil_expr_type(ctx, nodes, body, callee.a))
+    if elem == "" {
+        ctx.error = f"Set method {method}"
+        return "0"
+    }
+    xil_check_type(ctx, nodes, xil_expr_type(ctx, nodes, body, callee.a))
+    atom recv: str = xil_expr(ctx, nodes, body, callee.a)
+    atom args: Vec<str> = xil_args(ctx, nodes, body, node.b)
+    atom bind: str = f"auto&& _xp_m = {recv}; "
+    if method == "add" && args.len() == 1 {
+        return "([&]{ " + f"{bind}return _xp_m.xp_insert({args.get(0)}); " + "}())"
+    }
+    if method == "has" && args.len() == 1 {
+        return "([&]{ " + f"{bind}return _xp_m.has({args.get(0)}); " + "}())"
+    }
+    if method == "remove" && args.len() == 1 {
+        return "([&]{ " + f"{bind}return _xp_m.xp_erase({args.get(0)}); " + "}())"
+    }
+    if method == "clear" && args.len() == 0 {
+        return "([&]{ " + f"{bind}_xp_m.clear(); " + "}())"
+    }
+    if method == "is_empty" && args.len() == 0 {
+        return "([&]{ " + f"{bind}return _xp_m.empty(); " + "}())"
+    }
+    if method == "to_vec" && args.len() == 0 {
+        return "([&]{ " + f"{bind}return _xp_m.xp_entries(); " + "}())"
+    }
+    ctx.error = f"Set method {method}"
+    return "0"
+}
+
 pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
     if idx < 0 { return "0" }
     atom node = nodes.get(idx)
@@ -562,9 +778,11 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             atom index: str = xil_expr(ctx, nodes, body, node.b)
             return "([&]{ " + f"auto&& _xp_v = {recv}; auto _xp_i = (long long)({index}); if (_xp_i < 0 || _xp_i >= (long long)_xp_v.size()) xp_panic(\"Vec.get: index out of range\"); return _xp_v[(size_t)_xp_i]; " + "}())"
         }
-        atom base: str = xil_expr(ctx, nodes, body, node.a)
-        atom index: str = xil_expr(ctx, nodes, body, node.b)
-        return f"{base}[{index}]"
+        // [] indexing is Vec-only in stage 0 (XP2059 for Map,
+        // Set, str and everything else): fail loudly by type
+        // instead of leaking a C++ subscript.
+        ctx.error = f"indexing {xil_expr_type(ctx, nodes, body, node.a)}"
+        return "0"
     }
     if node.kind == ND_CALL {
         // Enum.Variant(args) -> Enum::make_Variant(args).
@@ -592,6 +810,12 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         }
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_vec_elem(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) != "" {
             return xil_vec_method(ctx, nodes, body, idx)
+        }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_map_args(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)).len() == 2 {
+            return xil_map_method(ctx, nodes, body, idx)
+        }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_set_elem(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) != "" {
+            return xil_set_method(ctx, nodes, body, idx)
         }
         if node.a < 0 || nodes.get(node.a).kind != ND_IDENT {
             shadow what: str = "method call"
@@ -635,6 +859,14 @@ pulse xil_spawn_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
         xil_check_type(ctx, nodes, node.text)
         if node.a >= 0 {
             ctx.error = f"Vec spawn with fields {node.text}"
+            return "0"
+        }
+        return f"{xil_cpp_type(node.text)}()"
+    }
+    if xil_map_args(node.text).len() == 2 || xil_set_elem(node.text) != "" {
+        xil_check_type(ctx, nodes, node.text)
+        if node.a >= 0 {
+            ctx.error = f"container spawn with fields {node.text}"
             return "0"
         }
         return f"{xil_cpp_type(node.text)}()"
@@ -787,6 +1019,14 @@ pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stm
     }
     if stmt.kind == "beam" {
         if stmt.expr < 0 { return "    std::cout << \"\\n\";\n" }
+        // Stage 0 rejects beaming a container/forge/enum value
+        // (no printable rendering); fail loudly by type rather
+        // than leaking a missing xp_str overload to C++.
+        atom beam_ty: str = xil_bare_type(xil_expr_type(ctx, nodes, body, stmt.expr))
+        if xil_vec_elem(beam_ty) != "" || xil_map_args(beam_ty).len() == 2 || xil_set_elem(beam_ty) != "" || xil_find_type(ctx, nodes, beam_ty) >= 0 {
+            ctx.error = f"beam of {beam_ty}"
+            return ""
+        }
         return f"    std::cout << xp_str({xil_expr(ctx, nodes, body, stmt.expr)}) << \"\\n\";\n"
     }
     if stmt.expr >= 0 {
@@ -895,7 +1135,7 @@ pulse xil_emit_pulse(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
 // forge -> C++ struct: fields in declaration order with their
 // defaults as member initialisers, structural equality and
 // ordering field by field (stage 0's emit_forge shape, minus
-// the Map/Set hash -- containers are not emitted yet).
+// the hash member -- nothing emitted here hashes a forge).
 pulse xil_emit_forge(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, decl: int) -> str {
     atom node = nodes.get(decl)
     shadow out: str = f"struct {node.text} " + "{\n"
@@ -1049,6 +1289,23 @@ pulse xil_emit_enum(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody
 // go out in dependency order, not source order, so a forge may
 // embed a forge/enum declared below it -- a C++ struct needs
 // the complete type, a forward declaration is not enough.
+// Every named type inside a (possibly nested container) type
+// text: Map<str, Vec<Forge>> yields ["str", "Forge"].
+pulse xil_collect_type_names(ty: str, out: mut_ref Vec<str>) -> int {
+    atom bare: str = xil_bare_type(ty)
+    atom elem: str = xil_vec_elem(bare)
+    if elem != "" { return xil_collect_type_names(elem, out) }
+    atom kv: Vec<str> = xil_map_args(bare)
+    if kv.len() == 2 {
+        xil_collect_type_names(kv.get(0), out)
+        return xil_collect_type_names(kv.get(1), out)
+    }
+    atom set_elem: str = xil_set_elem(bare)
+    if set_elem != "" { return xil_collect_type_names(set_elem, out) }
+    out.push(bare)
+    return 0
+}
+
 pulse xil_type_ready(ctx: ref XilCtx, nodes: ref Vec<Node>, decl: int, emitted: ref Vec<str>) -> bool {
     atom node = nodes.get(decl)
     shadow item: int = node.a
@@ -1061,12 +1318,17 @@ pulse xil_type_ready(ctx: ref XilCtx, nodes: ref Vec<Node>, decl: int, emitted: 
         }
         shadow di: int = 0
         while di < deps.len() {
-            // Unwrap Vec<...> layers: a Vec<Forge> field needs
-            // Forge complete before the enclosing definition.
-            shadow dep: str = xil_bare_type(deps.get(di))
-            while xil_vec_elem(dep) != "" { dep = xil_vec_elem(dep) }
-            if xil_find_type(ctx, nodes, dep) >= 0 && !vec_contains(emitted, dep) {
-                return false
+            // Unwrap container layers: a Vec<Forge>,
+            // Map<str, Forge> or Set<Forge> field needs Forge
+            // complete before the enclosing definition.
+            shadow names: Vec<str> = spawn Vec<str> {}
+            xil_collect_type_names(deps.get(di), names)
+            shadow ni: int = 0
+            while ni < names.len() {
+                if xil_find_type(ctx, nodes, names.get(ni)) >= 0 && !vec_contains(emitted, names.get(ni)) {
+                    return false
+                }
+                ni += 1
             }
             di += 1
         }
@@ -1101,6 +1363,83 @@ pulse xil_emit_types(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
         ctx.error = "recursive forge/enum definitions"
         return ""
     }
+    return out
+}
+
+// Generated-code preamble for Map/Set: small insertion-
+// ordered containers (a dense vector of entries, linear
+// lookup). Stage 0's _xp_map/_xp_set are hash tables over the
+// same dense insertion-ordered entries; every observable --
+// keys/values/to_vec order, remove-then-re-add moving to the
+// end, order-independent equality, sorted-key ordering --
+// matches, only lookup cost differs (the Vec chunk's
+// std::vector choice, same trade). Copy semantics are the
+// vector's: a copy is independent, as stage 0's is.
+pulse xil_container_preamble() -> str {
+    shadow out: str = ""
+    out = f"{out}template <class K, class V> class xp_map " + "{\n"
+    out = f"{out}    std::vector<std::pair<K, V>> e_;\n"
+    out = f"{out}    size_t find_pos(const K& k) const " + "{ for (size_t i = 0; i < e_.size(); i++) if (e_[i].first == k) return i; return e_.size(); }\n"
+    out = f"{out}public:\n"
+    out = f"{out}    size_t size() const " + "{ return e_.size(); }\n"
+    out = f"{out}    bool empty() const " + "{ return e_.empty(); }\n"
+    out = f"{out}    void clear() " + "{ e_.clear(); }\n"
+    out = f"{out}    bool has(const K& k) const " + "{ return find_pos(k) < e_.size(); }\n"
+    out = f"{out}    const V* xp_find(const K& k) const " + "{ size_t i = find_pos(k); return i < e_.size() ? &e_[i].second : nullptr; }\n"
+    out = f"{out}    V& xp_at(const K& k) " + "{ size_t i = find_pos(k); if (i == e_.size()) { e_.push_back(std::pair<K, V>(k, V())); return e_.back().second; } return e_[i].second; }\n"
+    out = f"{out}    long long xp_erase(const K& k) " + "{ size_t i = find_pos(k); if (i == e_.size()) return 0; e_.erase(e_.begin() + (long long)i); return 1; }\n"
+    out = f"{out}    const std::vector<std::pair<K, V>>& xp_entries() const " + "{ return e_; }\n"
+    out = f"{out}    bool operator==(const xp_map& o) const " + "{ if (e_.size() != o.e_.size()) return false; for (const auto& p : e_) { const V* q = o.xp_find(p.first); if (!q || !(*q == p.second)) return false; } return true; }\n"
+    out = f"{out}    bool operator!=(const xp_map& o) const " + "{ return !(*this == o); }\n"
+    out = f"{out}    int xp_compare(const xp_map& o) const " + "{\n"
+    out = f"{out}        std::vector<const std::pair<K, V>*> a, b;\n"
+    out = f"{out}        for (const auto& p : e_) a.push_back(&p);\n"
+    out = f"{out}        for (const auto& p : o.e_) b.push_back(&p);\n"
+    out = f"{out}        auto by_key = [](const std::pair<K, V>* x, const std::pair<K, V>* y) " + "{ return x->first < y->first; };\n"
+    out = f"{out}        std::sort(a.begin(), a.end(), by_key);\n"
+    out = f"{out}        std::sort(b.begin(), b.end(), by_key);\n"
+    out = f"{out}        size_t n = a.size() < b.size() ? a.size() : b.size();\n"
+    out = f"{out}        for (size_t i = 0; i < n; i++) " + "{\n"
+    out = f"{out}            if (!(a[i]->first == b[i]->first)) return a[i]->first < b[i]->first ? -1 : 1;\n"
+    out = f"{out}            if (!(a[i]->second == b[i]->second)) return a[i]->second < b[i]->second ? -1 : 1;\n"
+    out = f"{out}        " + "}\n"
+    out = f"{out}        return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;\n"
+    out = f"{out}    " + "}\n"
+    out = f"{out}    bool operator<(const xp_map& o) const " + "{ return xp_compare(o) < 0; }\n"
+    out = f"{out}    bool operator>(const xp_map& o) const " + "{ return xp_compare(o) > 0; }\n"
+    out = f"{out}    bool operator<=(const xp_map& o) const " + "{ return xp_compare(o) <= 0; }\n"
+    out = f"{out}    bool operator>=(const xp_map& o) const " + "{ return xp_compare(o) >= 0; }\n"
+    out = f"{out}" + "};\n\n"
+    out = f"{out}template <class T> class xp_set " + "{\n"
+    out = f"{out}    std::vector<T> e_;\n"
+    out = f"{out}    size_t find_pos(const T& k) const " + "{ for (size_t i = 0; i < e_.size(); i++) if (e_[i] == k) return i; return e_.size(); }\n"
+    out = f"{out}public:\n"
+    out = f"{out}    size_t size() const " + "{ return e_.size(); }\n"
+    out = f"{out}    bool empty() const " + "{ return e_.empty(); }\n"
+    out = f"{out}    void clear() " + "{ e_.clear(); }\n"
+    out = f"{out}    bool has(const T& k) const " + "{ return find_pos(k) < e_.size(); }\n"
+    out = f"{out}    bool xp_insert(const T& v) " + "{ if (has(v)) return false; e_.push_back(v); return true; }\n"
+    out = f"{out}    long long xp_erase(const T& k) " + "{ size_t i = find_pos(k); if (i == e_.size()) return 0; e_.erase(e_.begin() + (long long)i); return 1; }\n"
+    out = f"{out}    const std::vector<T>& xp_entries() const " + "{ return e_; }\n"
+    out = f"{out}    bool operator==(const xp_set& o) const " + "{ if (e_.size() != o.e_.size()) return false; for (const auto& v : e_) if (!o.has(v)) return false; return true; }\n"
+    out = f"{out}    bool operator!=(const xp_set& o) const " + "{ return !(*this == o); }\n"
+    out = f"{out}    int xp_compare(const xp_set& o) const " + "{\n"
+    out = f"{out}        std::vector<const T*> a, b;\n"
+    out = f"{out}        for (const auto& v : e_) a.push_back(&v);\n"
+    out = f"{out}        for (const auto& v : o.e_) b.push_back(&v);\n"
+    out = f"{out}        auto by_val = [](const T* x, const T* y) " + "{ return *x < *y; };\n"
+    out = f"{out}        std::sort(a.begin(), a.end(), by_val);\n"
+    out = f"{out}        std::sort(b.begin(), b.end(), by_val);\n"
+    out = f"{out}        size_t n = a.size() < b.size() ? a.size() : b.size();\n"
+    out = f"{out}        for (size_t i = 0; i < n; i++)\n"
+    out = f"{out}            if (!(*a[i] == *b[i])) return *a[i] < *b[i] ? -1 : 1;\n"
+    out = f"{out}        return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;\n"
+    out = f"{out}    " + "}\n"
+    out = f"{out}    bool operator<(const xp_set& o) const " + "{ return xp_compare(o) < 0; }\n"
+    out = f"{out}    bool operator>(const xp_set& o) const " + "{ return xp_compare(o) > 0; }\n"
+    out = f"{out}    bool operator<=(const xp_set& o) const " + "{ return xp_compare(o) <= 0; }\n"
+    out = f"{out}    bool operator>=(const xp_set& o) const " + "{ return xp_compare(o) >= 0; }\n"
+    out = f"{out}" + "};\n\n"
     return out
 }
 
@@ -1146,7 +1485,8 @@ pulse xil_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> X
         } } } }
         item = node.c
     }
-    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <cstdlib>\n#include <iostream>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <variant>\n#include <vector>\n\n"
+    shadow code: str = "// Generated by xpcompiler (XIL backend): MIR blocks as goto labels.\n#include <algorithm>\n#include <cstdlib>\n#include <iostream>\n#include <sstream>\n#include <string>\n#include <tuple>\n#include <utility>\n#include <variant>\n#include <vector>\n\n"
+    code = f"{code}{xil_container_preamble()}"
     code = f"{code}[[noreturn]] static void xp_panic(const std::string& msg) " + "{ std::cerr << \"panic: \" << msg << std::endl; std::exit(101); }\n\n"
     code = f"{code}static std::string xp_str(const std::string& v) " + "{ return v; }\n"
     code = f"{code}static std::string xp_str(bool v) " + "{ return v ? \"true\" : \"false\"; }\n"

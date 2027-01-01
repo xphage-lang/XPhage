@@ -122,10 +122,10 @@ ownership checking (XP3001-XP3008, stage-0 codes/messages),
 lint, a real MIR CFG (blocks, terminators, locals;
 reachability + liveness dataflow) and XIL code generation
 for the scalar/str/bool/float subset plus non-generic
-forge/enum/probe and Vec<T> containers (pulses, locals,
+forge/enum/probe and Vec<T>/Map<K, V>/Set<T> containers (pulses, locals,
 if/while/for-range/for-in, calls, beam, f-strings, spawn
 literals, variant construction, probe/diverge bindings,
-Vec methods/indexing with stage 0's panic contract;
+Vec/Map/Set methods and Vec indexing with stage 0's panic contract;
 anything else fails loudly by name) for the full surface
 grammar the
 examples and stdlib use: generic/declared-only/extern pulses,
@@ -142,11 +142,11 @@ return unknown and a bound against a linked nexus is deferred
 unless an impl in the checked module satisfies it.
 
 Code generation covers the subset above -- examples 01/02
-and forge/enum/probe/Vec programs compile through
+and forge/enum/probe/Vec/Map/Set programs compile through
 `--emit=xil` + a C++ compiler to binaries whose output,
 stderr and exit code match stage 0 exactly -- but
 xpcompiler cannot yet compile itself to a binary: that is
-the stage-2 goal, gated on Map/Set/generic/closure/`~link`
+the stage-2 goal, gated on generic/closure/`~link`
 codegen and driver parity.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.

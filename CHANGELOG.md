@@ -34,8 +34,22 @@ of the release notes, not an afterthought.
   nested Vecs, with stage 0's exact bounds/empty panic
   messages and exit code. F-string interpolations are now
   parsed and emitted as expressions, so method calls
-  interpolate correctly. Map/Set, generics, closures and
-  `~link` bodies still fail loudly by name in `--emit=xil`.
+  interpolate correctly. Generics, closures and `~link`
+  bodies still fail loudly by name in `--emit=xil`.
+
+- xpcompiler XIL code generation now also covers
+  `Map<K, V>` and `Set<T>` containers: spawn, the builtin
+  method sets (set/get/get_or/has/remove/len/size/is_empty/
+  clear/keys/values and add/has/remove/len/size/is_empty/
+  clear/to_vec), forge fields, enum payloads, borrowed/value
+  parameters and returns, globals and nested containers,
+  with insertion-ordered keys/values/to_vec snapshots,
+  order-independent equality, sorted-key ordering and stage
+  0's exact `Map.get` panic message and exit code. The
+  emitted containers are small insertion-ordered helpers in
+  the generated code (linear lookup) rather than stage 0's
+  hash tables; observable behaviour matches, lookup cost
+  differs. Float/container keys fail loudly by name.
 
 - Stdlib `proptest` module (31st module): property-based
   testing in XPhage source over `math`'s explicit-state

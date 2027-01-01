@@ -266,13 +266,38 @@ pulse main() -> int {
     check("xil: vec get panic contract emitted", str_contains(vec_xil.code, "Vec.get: index out of range") && str_contains(vec_xil.code, "std::exit(101)"))
     check("xil: vec index assignment emitted", str_contains(vec_xil.code, "Vec.set: index out of range"))
     check("xil: vec for-in emitted", str_contains(vec_xil.code, "_xp_for_iter_") && str_contains(vec_xil.code, "_xp_for_idx_"))
+    // Codegen Map<K, V> / Set<T>: insertion-ordered container
+    // types, methods with the Map.get panic contract, keys/
+    // values/to_vec snapshots, f-string method interpolation;
+    // float/container keys fail loudly (stage 0 XP2074).
     shadow map_toks: Vec<Token> = spawn Vec<Token> {}
     shadow map_nodes: Vec<Node> = spawn Vec<Node> {}
     shadow map_hir: Vec<HirNode> = spawn Vec<HirNode> {}
     shadow map_body: MirBody = spawn MirBody {}
     shadow map_diags: Vec<Diag> = spawn Vec<Diag> {}
-    atom map_summary: CompileSummary = run_compiler("pulse main() -> int { shadow m: Map<str, int> = spawn Map<str, int> {} return 0 }", map_toks, map_nodes, map_hir, map_body, map_diags)
-    check("xil: map still fails loudly", xil_emit_module(map_nodes, map_summary.module, map_body).error != "")
+    atom map_src: str = "pulse main() -> int { shadow m: Map<str, int> = spawn Map<str, int> {} m.set(\"a\", 1) shadow s: Set<int> = spawn Set<int> {} s.add(3) atom kz: str = \"z\" beam f\"{m.get_or(kz, 9)} {m.keys().len()} {s.to_vec().get(0)}\" beam m.get(\"a\") return 0 }"
+    atom map_summary: CompileSummary = run_compiler(map_src, map_toks, map_nodes, map_hir, map_body, map_diags)
+    atom map_xil: XilResult = xil_emit_module(map_nodes, map_summary.module, map_body)
+    check("xil: map container emitted", map_xil.error == "" && str_contains(map_xil.code, "xp_map<std::string, long long> m"))
+    check("xil: set container emitted", str_contains(map_xil.code, "xp_set<long long> s") && str_contains(map_xil.code, "_xp_m.xp_insert(3)"))
+    check("xil: map get panic contract emitted", str_contains(map_xil.code, "Map.get: key not present") && str_contains(map_xil.code, "std::exit(101)"))
+    check("xil: map set/get_or emitted", str_contains(map_xil.code, "_xp_m.xp_at(_xp_k) = _xp_pv") && str_contains(map_xil.code, "xp_find(kz)"))
+    check("xil: map keys snapshot emitted", str_contains(map_xil.code, "for (const auto& _xp_p : _xp_m.xp_entries()) _xp_vs.push_back(_xp_p.first)"))
+    check("xil: set to_vec emitted", str_contains(map_xil.code, "return _xp_m.xp_entries()"))
+    shadow fk_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow fk_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow fk_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow fk_body: MirBody = spawn MirBody {}
+    shadow fk_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom fk_summary: CompileSummary = run_compiler("pulse main() -> int { shadow m: Map<float, int> = spawn Map<float, int> {} return m.len() }", fk_toks, fk_nodes, fk_hir, fk_body, fk_diags)
+    check("xil: float map key fails loudly", str_contains(xil_emit_module(fk_nodes, fk_summary.module, fk_body).error, "Map key type float"))
+    shadow ck_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow ck_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow ck_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow ck_body: MirBody = spawn MirBody {}
+    shadow ck_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom ck_summary: CompileSummary = run_compiler("pulse main() -> int { shadow s: Set<Vec<int>> = spawn Set<Vec<int>> {} return s.len() }", ck_toks, ck_nodes, ck_hir, ck_body, ck_diags)
+    check("xil: container set element fails loudly", str_contains(xil_emit_module(ck_nodes, ck_summary.module, ck_body).error, "Set element type Vec<int>"))
 
     // Incremental cache: key depends on source+path+links,
     // records round-trip, stale keys never replay.
