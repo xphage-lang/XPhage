@@ -52,6 +52,28 @@ of the release notes, not an afterthought.
   lowering lands instead of emitting `co_yield` into a
   non-coroutine. Regression: `tests/tools/check_parity_json.py`.
 
+- Extended numeric data types in the main compiler:
+  `decimal` (exact base-10 arithmetic — coefficient
+  × 10^-scale, scale-preserving exact add/subtract/
+  multiply, division half-even to 34 significant
+  digits, `quantize`), `bigint` (arbitrary-precision
+  signed integer with truncating division, infinite
+  two's-complement bitwise operations, shifts,
+  `pow`/`gcd`), and portable 128-bit SIMD lane
+  vectors `f32x4`/`f64x2`/`i32x4`/`i64x2`
+  (lane-wise arithmetic, splat/lane construction,
+  `dot`/`sum`/`lane`/`with_lane`, bounds-checked
+  lane indexing). Literals take the type from
+  context or the `decimal`/`bigint` suffixes; no
+  implicit conversion to or from other numeric
+  types (XP2050), construction and `cast` convert
+  explicitly. Implemented by the transpiler backend;
+  the XIL/LLVM/Lysogen backends and xpcompiler do
+  not represent these types yet and reject programs
+  using them by name rather than miscompiling.
+  Design and references in `docs/NUMERIC_TYPES.md`;
+  runnable tour in `examples/10_numeric_types.xp`.
+
 - Formal core: new `AnalyserFfi` Lean layer
   mechanizing the FFI contract decision surface
   (XP3017/XP3018): a contract-less extern warns

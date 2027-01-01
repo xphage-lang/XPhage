@@ -21,5 +21,6 @@ xphage examples/01_hello.xp
 | `07_agent.xp` | Capability tokens, schema-typed tools, budget, trace |
 | `08_json.xp` | JSON parse, navigate, build, stringify |
 | `09_toml_semver.xp` | TOML manifest parse, SemVer constraint check |
+| `10_numeric_types.xp` | decimal exact base-10, bigint, SIMD lane vectors |
 
 Larger, multi-file programs live in [`../samples/`](../samples/).

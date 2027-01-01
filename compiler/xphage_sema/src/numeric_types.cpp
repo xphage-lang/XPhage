@@ -56,8 +56,30 @@ bool is_strict_int(const std::string& t) { return is_sint(t) || is_uint(t); }
 bool is_int(const std::string& t)   { return is_strict_int(t) || t == "int"; }
 bool is_fl(const std::string& t)    { return t == "f32" || t == "float"; }
 bool is_char(const std::string& t)  { return t == "char"; }
-bool is_strict(const std::string& t){ return is_strict_int(t) || t == "f32" || t == "char"; }
-bool is_numeric(const std::string& t){ return is_int(t) || is_fl(t); }
+// Extended numeric types: exact decimal, arbitrary-precision integer,
+// and the 128-bit SIMD lane vectors. They are strict like the sized
+// types: no implicit conversion to or from any other numeric type
+// (an unsuffixed literal still takes their type from context).
+bool is_simd(const std::string& t) {
+    return t == "f32x4" || t == "f64x2" || t == "i32x4" || t == "i64x2";
+}
+bool is_extended(const std::string& t) {
+    return t == "decimal" || t == "bigint" || is_simd(t);
+}
+std::string simd_elem(const std::string& t) {
+    if (t == "f32x4") return "f32";
+    if (t == "f64x2") return "float";
+    if (t == "i32x4") return "i32";
+    if (t == "i64x2") return "int";
+    return "";
+}
+int simd_lanes(const std::string& t) {
+    return (t == "f32x4" || t == "i32x4") ? 4 : 2;
+}
+bool is_strict(const std::string& t){
+    return is_strict_int(t) || t == "f32" || t == "char" || is_extended(t);
+}
+bool is_numeric(const std::string& t){ return is_int(t) || is_fl(t) || is_extended(t); }
 
 int bits_of(const std::string& t) {
     if (t == "i8" || t == "u8") return 8;
@@ -303,6 +325,19 @@ private:
         else if (is_numeric(expect)) t = expect;
         else t = "int";
         if (is_fl(t)) { annotate(e, t); return t; }          // integer literal used as a float
+        if (t == "bigint" || t == "decimal") {
+            // Exact at any magnitude; a hex/binary literal past u64
+            // reaches here still spelled with its radix prefix.
+            if (e->value.size() > 2 && e->value[0] == '0' &&
+                (e->value[1] == 'x' || e->value[1] == 'X' ||
+                 e->value[1] == 'b' || e->value[1] == 'B'))
+                error("XP2051", *e,
+                      "hex/binary literal `" + e->value + "` is out of range for type `" + t + "`",
+                      "write it in decimal, or construct it with `" + t + "(\"0x...\")` text");
+            annotate(e, t);
+            return t;
+        }
+        if (is_simd(t)) { annotate(e, t); return t; }  // splat literal
         if (!fits_int(e->value, t, negated)) {
             error("XP2051", *e,
                   "literal `" + std::string(negated ? "-" : "") + e->value + "` is out of range for type `" + t + "`");
@@ -316,12 +351,12 @@ private:
         auto sit = e->attrs.find("suffix");
         if (sit != e->attrs.end()) {
             t = canon(sit->second);
-            if (!is_fl(t)) {
+            if (!is_fl(t) && t != "decimal") {
                 error("XP2054", *e, "a float literal cannot have the integer suffix `" + t + "`");
                 return t;
             }
         } else {
-            t = is_fl(expect) ? expect : "float";
+            t = (is_fl(expect) || expect == "decimal") ? expect : "float";
         }
         annotate(e, t);
         return t;
@@ -384,6 +419,25 @@ private:
                     (is_fl(t) || t == "bool" || t == "str"))
                     error("XP2056", *e, "cannot cast `char` to `" + t + "`",
                           "cast to an integer type: `cast(c, u32)`");
+                if (!from.empty() && !t.empty() && from != t &&
+                    (is_extended(from) || is_extended(t))) {
+                    bool ok = false;
+                    if (t == "decimal")
+                        ok = is_numeric(from) && !is_simd(from) || from == "str";
+                    else if (t == "bigint")
+                        ok = (is_int(from) || from == "decimal" || from == "str");
+                    else if (is_simd(t))
+                        ok = false;  // construct lanes: f32x4(a, b, c, d)
+                    else if (from == "decimal" || from == "bigint")
+                        ok = is_int(t) || is_fl(t) || t == "str" ||
+                             t == "decimal" || t == "bigint";
+                    else if (is_simd(from))
+                        ok = t == "str";
+                    if (!ok)
+                        error("XP2056", *e, "cannot cast `" + from + "` to `" + t + "`",
+                              is_simd(t) ? "construct a lane vector with its lanes: `f32x4(a, b, c, d)`"
+                                         : "cast through a numeric type or str");
+                }
                 annotate(e, t);
                 return t;
             }
@@ -408,6 +462,7 @@ private:
                     auto ga = generic_args(bt);
                     if (ga.size() == 1) { annotate(e, ga[0]); return ga[0]; }
                 }
+                if (is_simd(bt)) { annotate(e, simd_elem(bt)); return simd_elem(bt); }
                 return "";
             }
             case NodeKind::SpawnExpr: {
@@ -544,8 +599,8 @@ private:
             if (op == "-" && is_uint(t))
                 error("XP2052", *e, "cannot apply unary `-` to the unsigned type `" + t + "`",
                       "negate a signed type, or use `cast(0, " + t + ")` arithmetic explicitly");
-            if (op == "~" && is_fl(t))
-                error("XP2053", *e, "bitwise `~` is not defined for the float type `" + t + "`");
+            if (op == "~" && (is_fl(t) || t == "decimal" || is_simd(t)))
+                error("XP2053", *e, "bitwise `~` is not defined for the type `" + t + "`");
             if (is_char(t) && (op == "-" || op == "~"))
                 error("XP2055", *e, "`" + op + "` is not defined for `char`",
                       "convert with `cast(c, u32)` to compute on the code point");
@@ -572,7 +627,8 @@ private:
         if (shift) {
             std::string tl = ty(l, hint);
             std::string tr = ty(r, "");
-            if (is_fl(tl)) error("XP2053", *e, "shift is not defined for the float type `" + tl + "`");
+            if (is_fl(tl) || tl == "decimal" || is_simd(tl))
+                error("XP2053", *e, "shift is not defined for the type `" + tl + "`");
             if (!tr.empty() && !is_int(tr))
                 error("XP2053", *r, "a shift count must be an integer, found `" + tr + "`");
             annotate(e, tl);
@@ -591,8 +647,9 @@ private:
                   "convert with `cast(c, u32)` to compute on the code point, and `cast(n, char)` back");
         else
             compat(tl, tr, *r, cmp ? "comparison" : "operands");
-        if (bitw && (is_fl(tl) || is_fl(tr)))
-            error("XP2053", *e, "bitwise `" + op + "` is not defined for floats");
+        if (bitw && (is_fl(tl) || is_fl(tr) || tl == "decimal" || tr == "decimal" ||
+                     is_simd(tl) || is_simd(tr)))
+            error("XP2053", *e, "bitwise `" + op + "` is not defined for decimal, float or SIMD types");
 
         std::string t;
         if (is_strict(tl)) t = tl;
@@ -637,6 +694,9 @@ private:
         else if (!fl && fr) { tl = ty(l, ""); tr = ty(r, is_numeric(tl) ? tl : ""); }
         else                { tl = ty(l, ""); tr = ty(r, ""); }
         compat(tl, tr, *r, "range bounds");
+        if (is_extended(tl) || is_extended(tr))
+            error("XP2053", *e, "a range bound must be an integer, found `" +
+                  (is_extended(tl) ? tl : tr) + "`");
         std::string t = is_strict(tl) ? tl : (is_strict(tr) ? tr : (tl.empty() ? tr : tl));
         if (is_strict(t)) e->attrs["opty"] = t;
         return "range:" + t;
@@ -714,6 +774,45 @@ private:
             sig = &closure_sig;
             return true;
         };
+        if (callee->kind == NodeKind::Identifier && is_extended(callee->value) &&
+            lookup(callee->value).empty()) {
+            // Extended numeric construction: decimal("1.20") /
+            // decimal(5) / bigint("123...") / f32x4(a, b, c, d) /
+            // f32x4(splat). Argument types are checked here so a
+            // wrong shape is a diagnostic, not a C++ error.
+            const std::string& tn = callee->value;
+            size_t argc = e->children.size() - 1;
+            if (tn == "decimal" || tn == "bigint") {
+                if (argc != 1) {
+                    error("XP2058", *callee, "`" + tn + "` construction takes 1 argument, found " +
+                          std::to_string(argc));
+                } else {
+                    std::string got = ty(e->children[1], "");
+                    bool ok = got.empty() || got == "auto" || got == "str" ||
+                              is_int(got) || (tn == "decimal" && (is_fl(got) || got == "bigint"));
+                    if (!ok)
+                        error("XP2050", *e->children[1],
+                              "mismatched types in `" + tn + "` construction: found `" + got + "`",
+                              tn == "decimal" ? "construct from str, int, float or bigint"
+                                              : "construct from str or int");
+                }
+            } else {
+                int lanes = simd_lanes(tn);
+                if (argc != 1 && argc != (size_t)lanes) {
+                    error("XP2058", *callee, "`" + tn + "` construction takes 1 (splat) or " +
+                          std::to_string(lanes) + " lane arguments, found " +
+                          std::to_string(argc));
+                    for (size_t i = 1; i < e->children.size(); i++) ty(e->children[i], "");
+                } else {
+                    for (size_t i = 1; i < e->children.size(); i++) {
+                        std::string got = ty(e->children[i], simd_elem(tn));
+                        compat(simd_elem(tn), got, *e->children[i], "lane argument");
+                    }
+                }
+            }
+            annotate(e, tn);
+            return tn;
+        }
         if (callee->kind == NodeKind::Identifier || callee->kind == NodeKind::PathExpr) {
             std::string vt = callee->kind == NodeKind::Identifier ? lookup(callee->value) : "";
             if (!closure_sig_of(vt)) {
@@ -741,10 +840,22 @@ private:
                 }
                 if (!closure_sig_of(ft) && builtin_method(recv_t, callee->value, builtin))
                     sig = &builtin;
+                else if (is_extended(recv_t))
+                    error("XP2057", *callee, "`" + recv_t + "` has no method `" +
+                          callee->value + "`",
+                          recv_t == "decimal"
+                              ? "available: to_str, scale, quantize, set_scale, abs, sign, is_zero, to_float, to_bigint"
+                              : recv_t == "bigint"
+                              ? "available: to_str, abs, sign, is_zero, bit_len, pow, gcd"
+                              : "available: lane, with_lane, sum, reduce_sum, dot, lane_min, lane_max, abs, to_str");
             }
         } else {
             closure_sig_of(ty(callee, ""));
         }
+        if (sig == &builtin && e->children.size() - 1 != sig->params.size())
+            error("XP2058", *callee, "this method takes " +
+                  std::to_string(sig->params.size()) + " argument(s), found " +
+                  std::to_string(e->children.size() - 1));
         for (size_t i = 1; i < e->children.size(); i++) {
             std::string want = (sig && i - 1 < sig->params.size()) ? sig->params[i - 1] : "";
             std::string got = ty(e->children[i], want);
@@ -819,6 +930,32 @@ private:
             if (m == "has")    { out = {{ga[0]}, "bool"}; return true; }
             if (m == "remove") { out = {{ga[0]}, ""}; return true; }
             if (m == "len")    { out = {{}, "int"}; return true; }
+        } else if (recv == "decimal") {
+            if (m == "to_str")    { out = {{}, "str"}; return true; }
+            if (m == "scale")     { out = {{}, "int"}; return true; }
+            if (m == "quantize" || m == "set_scale") { out = {{"int"}, "decimal"}; return true; }
+            if (m == "abs")       { out = {{}, "decimal"}; return true; }
+            if (m == "sign")      { out = {{}, "int"}; return true; }
+            if (m == "is_zero")   { out = {{}, "bool"}; return true; }
+            if (m == "to_float")  { out = {{}, "float"}; return true; }
+            if (m == "to_bigint") { out = {{}, "bigint"}; return true; }
+        } else if (recv == "bigint") {
+            if (m == "to_str")  { out = {{}, "str"}; return true; }
+            if (m == "abs")     { out = {{}, "bigint"}; return true; }
+            if (m == "sign")    { out = {{}, "int"}; return true; }
+            if (m == "is_zero") { out = {{}, "bool"}; return true; }
+            if (m == "bit_len") { out = {{}, "int"}; return true; }
+            if (m == "pow")     { out = {{"int"}, "bigint"}; return true; }
+            if (m == "gcd")     { out = {{"bigint"}, "bigint"}; return true; }
+        } else if (is_simd(recv)) {
+            const std::string el = simd_elem(recv);
+            if (m == "lane")      { out = {{"int"}, el}; return true; }
+            if (m == "with_lane") { out = {{"int", el}, recv}; return true; }
+            if (m == "sum" || m == "reduce_sum") { out = {{}, el}; return true; }
+            if (m == "dot")       { out = {{recv}, el}; return true; }
+            if (m == "lane_min" || m == "lane_max") { out = {{recv}, recv}; return true; }
+            if (m == "abs")       { out = {{}, recv}; return true; }
+            if (m == "to_str")    { out = {{}, "str"}; return true; }
         }
         return false;
     }

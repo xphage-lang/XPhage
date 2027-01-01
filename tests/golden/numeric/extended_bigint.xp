@@ -1,0 +1,16 @@
+// bigint: arbitrary-precision signed integer. Expected values
+// cross-checked against Python's int.
+pulse main() {
+    atom big: bigint = 123456789012345678901234567890
+    beam big + 1bigint
+    beam big * big
+    beam 2bigint.pow(100)
+    beam (-7bigint) / 2bigint
+    beam (-7bigint) % 2bigint
+    beam 12bigint.gcd(18bigint)
+    beam 255bigint & 15bigint
+    beam 255bigint << 4
+    beam ~0bigint
+    beam -5bigint >> 1
+    beam cast("123456789012345678901234567890123456789", bigint)
+}

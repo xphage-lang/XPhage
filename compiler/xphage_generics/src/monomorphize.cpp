@@ -154,7 +154,9 @@ std::string mangle_name(const std::string& base, const std::vector<std::string>&
 // A numeric type name: int/float and the sized ones (numeric_types.hpp).
 static bool is_numeric_name(const std::string& t) {
     return t == "int" || t == "float" || t == "i8" || t == "i16" || t == "i32" || t == "isize" ||
-           t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" || t == "f32";
+           t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" || t == "f32" ||
+           t == "decimal" || t == "bigint" || t == "f32x4" || t == "f64x2" ||
+           t == "i32x4" || t == "i64x2";
 }
 
 // `vars`, when given, is the caller's tracked variable-type map

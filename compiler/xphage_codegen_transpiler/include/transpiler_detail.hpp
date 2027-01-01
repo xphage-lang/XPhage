@@ -6,6 +6,7 @@
 // AeonCoreX Lab
 // ============================================================
 #include "codegen_transpiler.hpp"
+#include "extended_numeric_preamble.hpp"
 #include <xphage/enum_shape.hpp>
 #include <xphage/fn_type.hpp>
 #include "xphage/version.hpp"

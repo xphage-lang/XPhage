@@ -513,6 +513,46 @@ check_eq "literal forms: separators, hex, binary, suffixes, exponent" "$(run "$D
 check_eq "%= &= |= ^= <<= >>= on int and on sized types" "$(run "$DIR/numeric/compound_ops.xp")" "16
 4"
 
+# Extended numeric types (decimal / bigint / SIMD lanes) are
+# implemented by the transpiler backend; the IR backends reject
+# them by name at the interface guard until they grow a
+# representation, so these checks are transpiler-only and report
+# as skipped elsewhere. Expected values cross-checked against
+# Python's decimal/int oracles.
+check_eq_only "transpiler" "decimal: exact base-10, scale, 34-digit half-even division, quantize" "$(run "$DIR/numeric/extended_decimal.xp")" "59.97
+0.3
+0.3333333333333333333333333333333333
+0.6666666666666666666666666666666667
+2.50
+1.00
+1.02
+true
+2
+3.50
+19.99
+5.0"
+check_eq_only "transpiler" "bigint: arbitrary precision, truncating div/mod, bitwise, shifts, pow, gcd" "$(run "$DIR/numeric/extended_bigint.xp")" "123456789012345678901234567891
+15241578753238836750495351562536198787501905199875019052100
+1267650600228229401496703205376
+-3
+-1
+6
+15
+4080
+-1
+-3
+123456789012345678901234567890123456789"
+check_eq_only "transpiler" "SIMD lanes f32x4/f64x2/i32x4/i64x2: lane arithmetic, dot, sum, splat, lane write" "$(run "$DIR/numeric/extended_simd.xp")" "[11, 22, 33, 44]
+300
+10
+2
+[9, 2, 3, 4]
+[1, 4, 9, 16]
+10
+8
+8.5
+30000000000"
+
 section "numeric type diagnostics"
 check_eq "XP2051 literal does not fit its type" "$(err_code "$DIR/numeric/neg_literal_range.xp")" "XP2051"
 check_eq "XP2050 operands of different sized types" "$(err_code "$DIR/numeric/neg_mixed_types.xp")" "XP2050"
@@ -523,6 +563,8 @@ check_eq "XP2050 no implicit widening u8 -> u16" "$(err_code "$DIR/numeric/neg_w
 check_eq "XP2050 struct field initializer type" "$(err_code "$DIR/numeric/neg_field_type.xp")" "XP2050"
 check_eq "XP2054 integer suffix on a float literal" "$(err_code "$DIR/numeric/neg_float_suffix.xp")" "XP2054"
 check_eq "XP2053 shift of a float" "$(err_code "$DIR/numeric/neg_shift_float.xp")" "XP2053"
+check_eq "XP2050 decimal mixed with int variable" "$(err_code "$DIR/numeric/neg_extended_mixed.xp")" "XP2050"
+check_eq "XP2057 unknown decimal method" "$(err_code "$DIR/numeric/neg_extended_method.xp")" "XP2057"
 
 section "char (Unicode scalar value) and the str byte/char primitives"
 # `str` is UTF-8 text with five primitives (len, byte_at, char_at, char_len_at, slice);

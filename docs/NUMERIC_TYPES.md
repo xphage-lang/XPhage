@@ -2,7 +2,9 @@
 
 A language extension (the book defines only `int`, `float`, `bool`, `str`).
 Implemented by the lexer (literals), `compiler/xphage_sema/src/numeric_types.cpp`
-(typing, diagnostics, annotations) and all three backends.
+(typing, diagnostics, annotations) and all three backends. The extended types
+(`decimal`, `bigint`, SIMD lanes) are implemented by the transpiler backend
+today; the IR backends reject them by name (see below).
 
 ## Types
 `i8 i16 i32 i64 isize` · `u8 u16 u32 u64 usize` · `f32 f64`, with the aliases
@@ -61,6 +63,83 @@ for a wrong argument count). Each is a call of an `xp_str_*` intrinsic that ever
 
 Out-of-range indices panic. Everything richer (iteration over chars, `find`, `split`, `trim`, `upper`,
 `is_alphabetic`...) is library code to be written on these.
+
+## Extended numeric types: `decimal`, `bigint`, SIMD lanes
+
+Three families beyond the machine widths, for exact money/measurement
+arithmetic, arbitrary-precision integers, and portable vector lanes.
+The design follows the established models — IEEE 754 decimal
+arithmetic (sign × coefficient × 10^exponent, correctly rounded,
+round-to-nearest ties-to-even), Java's `BigDecimal` (arbitrary-precision
+unscaled value plus scale; exact add/subtract/multiply; division needs
+an explicit precision policy because it may not terminate), and Rust's
+portable SIMD (`std::simd`: fixed lane-count vector types, lane-wise
+operations, splat, reductions) — implemented in XPhage's own style.
+References: IEEE 754-2019; Java `BigDecimal` API documentation
+(docs.oracle.com/javase/8/docs/api/java/math/BigDecimal.html);
+Rust `std::simd` documentation (doc.rust-lang.org/std/simd).
+
+### `decimal` — exact base-10
+Value = coefficient × 10^-scale, coefficient an arbitrary-precision
+integer, so `0.1decimal + 0.2decimal` is exactly `0.3`. Addition,
+subtraction and multiplication are exact and scale-preserving
+(`10.00decimal / 4decimal` is `2.50`; `5.00decimal.scale()` is `2`).
+Division keeps the preferred scale when the quotient terminates and
+otherwise rounds to **34 significant digits** (the IEEE 754 decimal128
+precision), half-even. `%` is the truncating remainder at the larger
+scale. Equality and ordering are numeric (`5decimal == 5.00decimal`);
+hashing agrees with equality. `quantize(n)` / `set_scale(n)` round
+half-even to exactly `n` fractional digits. Methods: `to_str()`,
+`scale()`, `quantize(n)`, `set_scale(n)`, `abs()`, `sign()`,
+`is_zero()`, `to_float()`, `to_bigint()` (truncating).
+
+### `bigint` — arbitrary-precision integer
+Signed, unbounded: `2bigint.pow(100)` is exact. `/` and `%` truncate
+toward zero (`-7bigint / 2bigint` is `-3`, `-7bigint % 2bigint` is
+`-1`); division by zero panics. Bitwise `& | ^ ~` use the infinite
+two's-complement view (`~0bigint` is `-1`); shifts take an `int` count
+(negative panics, right shift is arithmetic). Methods: `to_str()`,
+`abs()`, `sign()`, `is_zero()`, `bit_len()`, `pow(n)`, `gcd(o)`.
+
+### SIMD lanes — `f32x4`, `f64x2`, `i32x4`, `i64x2`
+Portable 128-bit vectors. Construct from lanes (`f32x4(1.0, 2.0, 3.0,
+4.0)`) or splat one value (`f32x4(2.0)`). Arithmetic `+ - * / %` and
+unary `-` are lane-wise; integer-lane division by zero panics, float
+lanes keep IEEE behaviour. Equality is all-lanes, ordering is
+lexicographic by lane. `v[i]` reads a lane (bounds-checked panic),
+`v[i] = x` writes one. Methods: `lane(i)`, `with_lane(i, x)`, `sum()`
+/ `reduce_sum()`, `dot(o)`, `lane_min(o)`, `lane_max(o)`, `abs()`,
+`to_str()` (`[1, 2, 3, 4]`). On GCC/Clang the generated code uses the
+compiler's vector type, so lane arithmetic is a single SSE/NEON/WASM
+instruction; other C++ compilers get an aligned-array fallback with
+identical semantics.
+
+### Shared rules
+* Literals: suffixes `decimal` / `bigint` (`19.99decimal`,
+  `12345678901234567890bigint`), or context — an unsuffixed literal
+  takes the extended type its context expects, at full precision
+  (`atom price: decimal = 19.99`). A float literal cannot take the
+  `bigint` suffix (`XP2054`).
+* Construction: `decimal(x)` from `str`/`int`/`float`/`bigint`
+  (a `float` converts through its shortest round-trip decimal text,
+  never its exact binary expansion; non-finite panics), `bigint(x)`
+  from `str`/`int`, lane vectors from 1 or N lane values. Invalid
+  text panics (`decimal: invalid decimal text`).
+* **No implicit conversion** to or from any other numeric type
+  (`XP2050`), exactly like the sized types. `cast` converts between
+  `int`/`float`/`str`/`decimal`/`bigint` (truncating toward zero where
+  a fraction is dropped; `bigint`→`int` saturates); casting to or from
+  a lane vector is rejected (`XP2056`) — construct lanes instead.
+* Bitwise/shift on `decimal` or lane vectors is `XP2053`; unknown
+  methods are `XP2057`, wrong argument counts `XP2058`.
+* `beam`/f-strings print plain notation preserving scale.
+* FFI: no C ABI layout (`XP2077` in an `extern "C"` signature).
+* **Backend support:** the transpiler backend implements these types
+  (generated-code preamble in
+  `compiler/xphage_codegen_transpiler/include/extended_numeric_preamble.hpp`).
+  The XIL, LLVM and Lysogen backends have no representation yet and
+  reject a program using them with a named error instead of
+  miscompiling; xpcompiler parity is likewise still to come.
 
 ## Not included
 Unicode tables (`is_alphabetic`, case mapping), numeric *methods* on the

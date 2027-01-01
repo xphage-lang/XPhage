@@ -106,7 +106,7 @@ bool SemanticAnalyzer::check_assignable(const std::string& expected, const std::
             if (t == "int" || t == "float" || t == "char" || t == "i8" || t == "i16" ||
                 t == "i32" || t == "i64" || t == "isize" || t == "u8" || t == "u16" ||
                 t == "u32" || t == "u64" || t == "usize" || t == "f32" || t == "f64" ||
-                t == "double" || t == "byte")
+                t == "double" || t == "byte" || is_extended_numeric_type_name(t))
                 return std::string("numeric");
             // Composite types compare by their full normalised form:
             // Vec<str> is not Vec<int> (that mismatch used to leak a
@@ -1544,9 +1544,14 @@ std::string SemanticAnalyzer::check_expr(const ASTNodePtr& expr, const std::stri
             std::string base;
             auto args = split_type_args(fntype::strip_qualifiers(rt), base);
             if (base == "Vec" && args.size() == 1) return args[0];
+            if (base == "f32x4") return "f32";
+            if (base == "f64x2") return "float";
+            if (base == "i32x4") return "i32";
+            if (base == "i64x2") return "int";
             if (!rt.empty() && rt != "auto")
                 error("XP2059", expr->span,
-                      "[] indexing is only supported on Vec (use .get(i)); "
+                      "[] indexing is only supported on Vec and SIMD lane "
+                      "vectors (use .get(i) / .lane(i)); "
                       "for str use byte_at/char_at/slice — receiver has type '" + rt + "'");
             return "auto";
         }

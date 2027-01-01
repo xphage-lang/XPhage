@@ -303,7 +303,8 @@ bool SemanticAnalyzer::satisfies_one_bound(const std::string& type_name,
     if (bound_nexus == "Numeric" &&
         (type_name == "int" || type_name == "float" || type_name == "i8" || type_name == "i16" ||
          type_name == "i32" || type_name == "isize" || type_name == "u8" || type_name == "u16" ||
-         type_name == "u32" || type_name == "u64" || type_name == "usize" || type_name == "f32")) {
+         type_name == "u32" || type_name == "u64" || type_name == "usize" || type_name == "f32" ||
+         is_extended_numeric_type_name(type_name))) {
         return true;
     }
     auto it = impl_registry_.find(bound_nexus);

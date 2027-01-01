@@ -1,0 +1,22 @@
+// decimal: exact base-10 arithmetic (coefficient x 10^-scale).
+// Expected values cross-checked against Python's decimal module
+// (exact ops; division at 34 significant digits, half-even).
+pulse main() {
+    atom price: decimal = 19.99
+    beam price * 3decimal
+    beam 0.1decimal + 0.2decimal
+    beam 1decimal / 3decimal
+    beam 2decimal / 3decimal
+    beam 10.00decimal / 4decimal
+    beam 1.005decimal.quantize(2)
+    beam 1.015decimal.quantize(2)
+    beam 5decimal == 5.00decimal
+    beam 5.00decimal.scale()
+    beam cast("2.50", decimal) + 1decimal
+    beam cast(price, str)
+    shadow d: decimal = 5decimal
+    d += 2.5decimal
+    d *= 2decimal
+    d /= 3decimal
+    beam d
+}

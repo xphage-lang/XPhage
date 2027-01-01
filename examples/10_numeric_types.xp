@@ -1,0 +1,25 @@
+// XPhage example 10 — decimal, bigint and SIMD lane vectors
+// Run: xphage examples/10_numeric_types.xp
+//
+// decimal is exact base-10 arithmetic for money and measurement:
+// 0.1 + 0.2 is exactly 0.3, never a binary-float surprise.
+// bigint is an arbitrary-precision integer.
+// f32x4 and friends are portable 128-bit SIMD lane vectors.
+
+pulse main() -> int {
+    atom price: decimal = 19.99
+    atom total = price * 3decimal
+    beam f"3 x {price} = {total}"
+    beam 0.1decimal + 0.2decimal
+    beam (1decimal / 3decimal).quantize(10)
+
+    atom big: bigint = 123456789012345678901234567890
+    beam big + 1bigint
+    beam 2bigint.pow(100)
+
+    atom a = f32x4(1.0, 2.0, 3.0, 4.0)
+    atom b = f32x4(10.0, 20.0, 30.0, 40.0)
+    beam a + b
+    beam f"dot = {a.dot(b)}"
+    return 0
+}

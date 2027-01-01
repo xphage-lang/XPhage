@@ -227,10 +227,15 @@ inline std::string bare_type_name(std::string t) {
     return fntype::trim(t);
 }
 
+inline bool is_extended_numeric_type_name(const std::string& t) {
+    return t == "decimal" || t == "bigint" || t == "f32x4" || t == "f64x2" ||
+           t == "i32x4" || t == "i64x2";
+}
+
 inline bool is_numeric_type_name(const std::string& t) {
     return t == "int" || t == "float" || t == "i8" || t == "i16" || t == "i32" ||
            t == "isize" || t == "u8" || t == "u16" || t == "u32" || t == "u64" ||
-           t == "usize" || t == "f32";
+           t == "usize" || t == "f32" || is_extended_numeric_type_name(t);
 }
 
 inline bool is_pulse_decl(const ASTNodePtr& n) {
@@ -307,9 +312,11 @@ inline void lys_erase_field_path(
 
 inline bool lys_is_scalar(const std::string& t) {
     std::string b = fntype::strip_qualifiers(t);
+    // decimal/bigint own heap storage and SIMD lanes are aggregates
+    // for capsule-escape purposes, not machine scalars.
     return b == "bool" || b == "char" || b == "void" ||
-           is_numeric_type_name(b) || b == "i64" || b == "f64" ||
-           b == "double" || b == "byte";
+           (is_numeric_type_name(b) && !is_extended_numeric_type_name(b)) ||
+           b == "i64" || b == "f64" || b == "double" || b == "byte";
 }
 
 // Field path of a member chain rooted at an identifier,

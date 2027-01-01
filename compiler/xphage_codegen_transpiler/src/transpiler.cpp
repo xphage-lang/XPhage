@@ -390,13 +390,13 @@ void* _xp_task_box(std::function<long long()> f) {
             << "// INT_MIN / -1 panics as division overflow instead of trapping (SIGFPE).\n"
             << "// Float division keeps IEEE semantics (inf/NaN), as on LLVM/native.\n"
             << "template <class T> inline T _xp_idiv(T a, T b) {\n"
-            << "    if (b == 0) panic(\"division by zero\");\n"
+            << "    if (b == T(0)) panic(\"division by zero\");\n"
             << "    if constexpr (std::is_signed_v<T>)\n"
             << "        if (a == std::numeric_limits<T>::min() && b == T(-1)) panic(\"division overflow\");\n"
             << "    return static_cast<T>(a / b);\n"
             << "}\n"
             << "template <class T> inline T _xp_imod(T a, T b) {\n"
-            << "    if (b == 0) panic(\"division by zero\");\n"
+            << "    if (b == T(0)) panic(\"division by zero\");\n"
             << "    if constexpr (std::is_signed_v<T>)\n"
             << "        if (a == std::numeric_limits<T>::min() && b == T(-1)) panic(\"division overflow\");\n"
             << "    return static_cast<T>(a % b);\n"
@@ -421,7 +421,9 @@ void* _xp_task_box(std::function<long long()> f) {
             << "inline int _xp_show(int8_t v)  { return v; }\n"
             << "inline int _xp_show(uint8_t v) { return v; }\n"
             << "\n"
-            << "// -- char (a Unicode scalar value) and the str primitives -------------------\n"
+            << "";
+        hdr << xp_extended_numeric_preamble() << "\n";
+        hdr << "// -- char (a Unicode scalar value) and the str primitives -------------------\n"
             << "inline void _xp_utf8_append(std::string& s, uint32_t cp) {\n"
             << "    if (cp < 0x80) s += (char)cp;\n"
             << "    else if (cp < 0x800)   { s += (char)(0xC0 | (cp >> 6));  s += (char)(0x80 | (cp & 0x3F)); }\n"
@@ -1262,6 +1264,12 @@ void* _xp_task_box(std::function<long long()> f) {
         if (xp_type == "u64")   return "uint64_t";
         if (xp_type == "usize") return "uint64_t";
         if (xp_type == "f32")   return "float";
+        if (xp_type == "decimal") return "_xp_decimal";
+        if (xp_type == "bigint")  return "_xp_bigint";
+        if (xp_type == "f32x4")   return "_xp_f32x4";
+        if (xp_type == "f64x2")   return "_xp_f64x2";
+        if (xp_type == "i32x4")   return "_xp_i32x4";
+        if (xp_type == "i64x2")   return "_xp_i64x2";
         if (xp_type == "int")   return "long long";
         if (xp_type == "float") return "double";
         if (xp_type == "bool")  return "bool";

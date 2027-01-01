@@ -1893,6 +1893,13 @@ std::string SemanticAnalyzer::check_call(const ASTNodePtr& n, const std::string&
         sym = symtab_.lookup(q + callee->value);
     }
     if (!sym) sym = symtab_.lookup(callee->value);
+    if (!sym && is_extended_numeric_type_name(callee->value)) {
+        // Extended numeric construction (decimal("1.20"),
+        // f32x4(a, b, c, d)); argument shapes are checked by the
+        // numeric typer, which runs after monomorphization.
+        for (size_t i = 1; i < n->children.size(); i++) check_expr(n->children[i]);
+        return callee->value;
+    }
     if (!sym) {
         if (!current_decl_name_.empty() && callee->value == current_decl_name_) {
             error("XP2066", callee->span,

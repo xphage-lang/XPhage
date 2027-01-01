@@ -93,6 +93,10 @@ std::string resolve_expr_type(const ASTNode& n, IRBuilder& b) {
                     obj_type.substr(4, obj_type.size() - 5));
                 if (args.size() == 1) return args[0];
             }
+            if (obj_type == "f32x4") return "f32";
+            if (obj_type == "f64x2") return "float";
+            if (obj_type == "i32x4") return "i32";
+            if (obj_type == "i64x2") return "int";
             return "";
         }
         case NodeKind::TupleExpr: {
@@ -1052,10 +1056,25 @@ std::string lower_expr(const ASTNode& n, IRBuilder& b) {
             // that surfaces as a generated-C++ compile error.
             if (n.children.size() < 2) return "%<lowering-error>";
             std::string obj_type = resolve_expr_type(*n.children[0], b);
+            std::string bare_obj = fntype::strip_qualifiers(obj_type);
+            if (bare_obj == "f32x4" || bare_obj == "f64x2" ||
+                bare_obj == "i32x4" || bare_obj == "i64x2") {
+                // SIMD lane read. The IR backends reject extended
+                // numeric types at the interface guard; this lowering
+                // exists so the shared pipeline (which always lowers)
+                // never throws on a program the transpiler accepts.
+                std::string obj_reg = lower_expr(*n.children[0], b);
+                std::string idx_reg = lower_expr(*n.children[1], b);
+                std::string r = b.new_reg();
+                b.emit(IROpcode::Call, r, {obj_reg, idx_reg}, "$simd:lane",
+                       n.span.line).ty = bare_obj;
+                return r;
+            }
             if (obj_type.compare(0, 4, "Vec<") != 0) {
                 if (!obj_type.empty() && obj_type != "auto")
                     throw std::runtime_error("[] indexing is only supported on Vec "
-                                             "(use .get(i)); for str use byte_at/char_at/slice");
+                                             "and SIMD lane vectors (use .get(i) / .lane(i)); "
+                                             "for str use byte_at/char_at/slice");
                 return "%<lowering-error>";
             }
             auto& obj_node = n.children[0];
@@ -1223,9 +1242,32 @@ std::string lower_expr(const ASTNode& n, IRBuilder& b) {
                 lhs_node.children.size() >= 2 && lhs_node.children[0] &&
                 lhs_node.children[1]) {
                 std::string obj_type = resolve_expr_type(*lhs_node.children[0], b);
-                if (fntype::strip_qualifiers(obj_type).compare(0, 4, "Vec<") != 0)
+                std::string bare_obj = fntype::strip_qualifiers(obj_type);
+                if (bare_obj == "f32x4" || bare_obj == "f64x2" ||
+                    bare_obj == "i32x4" || bare_obj == "i64x2") {
+                    // SIMD lane write: with_lane + store back to the
+                    // receiver place (see the lane-read case above).
+                    std::string rhs = lower_expr(*n.children[1], b);
+                    std::string obj_reg = lower_expr(*lhs_node.children[0], b);
+                    std::string idx_reg = lower_expr(*lhs_node.children[1], b);
+                    std::string value = rhs;
+                    if (compound) {
+                        std::string cur = b.new_reg();
+                        b.emit(IROpcode::Call, cur, {obj_reg, idx_reg},
+                               "$simd:lane", n.span.line).ty = bare_obj;
+                        value = compound_binary(cur, rhs);
+                    }
+                    std::string nv = b.new_reg();
+                    b.emit(IROpcode::Call, nv, {obj_reg, idx_reg, value},
+                           "$simd:with_lane", n.span.line).ty = bare_obj;
+                    std::string place = lower_place_base(*lhs_node.children[0], b);
+                    b.emit(IROpcode::Store, "", {nv, place}, "", n.span.line);
+                    return value;
+                }
+                if (bare_obj.compare(0, 4, "Vec<") != 0)
                     throw std::runtime_error(
-                        "[] assignment is only supported on Vec (use .set(i, x))");
+                        "[] assignment is only supported on Vec and SIMD "
+                        "lane vectors (use .set(i, x) / .with_lane(i, x))");
                 std::string elem_type = fntype::strip_qualifiers(
                     resolve_expr_type(lhs_node, b));
                 bool str_append = append_rhs_node &&

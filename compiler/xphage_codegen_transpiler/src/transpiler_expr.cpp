@@ -1056,12 +1056,21 @@ namespace xphage::codegen_transpiler {
                     bool past_i64 = uv > 9223372036854775807ULL;
                     return n.value + (past_i64 ? "ULL" : "LL");
                 }
+                // Extended numeric literal: exact text, never through
+                // a binary float / 64-bit integer (a bigint literal
+                // may exceed u64, a decimal literal keeps its scale).
+                if (t->second == "bigint")
+                    return "_xp_bigint::parse(\"" + n.value + "\")";
+                if (t->second == "decimal")
+                    return "_xp_decimal::parse(\"" + n.value + "\")";
                 // a typed literal is an exact value of its type (ULL: values past i64's max)
                 return "static_cast<" + cpp_type(t->second) + ">(" + n.value + "ULL)";
             }
             case NodeKind::FloatLit: {
                 auto t = n.attrs.find("ty");
                 if (t == n.attrs.end()) return n.value;
+                if (t->second == "decimal")
+                    return "_xp_decimal::parse(\"" + n.value + "\")";
                 return "static_cast<" + cpp_type(t->second) + ">(" + n.value + ")";
             }
             case NodeKind::BoolLit:   return n.value;
@@ -1126,11 +1135,21 @@ namespace xphage::codegen_transpiler {
                     if (ot != n.attrs.end()) {
                         std::string C = cpp_type(ot->second);
                         std::string l = emit_expr(n.children[0]), r = emit_expr(n.children[1]);
+                        if (ot->second == "bigint" && (op == "<<" || op == ">>"))
+                            return "(" + l + " " + op + " (long long)(" + r + "))";
                         if (op == "<<") return "_xp_shl<" + C + ">(" + l + ", " + r + ")";
                         if (op == ">>") return "_xp_shr<" + C + ">(" + l + ", " + r + ")";
-                        if (op == "/" || op == "%")
+                        if (op == "/" || op == "%") {
+                            // Extended types carry their own zero
+                            // check (and SIMD float lanes keep IEEE
+                            // division), so emit the operator itself.
+                            if (ot->second == "decimal" || ot->second == "bigint" ||
+                                ot->second == "f32x4" || ot->second == "f64x2" ||
+                                ot->second == "i32x4" || ot->second == "i64x2")
+                                return "(" + l + " " + op + " " + r + ")";
                             return "_xp_" + std::string(op == "/" ? "idiv" : "imod") +
                                    "<" + C + ">(" + l + ", " + r + ")";
+                        }
                         if (op == "+" || op == "-" || op == "*" ||
                             op == "&" || op == "|" || op == "^")
                             return "static_cast<" + C + ">(" + l + " " + op + " " + r + ")";
@@ -1227,6 +1246,32 @@ namespace xphage::codegen_transpiler {
                                ">(" + lhs + ", " + emit_expr(n.children[1]) + ")";
                     }
                 }
+                // `v[i] = x` on a SIMD lane vector: lanes are values,
+                // so write back a with_lane copy (receiver once).
+                if (n.children[0] && n.children[0]->kind == NodeKind::IndexExpr &&
+                    n.children[0]->children.size() >= 2) {
+                    auto& idx = n.children[0];
+                    std::string rvt = resolve_var_type(*idx->children[0]);
+                    if (rvt.rfind("_xp_", 0) == 0) rvt = rvt.substr(4);
+                    if (rvt != "f32x4" && rvt != "f64x2" && rvt != "i32x4" && rvt != "i64x2") {
+                        auto ait = idx->children[0]->attrs.find("ty");
+                        if (ait != idx->children[0]->attrs.end()) rvt = ait->second;
+                    }
+                    if (rvt == "f32x4" || rvt == "f64x2" || rvt == "i32x4" || rvt == "i64x2") {
+                        std::string recv = recv_expr(*idx->children[0]);
+                        std::string at = emit_expr(idx->children[1]);
+                        std::string rhs = emit_expr(n.children[1]);
+                        std::string val = op == "=" ? rhs
+                            : (op == "/=" || op == "%=")
+                                ? "_xp_" + std::string(op == "/=" ? "div" : "mod") +
+                                      "(_xp_v.lane(_xp_i), " + rhs + ")"
+                                : "(_xp_v.lane(_xp_i) " + op.substr(0, op.size() - 1) +
+                                      " (" + rhs + "))";
+                        return "[&]{ auto&& _xp_v = (" + recv + "); auto _xp_i = (long long)(" +
+                               at + "); _xp_v = _xp_v.with_lane(_xp_i, " + val +
+                               "); return _xp_v.lane(_xp_i); }()";
+                    }
+                }
                 // `v[i] = x`: the bounds-checked get returns a copy,
                 // so index assignment needs its own emission that
                 // writes through a reference (receiver/index once).
@@ -1259,6 +1304,14 @@ namespace xphage::codegen_transpiler {
                 }
                 if (op == "/=" || op == "%=") {
                     std::string lhs = emit_expr(n.children[0]);
+                    std::string lt = resolve_var_type(*n.children[0]);
+                    if (lt.rfind("_xp_", 0) == 0) lt = lt.substr(4);
+                    auto ait = n.children[0]->attrs.find("ty");
+                    if (ait != n.children[0]->attrs.end()) lt = ait->second;
+                    if (lt == "decimal" || lt == "bigint" || lt == "f32x4" ||
+                        lt == "f64x2" || lt == "i32x4" || lt == "i64x2")
+                        return lhs + " = (" + lhs + " " + op.substr(0, 1) + " " +
+                               emit_expr(n.children[1]) + ")";
                     return lhs + " = _xp_" + (op == "/=" ? "div" : "mod") + "(" + lhs +
                            ", " + emit_expr(n.children[1]) + ")";
                 }
@@ -1276,6 +1329,21 @@ namespace xphage::codegen_transpiler {
             }
 
             case NodeKind::CallExpr: {
+                // Extended numeric construction: decimal("1.20"),
+                // bigint("123..."), f32x4(a, b, c, d) / f32x4(splat).
+                if (!n.children.empty() && n.children[0] &&
+                    n.children[0]->kind == NodeKind::Identifier &&
+                    (n.children[0]->value == "decimal" || n.children[0]->value == "bigint" ||
+                     n.children[0]->value == "f32x4" || n.children[0]->value == "f64x2" ||
+                     n.children[0]->value == "i32x4" || n.children[0]->value == "i64x2") &&
+                    !var_types_.count(n.children[0]->value)) {
+                    std::ostringstream cargs;
+                    for (size_t i = 1; i < n.children.size(); i++) {
+                        if (i > 1) cargs << ", ";
+                        cargs << emit_expr(n.children[i]);
+                    }
+                    return cpp_type(n.children[0]->value) + "(" + cargs.str() + ")";
+                }
                 // A MemberExpr callee (`obj.method(...)`) names a METHOD, so it
                 // must not receive the field rename (see colliding_fields_).
                 callee_member_ = (!n.children.empty() && n.children[0] &&
@@ -1668,6 +1736,16 @@ namespace xphage::codegen_transpiler {
                 // unresolvable receiver keeps the legacy emission.
                 {
                     std::string rvt = resolve_var_type(*n.children[0]);
+                    if (rvt == "_xp_f32x4" || rvt == "_xp_f64x2" ||
+                        rvt == "_xp_i32x4" || rvt == "_xp_i64x2")
+                        rvt = rvt.substr(4);
+                    if (rvt != "f32x4" && rvt != "f64x2" && rvt != "i32x4" && rvt != "i64x2") {
+                        auto ait = n.children[0]->attrs.find("ty");
+                        if (ait != n.children[0]->attrs.end() &&
+                            (ait->second == "f32x4" || ait->second == "f64x2" ||
+                             ait->second == "i32x4" || ait->second == "i64x2"))
+                            rvt = ait->second;
+                    }
                     if (rvt.compare(0, 4, "Vec<") == 0) {
                         std::string recv = recv_expr(*n.children[0]);
                         return "[&]{ auto _xp_i = (long long)(" + emit_expr(n.children[1]) +
@@ -1675,9 +1753,14 @@ namespace xphage::codegen_transpiler {
                                " panic(\"Vec.get: index out of range\");" +
                                " return " + recv + "[(size_t)_xp_i]; }()";
                     }
+                    if (rvt == "f32x4" || rvt == "f64x2" || rvt == "i32x4" || rvt == "i64x2")
+                        return recv_expr(*n.children[0]) + ".lane(" +
+                               emit_expr(n.children[1]) + ")";
                     if (!rvt.empty() && rvt != "auto")
                         throw std::runtime_error("[] indexing is only supported on Vec "
-                                                 "(use .get(i)); for str use byte_at/char_at/slice");
+                                                 "and SIMD lane vectors (use .get(i) / .lane(i)); "
+                                                 "for str use byte_at/char_at/slice — receiver type '" +
+                                                 rvt + "'");
                 }
                 return emit_expr(n.children[0]) + "[(" + emit_expr(n.children[1]) + ")]";
             }

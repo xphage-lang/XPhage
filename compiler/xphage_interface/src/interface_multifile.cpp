@@ -521,6 +521,7 @@ CompileResult compile_xp(const CompileConfig& cfg) {
         // errors, and the per-expression annotations every backend reads.
         if (report_pass_diagnostics(xphage::sema::annotate_numeric_types(ast), res, cfg.emit_warnings))
             return res;
+        if (extended_numeric_backend_guard(ast, cfg, res)) return res;
     }
 
     if (cfg.verbose) {
@@ -841,6 +842,7 @@ CompileResult compile_multi(const std::vector<std::string>& paths,
         xphage::sema::lower_assoc_functions(merged);
         if (report_pass_diagnostics(xphage::sema::annotate_numeric_types(merged), res, base_cfg.emit_warnings))
             return res;
+        if (extended_numeric_backend_guard(merged, base_cfg, res)) return res;
     }
 
     if (!apply_pgo(merged, base_cfg, res)) return res;

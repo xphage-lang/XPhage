@@ -122,6 +122,7 @@ CompileResult compile(const CompileConfig& cfg) {
         // errors, and the per-expression annotations every backend reads.
         if (report_pass_diagnostics(xphage::sema::annotate_numeric_types(ast), res, cfg.emit_warnings))
             return res;
+        if (extended_numeric_backend_guard(ast, cfg, res)) return res;
     }
 
     // Lysogen Phase 7 PGO: instrument or apply the profile on

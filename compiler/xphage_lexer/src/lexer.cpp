@@ -268,8 +268,8 @@ Token Lexer::lex_string() {
 // decimal text here so no later stage needs to know the radix. The legacy
 // single-letter `f` float suffix is kept.
 static bool lex_suffix_at(const std::string& src, size_t pos, std::string& out) {
-    static const char* kSuffixes[] = {"isize", "usize", "i16", "i32", "i64", "u16", "u32", "u64",
-                                       "f32", "f64", "i8", "u8"};
+    static const char* kSuffixes[] = {"decimal", "bigint", "isize", "usize", "i16", "i32", "i64",
+                                       "u16", "u32", "u64", "f32", "f64", "i8", "u8"};
     for (const char* sfx : kSuffixes) {
         size_t n = std::string(sfx).size();
         if (src.compare(pos, n, sfx) != 0) continue;
@@ -364,7 +364,7 @@ Token Lexer::lex_number(bool after_dot) {
     if (lex_suffix_at(src_, pos_, suffix)) {
         pos_ += suffix.size();
         col_ += (uint32_t)suffix.size();
-        if (suffix[0] == 'f') is_float = true;
+        if (suffix[0] == 'f' || suffix == "decimal") is_float = true;
     } else if (pos_ < src_.size() && (peek() == 'f' || peek() == 'F')) {
         // legacy: a bare trailing `f` marks a float literal
         num += advance(); is_float = true;

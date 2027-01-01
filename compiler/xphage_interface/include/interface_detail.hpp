@@ -368,6 +368,64 @@ inline std::string xprt_link_suffix() {
     return suffix;
 }
 
+// Extended numeric types (decimal / bigint / SIMD lanes) are
+// implemented by the transpiler backend's generated-code preamble.
+// The IR-based backends (XIL, LLVM, Lysogen) have no representation
+// for them yet, so selecting one is a loud, named error here --
+// never a silent miscompile through an integer IR slot.
+inline bool extended_numeric_backend_guard(const Program& prog,
+                                           const CompileConfig& cfg,
+                                           CompileResult& res) {
+    if (cfg.backend == Backend::Transpiler) return false;
+    static const char* kNames[] = {"decimal", "bigint", "f32x4",
+                                   "f64x2", "i32x4", "i64x2"};
+    std::function<bool(const ASTNodePtr&, std::string&)> scan =
+        [&](const ASTNodePtr& n, std::string& found) -> bool {
+        if (!n) return false;
+        auto mentions = [&](const std::string& text) {
+            for (const char* name : kNames) {
+                size_t pos = 0;
+                size_t len = std::string(name).size();
+                while ((pos = text.find(name, pos)) != std::string::npos) {
+                    bool left = pos == 0 ||
+                        !(std::isalnum((unsigned char)text[pos - 1]) || text[pos - 1] == '_');
+                    size_t e = pos + len;
+                    bool right = e >= text.size() ||
+                        !(std::isalnum((unsigned char)text[e]) || text[e] == '_');
+                    if (left && right) { found = name; return true; }
+                    pos = e;
+                }
+            }
+            return false;
+        };
+        if (mentions(n->extra) || mentions(n->extra2)) return true;
+        for (auto& kv : n->attrs)
+            if ((kv.first == "ty" || kv.first == "opty" || kv.first == "suffix" ||
+                 kv.first == "fn_type") && mentions(kv.second))
+                return true;
+        if (n->kind == NodeKind::CallExpr && !n->children.empty() &&
+            n->children[0] && mentions(n->children[0]->value) &&
+            n->children[0]->kind == NodeKind::Identifier)
+            return true;
+        for (auto& c : n->children)
+            if (scan(c, found)) return true;
+        return false;
+    };
+    for (auto& n : prog) {
+        std::string found;
+        if (scan(n, found)) {
+            const char* backend = cfg.backend == Backend::LLVM ? "llvm"
+                                : cfg.backend == Backend::XIL ? "xil" : "lysogen";
+            res.errors.push_back(
+                std::string("error: the extended numeric type `") + found +
+                "` is not supported by the " + backend +
+                " backend yet; use the default transpiler backend");
+            return true;
+        }
+    }
+    return false;
+}
+
 // Generated-C++ compile+link command, shared by every backend
 // path (single-file, XIL, multi-file). Windows: g++ (MSYS2 /
 // gcc-compat clang wrapper) and an .exe output name; POSIX:

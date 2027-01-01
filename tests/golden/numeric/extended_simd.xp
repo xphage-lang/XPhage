@@ -1,0 +1,20 @@
+// SIMD lane vectors: portable 128-bit f32x4/f64x2/i32x4/i64x2,
+// lane-wise arithmetic, splat construction, lane read/write.
+pulse main() {
+    shadow v = f32x4(1.0, 2.0, 3.0, 4.0)
+    atom w = f32x4(10.0, 20.0, 30.0, 40.0)
+    beam v + w
+    beam v.dot(w)
+    beam v.sum()
+    beam v[1]
+    v[0] = 9.0
+    beam v
+    atom iv = i32x4(1, 2, 3, 4)
+    beam iv * iv
+    beam iv.sum()
+    beam f32x4(2.0).sum()
+    atom g = f64x2(1.5, 2.5)
+    beam g.dot(g)
+    atom lv = i64x2(10000000000, 20000000000)
+    beam lv.sum()
+}
