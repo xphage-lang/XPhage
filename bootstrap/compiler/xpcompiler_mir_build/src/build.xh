@@ -192,6 +192,79 @@ pulse mirb_stmt(ctx: mut_ref MirBuildCtx, nodes: ref Vec<Node>, idx: int) -> int
         ctx.current = exit_block
         return ctx.current
     }
+    if node.kind == ND_VORTEX {
+        // vortex { try } [catch (e) { }] [finally { }]:
+        // the try and catch bodies lower to ordinary CFG
+        // blocks bracketed as a region (MirBlock vortex
+        // marking): entry, catch handler entry, join --
+        // created in that order, so the region's blocks are
+        // contiguous and code generation can bracket them
+        // with the finally guard / try / catch text exactly
+        // as stage 0's transpiler brackets its statement.
+        // Return/break/continue terminators inside the
+        // region jump out through the guard, whose
+        // destructor runs the finally block; the `?`
+        // carrier throws through it the same way, and
+        // panic exits the process without running it. The
+        // finally body itself is not lowered here: it is
+        // emitted structured into the guard lambda from
+        // the AST, in the enclosing scope. A bare vortex
+        // (no catch, no finally) is just its block, as
+        // stage 0 emits it.
+        shadow catch_block: int = -1
+        shadow has_finally: int = 0
+        shadow part: int = node.b
+        while part >= 0 {
+            if nodes.get(part).kind == ND_FINALLY {
+                has_finally = 1
+            } else {
+                catch_block = part
+            }
+            part = nodes.get(part).c
+        }
+        if catch_block < 0 && has_finally == 0 {
+            return mirb_block_stmts(ctx, nodes, node.a)
+        }
+        mirb_ensure_block(ctx)
+        atom entry: int = mir_new_block(ctx.body, ctx.owner)
+        shadow entry_rec = ctx.body.blocks.get(entry)
+        entry_rec.vortex_node = idx
+        entry_rec.vortex_part = "try"
+        ctx.body.blocks.set(entry, entry_rec)
+        mirb_goto(ctx, entry)
+        if node.text != "" {
+            mir_add_local(ctx.body, node.text, "str", ctx.owner, 0)
+        }
+        mirb_block_stmts(ctx, nodes, node.a)
+        shadow try_end: int = ctx.current
+        shadow catch_end: int = -1
+        if catch_block >= 0 {
+            atom catch_entry: int = mir_new_block(ctx.body, ctx.owner)
+            shadow catch_rec = ctx.body.blocks.get(catch_entry)
+            catch_rec.vortex_node = idx
+            catch_rec.vortex_part = "catch"
+            ctx.body.blocks.set(catch_entry, catch_rec)
+            shadow entry_rec2 = ctx.body.blocks.get(entry)
+            entry_rec2.catch_target = catch_entry
+            ctx.body.blocks.set(entry, entry_rec2)
+            ctx.current = catch_entry
+            mirb_block_stmts(ctx, nodes, catch_block)
+            catch_end = ctx.current
+        }
+        atom join_block: int = mir_new_block(ctx.body, ctx.owner)
+        shadow join_rec = ctx.body.blocks.get(join_block)
+        join_rec.vortex_node = idx
+        join_rec.vortex_part = "join"
+        ctx.body.blocks.set(join_block, join_rec)
+        if try_end >= 0 {
+            mir_terminate(ctx.body, try_end, "goto", join_block, -1, -1)
+        }
+        if catch_end >= 0 {
+            mir_terminate(ctx.body, catch_end, "goto", join_block, -1, -1)
+        }
+        ctx.current = join_block
+        return ctx.current
+    }
     if node.kind == ND_PROBE {
         // The scrutinee is evaluated once into a temp local
         // (named by AST index, so nested probes never collide);

@@ -95,6 +95,29 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
         resolve_walk(nodes, node.c, names, diags)
         return 1
     }
+    if node.kind == ND_VORTEX {
+        // Try and catch blocks are their own scopes; the
+        // catch variable (a str, stage 0) is visible only
+        // in the catch block, and the finally block resolves
+        // in the enclosing scope -- try/catch locals are not
+        // visible in it, on any backend.
+        resolve_walk(nodes, node.a, names, diags)
+        shadow part: int = node.b
+        while part >= 0 {
+            atom pnode = nodes.get(part)
+            if pnode.kind == ND_FINALLY {
+                resolve_walk(nodes, pnode.a, names, diags)
+            } else {
+                atom mark: int = names.len()
+                if node.text != "" { names.push(node.text) }
+                resolve_walk(nodes, part, names, diags)
+                while names.len() > mark { names.pop() }
+            }
+            part = pnode.c
+        }
+        resolve_walk(nodes, node.c, names, diags)
+        return 1
+    }
     if node.kind == ND_BLOCK {
         atom mark: int = names.len()
         resolve_walk(nodes, node.a, names, diags)

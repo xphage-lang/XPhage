@@ -108,6 +108,19 @@ pulse xil_closure_block_ret(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref Mir
     if node.kind == ND_WHILE || node.kind == ND_FOR {
         return xil_closure_block_ret(ctx, nodes, body, node.b, param_names, param_tys)
     }
+    if node.kind == ND_VORTEX {
+        atom try_ret: str = xil_closure_block_ret(ctx, nodes, body, node.a, param_names, param_tys)
+        if try_ret != "" { return try_ret }
+        shadow part: int = node.b
+        while part >= 0 {
+            if nodes.get(part).kind != ND_FINALLY {
+                atom catch_ret: str = xil_closure_block_ret(ctx, nodes, body, part, param_names, param_tys)
+                if catch_ret != "" { return catch_ret }
+            }
+            part = nodes.get(part).c
+        }
+        return ""
+    }
     if node.kind == ND_PROBE {
         shadow arm: int = node.b
         while arm >= 0 {
@@ -298,6 +311,27 @@ pulse xil_collect_free(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody,
         }
         return 0
     }
+    if node.kind == ND_VORTEX {
+        // Free variables of try, catch (catch variable
+        // bound) and finally (enclosing scope) alike: a
+        // closure containing a vortex captures what any
+        // part of it reads.
+        xil_collect_free(ctx, nodes, body, node.a, bound, free)
+        shadow part: int = node.b
+        while part >= 0 {
+            atom pnode = nodes.get(part)
+            if pnode.kind == ND_FINALLY {
+                xil_collect_free(ctx, nodes, body, pnode.a, bound, free)
+            } else {
+                atom mark: int = bound.len()
+                if node.text != "" { bound.push(node.text) }
+                xil_collect_free(ctx, nodes, body, part, bound, free)
+                while bound.len() > mark { bound.pop() }
+            }
+            part = pnode.c
+        }
+        return 0
+    }
     if node.kind == ND_FIELD {
         // Field name is not a variable; an Enum.Variant base
         // is not a binding either (xil_is_capture rejects it).
@@ -430,6 +464,9 @@ pulse xil_struct_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBo
     }
     if node.kind == ND_PROBE {
         return xil_struct_probe(ctx, nodes, body, idx)
+    }
+    if node.kind == ND_VORTEX {
+        return xil_struct_vortex(ctx, nodes, body, idx)
     }
     if node.kind == ND_EXPR_STMT {
         if node.text == "break" || node.text == "continue" {

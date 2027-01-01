@@ -33,5 +33,10 @@ pulse is_keyword(word: str) -> bool {
     if word == "true" || word == "false" || word == "ref" || word == "mut_ref" { return true }
     if word == "extern" || word == "link" || word == "cast" { return true }
     if word == "realm" || word == "use" || word == "const" { return true }
+    // `vortex`/`finally` are reserved (stage 0 lexer);
+    // `catch` stays a contextual identifier, recognised
+    // only after a vortex block, so a variable may still
+    // be named `catch`.
+    if word == "vortex" || word == "finally" { return true }
     return false
 }

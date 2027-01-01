@@ -428,6 +428,47 @@ pulse bc_walk_stmt(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diags
         bc_walk_stmt(ctx, nodes, node.c, diags)
         return 1
     }
+    if node.kind == ND_VORTEX {
+        // The catch block runs instead of the try block's
+        // completion, so it starts from the pre-vortex
+        // state; the finally block runs after either, so
+        // it starts from the merged state, and its own
+        // moves/assignments are the state after the vortex.
+        shadow pre_moved: Vec<bool> = ctx.moved
+        shadow pre_places: Vec<str> = ctx.moved_places
+        if node.a >= 0 { bc_walk_block(ctx, nodes, node.a, diags) }
+        shadow try_moved: Vec<bool> = ctx.moved
+        shadow try_places: Vec<str> = ctx.moved_places
+        shadow part: int = node.b
+        while part >= 0 {
+            atom pnode = nodes.get(part)
+            if pnode.kind == ND_FINALLY {
+                ctx.moved = pre_moved
+                ctx.moved_places = pre_places
+                bc_merge(ctx, try_moved, try_places)
+                bc_walk_block(ctx, nodes, pnode.a, diags)
+            } else {
+                ctx.moved = pre_moved
+                shadow fresh_places: Vec<str> = pre_places
+                ctx.moved_places = fresh_places
+                atom mark: int = ctx.names.len()
+                if node.text != "" { bc_push(ctx, node.text, "value", "str", "") }
+                bc_walk_block(ctx, nodes, part, diags)
+                bc_truncate(ctx, mark)
+                shadow catch_moved: Vec<bool> = ctx.moved
+                shadow catch_places: Vec<str> = ctx.moved_places
+                ctx.moved = pre_moved
+                ctx.moved_places = pre_places
+                bc_merge(ctx, try_moved, try_places)
+                bc_merge(ctx, catch_moved, catch_places)
+                try_moved = ctx.moved
+                try_places = ctx.moved_places
+            }
+            part = pnode.c
+        }
+        bc_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
     if node.kind == ND_PROBE {
         bc_walk_probe(ctx, nodes, idx, diags)
         bc_walk_stmt(ctx, nodes, node.c, diags)

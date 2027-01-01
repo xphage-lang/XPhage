@@ -125,6 +125,19 @@ pulse mono_block_ret_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int) 
     if node.kind == ND_WHILE || node.kind == ND_FOR {
         return mono_block_ret_type(ctx, nodes, node.b)
     }
+    if node.kind == ND_VORTEX {
+        atom try_ret: str = mono_block_ret_type(ctx, nodes, node.a)
+        if try_ret != "" { return try_ret }
+        shadow part: int = node.b
+        while part >= 0 {
+            if nodes.get(part).kind != ND_FINALLY {
+                atom catch_ret: str = mono_block_ret_type(ctx, nodes, part)
+                if catch_ret != "" { return catch_ret }
+            }
+            part = nodes.get(part).c
+        }
+        return ""
+    }
     if node.kind == ND_PROBE {
         shadow arm: int = node.b
         while arm >= 0 {

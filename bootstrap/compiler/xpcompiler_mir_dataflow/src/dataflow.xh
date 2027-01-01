@@ -86,9 +86,12 @@ pulse mir_dataflow(nodes: ref Vec<Node>, body: ref MirBody) -> MirDataflow {
         work.pop()
         atom b = body.blocks.get(cur)
         shadow succ: int = 0
-        while succ < 2 {
+        while succ < 3 {
             shadow target: int = b.target
             if succ == 1 { target = b.target2 }
+            // The vortex exception edge: a catch handler is
+            // reachable from its try region entry.
+            if succ == 2 { target = b.catch_target }
             if target >= 0 && target < nb && result.reachable.get(target) == 0 {
                 result.reachable.set(target, 1)
                 work.push(target)
@@ -124,9 +127,10 @@ pulse mir_dataflow(nodes: ref Vec<Node>, body: ref MirBody) -> MirDataflow {
                 li += 1
             }
             shadow succ: int = 0
-            while succ < 2 {
+            while succ < 3 {
                 shadow target: int = b.target
                 if succ == 1 { target = b.target2 }
+                if succ == 2 { target = b.catch_target }
                 if target >= 0 && target < nb {
                     li = 0
                     while li < nl {

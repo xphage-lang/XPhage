@@ -38,6 +38,14 @@ atom ND_IMPL: int = 32
 atom ND_CHAR: int = 33
 atom ND_REALM: int = 34
 atom ND_USE: int = 35
+// vortex { try } [catch (e) { }] [finally { }]: text is
+// the catch variable ("" when unnamed), aux is "catch"
+// when a catch clause is present, `a` is the try block
+// and `b` heads the catch-block / ND_FINALLY chain (the
+// stage-0 children shape: finally wrapped so it can be
+// told apart from catch when there is no catch).
+atom ND_VORTEX: int = 36
+atom ND_FINALLY: int = 37
 
 forge Node {
     kind: int = 0
@@ -135,6 +143,8 @@ pulse ast_kind_name(kind: int) -> str {
     if kind == 33 { return "char" }
     if kind == 34 { return "realm" }
     if kind == 35 { return "use" }
+    if kind == 36 { return "vortex" }
+    if kind == 37 { return "finally" }
     return "node"
 }
 

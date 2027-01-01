@@ -2,7 +2,8 @@
 // Grammar: pulses/forges/enums/nexus/impl/extern, realm/use
 // declarations (block and file-scope), const, implicit-main
 // top-level statements, blocks, atom/shadow, return/if/while/for,
-// probe/diverge, closures, spawn literals, index, assignment,
+// probe/diverge, vortex/catch/finally, closures, spawn
+// literals, index, assignment,
 // calls, field access and binary
 // expressions with precedence. Unsupported constructs produce a
 // diagnostic and the parser synchronises at the next item instead
@@ -449,6 +450,67 @@ pulse p_parse_else_tail(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref 
     return -1
 }
 
+// vortex { body } [catch [(e)] { body }] [finally { body }]
+// Stage 0's grammar exactly: `catch` is contextual (an
+// identifier recognised only here), `finally` is reserved
+// and always last -- a catch after it is XP1000 with a
+// message that says so, as is a standalone `finally`.
+pulse p_parse_vortex(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    atom kw = p_bump(p, toks)
+    atom node: int = ast_new(nodes, ND_VORTEX, "", kw.lo, kw.hi)
+    if p_at(p, toks, "{") {
+        ast_set_a(nodes, node, p_parse_block(p, toks, nodes, diags))
+    } else {
+        atom tok = p_peek(p, toks)
+        diag_emit(diags, "XP1002", "expected `{`, found `" + tok.text + "`", tok.lo, tok.hi)
+    }
+    shadow first: int = -1
+    shadow last: int = -1
+    if p_peek(p, toks).kind == TK_IDENT && p_at(p, toks, "catch") {
+        p_bump(p, toks)
+        shadow cdecl = nodes.get(node)
+        cdecl.aux = "catch"
+        nodes.set(node, cdecl)
+        if p_eat(p, toks, "(") {
+            if p_peek(p, toks).kind == TK_IDENT {
+                atom evar = p_bump(p, toks)
+                shadow edecl = nodes.get(node)
+                edecl.text = evar.text
+                nodes.set(node, edecl)
+            }
+            p_expect(p, toks, diags, ")")
+        }
+        if p_at(p, toks, "{") {
+            atom catch_block: int = p_parse_block(p, toks, nodes, diags)
+            if first < 0 { first = catch_block } else { ast_set_c(nodes, last, catch_block) }
+            last = catch_block
+        }
+    }
+    if p_at(p, toks, "finally") {
+        atom ftok = p_bump(p, toks)
+        atom fin: int = ast_new(nodes, ND_FINALLY, "", ftok.lo, ftok.hi)
+        if p_at(p, toks, "{") {
+            ast_set_a(nodes, fin, p_parse_block(p, toks, nodes, diags))
+        }
+        if first < 0 { first = fin } else { ast_set_c(nodes, last, fin) }
+        last = fin
+        if p_peek(p, toks).kind == TK_IDENT && p_at(p, toks, "catch") {
+            atom ctok = p_peek(p, toks)
+            diag_emit(diags, "XP1000", "`catch` must come before `finally` in a vortex statement", ctok.lo, ctok.hi)
+            // Consume the misplaced clause so parsing resyncs
+            // at the next statement instead of cascading.
+            p_bump(p, toks)
+            if p_eat(p, toks, "(") {
+                while !p_at(p, toks, ")") && p_peek(p, toks).kind != TK_EOF { p_bump(p, toks) }
+                p_eat(p, toks, ")")
+            }
+            if p_at(p, toks, "{") { p_parse_block(p, toks, nodes, diags) }
+        }
+    }
+    ast_set_b(nodes, node, first)
+    return node
+}
+
 pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
     atom tok = p_peek(p, toks)
     if tok.text == "atom" || tok.text == "shadow" || tok.text == "flux" || tok.text == "const" {
@@ -524,6 +586,15 @@ pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
         p_expect(p, toks, diags, "}")
         ast_set_b(nodes, node, first)
         return node
+    }
+    if tok.text == "vortex" {
+        return p_parse_vortex(p, toks, nodes, diags)
+    }
+    if tok.text == "finally" {
+        p_bump(p, toks)
+        diag_emit(diags, "XP1000", "`finally` without a preceding `vortex` block", tok.lo, tok.hi)
+        if p_at(p, toks, "{") { p_parse_block(p, toks, nodes, diags) }
+        return ast_new(nodes, ND_EXPR_STMT, "", tok.lo, tok.hi)
     }
     if tok.text == "beam" {
         p_bump(p, toks)

@@ -583,6 +583,27 @@ pulse main() -> int {
     atom lit64_xil: XilResult = emit_of("pulse main() -> int { beam 1u64 << 63 beam 40 + 2 return 0 }")
     check("xil: sized literal keeps its width", lit64_xil.error == "" && str_contains(lit64_xil.code, "static_cast<unsigned long long>(1ULL)") && str_contains(lit64_xil.code, "40LL"))
 
+    // Vortex/catch/finally (hir_typeck/vortex.xh,
+    // codegen_xil/vortex.xh): the finally block runs on
+    // every exit path through an RAII guard, catch catches
+    // std::exception with the variable bound as a str, and
+    // a transfer escaping finally is XP2079 exactly as
+    // stage 0. `catch` stays a contextual identifier.
+    check("vortex/catch/finally is clean", run_front_end("pulse f(n: int) -> int { vortex { if n > 0 { return n } } catch (e) { beam e } finally { beam \"fin\" } return 0 } pulse main() -> int { shadow catch = 5 return f(catch) }") == 0)
+    check("bare vortex is clean", run_front_end("pulse main() -> int { vortex { beam \"t\" } return 0 }") == 0)
+    check("XP2079 return escaping finally", count_code("pulse main() -> int { vortex { beam \"t\" } finally { return 1 } return 0 }", "XP2079") == 1)
+    check("XP2079 break escaping finally", count_code("pulse main() -> int { while true { vortex { beam \"t\" } finally { break } } return 0 }", "XP2079") == 1)
+    check("break inside a finally loop is clean", run_front_end("pulse main() -> int { vortex { beam \"t\" } finally { shadow j = 0 while j < 3 { j += 1 if j == 2 { break } } } return 0 }") == 0)
+    check("return inside a finally closure is clean", run_front_end("pulse main() -> int { vortex { beam \"t\" } finally { atom g = |x: int| -> int { return x + 1 } beam g(1) } return 0 }") == 0)
+    check("XP1000 standalone finally", count_code("pulse main() -> int { finally { beam \"x\" } return 0 }", "XP1000") == 1)
+    check("XP1000 catch after finally", count_code("pulse main() -> int { vortex { beam \"t\" } finally { beam \"f\" } catch (e) { beam \"c\" } return 0 }", "XP1000") == 1)
+    check("XP2001 finally cannot see try local", count_code("pulse main() -> int { vortex { shadow y = 1 beam y } finally { beam y } return 0 }", "XP2001") == 1)
+    check("XP2001 catch variable after vortex", count_code("pulse main() -> int { vortex { beam \"t\" } catch (e) { beam \"c\" } beam e return 0 }", "XP2001") == 1)
+    atom vortex_xil: XilResult = emit_of("pulse f(n: int) -> int { vortex { if n > 0 { return n } } catch (e) { beam e } finally { beam \"fin\" } return 0 } pulse main() -> int { return f(1) }")
+    check("xil: vortex guard and catch emitted", vortex_xil.error == "" && str_contains(vortex_xil.code, "xp_finally_guard<decltype(_xp_finally_fn_") && str_contains(vortex_xil.code, "catch (const std::exception& _xp_ex_"))
+    atom closure_vortex_xil: XilResult = emit_of("pulse main() -> int { atom f = |x: int| -> int { vortex { if x > 0 { return x } } finally { beam \"fin\" } return 0 } return f(1) }")
+    check("xil: closure vortex emitted", closure_vortex_xil.error == "" && str_contains(closure_vortex_xil.code, "xp_finally_guard<decltype(_xp_finally_fn_"))
+
     if failures > 0 {
         beam f"{failures} test(s) failed"
         return 1

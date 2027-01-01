@@ -51,6 +51,22 @@ forge MirBlock {
     // Probe arm test: the scrutinee temp local the pattern is
     // tested against ("" for every other terminator).
     aux: str = ""
+    // Vortex region marking (mir_build): the AST index of
+    // the vortex statement this block belongs to (-1 for
+    // ordinary blocks) and which part it opens -- "try"
+    // (region entry), "catch" (handler entry) or "join"
+    // (first block after the region). Code generation
+    // brackets the region's blocks with the guard/try/
+    // catch text; the finally body itself stays in the
+    // AST and is emitted structured into the guard lambda,
+    // as stage 0's transpiler emits it.
+    vortex_node: int = -1
+    vortex_part: str = ""
+    // Exception edge: on a vortex try-entry block, the
+    // catch handler block an exception in the region
+    // reaches (-1 when there is no catch). Reachability
+    // follows it like any successor.
+    catch_target: int = -1
 }
 
 forge MirLocal {

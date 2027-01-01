@@ -1,0 +1,85 @@
+// xpcompiler_hir_typeck/vortex -- vortex/catch/finally
+// checking, stage 0's semantics exactly (compiler/
+// xphage_sema/src/typecheck.cpp, VortexStmt):
+//
+//   vortex { body } [catch (e) { body }] [finally { body }]
+//
+// The finally block runs on every exit path -- fallthrough,
+// catch, return, break, continue and `?` propagation --
+// after the catch block, with the return value already
+// computed; `panic` exits the process and does not run it.
+// It is checked in the enclosing scope: names declared
+// inside the try or catch blocks are not visible in it.
+// The catch variable is a str visible only in the catch
+// block. Catch itself is transpiler-only in stage 0 (it
+// catches C++ std::exceptions; other backends reject it
+// loudly with XP2080); xpcompiler's XIL backend emits C++
+// like the transpiler, so catch is honoured here, and the
+// `?` carrier (not a std::exception) is never intercepted
+// by it, exactly as stage 0's return-shaped `?` is not.
+//
+// XP2079: a control transfer escaping the finally block
+// would silently replace the exit already in flight, so
+// it is rejected here, teaching the restructure instead.
+
+// The first transfer in a finally block that would escape
+// it, or -1. `return` and `?` always escape; `break` /
+// `continue` escape only when not inside a loop nested in
+// the finally block itself. A nested closure/pulse is a
+// boundary (its transfers are its own) and a nested
+// finally is left to its own check, so one bad transfer
+// is reported once -- stage 0's finally_escaping_transfer.
+pulse tc_finally_escape(nodes: ref Vec<Node>, idx: int, loop_depth: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return -1 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_RETURN { return idx }
+    if node.kind == ND_UNARY && node.text == "?" { return idx }
+    if node.kind == ND_EXPR_STMT && (node.text == "break" || node.text == "continue") {
+        if loop_depth == 0 { return idx }
+        return -1
+    }
+    if node.kind == ND_PULSE || node.kind == ND_CLOSURE || node.kind == ND_FINALLY {
+        return -1
+    }
+    if node.kind == ND_WHILE || node.kind == ND_FOR {
+        atom in_cond: int = tc_finally_escape(nodes, node.a, loop_depth)
+        if in_cond >= 0 { return in_cond }
+        atom in_body: int = tc_finally_escape(nodes, node.b, loop_depth + 1)
+        if in_body >= 0 { return in_body }
+        return tc_finally_escape(nodes, node.c, loop_depth)
+    }
+    atom in_a: int = tc_finally_escape(nodes, node.a, loop_depth)
+    if in_a >= 0 { return in_a }
+    atom in_b: int = tc_finally_escape(nodes, node.b, loop_depth)
+    if in_b >= 0 { return in_b }
+    return tc_finally_escape(nodes, node.c, loop_depth)
+}
+
+pulse tc_vortex(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    tc_block(ctx, nodes, node.a, diags)
+    shadow part: int = node.b
+    while part >= 0 {
+        atom pnode = nodes.get(part)
+        if pnode.kind == ND_FINALLY {
+            tc_block(ctx, nodes, pnode.a, diags)
+            atom bad: int = tc_finally_escape(nodes, pnode.a, 0)
+            if bad >= 0 {
+                atom bad_node = nodes.get(bad)
+                shadow what: str = "?"
+                if bad_node.kind == ND_RETURN { what = "return" }
+                if bad_node.kind == ND_EXPR_STMT { what = bad_node.text }
+                diag_emit(diags, "XP2079", f"`{what}` cannot escape a `finally` block: the finally block runs while another exit (normal completion, return, break, continue) is already in flight, so a transfer out of it would silently replace that exit; record the outcome in a variable inside the finally block and act on it after the vortex statement", bad_node.lo, bad_node.hi)
+            }
+        } else {
+            atom mark: int = ctx.names.len()
+            if node.text != "" {
+                tc_push(ctx, node.text, infer_con(ctx.infer, "str"), false)
+            }
+            tc_block(ctx, nodes, part, diags)
+            tc_truncate(ctx, mark)
+        }
+        part = pnode.c
+    }
+    return 1
+}

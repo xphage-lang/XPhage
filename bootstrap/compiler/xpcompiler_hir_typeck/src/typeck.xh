@@ -283,6 +283,7 @@ pulse tc_stmt(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_r
         tc_truncate(ctx, mark)
         return 1
     }
+    if node.kind == ND_VORTEX { return tc_vortex(ctx, nodes, idx, diags) }
     if node.kind == ND_PROBE {
         atom scrutinee: int = tc_expr(ctx, nodes, node.a, -1, diags)
         shadow arm: int = node.b

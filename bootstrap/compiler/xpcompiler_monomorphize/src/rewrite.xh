@@ -695,6 +695,33 @@ pulse mono_rewrite_stmt(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
         }
         return 0
     }
+    if node.kind == ND_VORTEX {
+        // Try/catch/finally rewrite in their own scopes:
+        // the catch variable is renamed like any binding,
+        // and the finally block rewrites in the enclosing
+        // scope, never seeing try/catch locals.
+        mono_rewrite_block(ctx, nodes, node.a, ret_ty)
+        shadow part: int = node.b
+        while part >= 0 {
+            atom pnode = nodes.get(part)
+            if pnode.kind == ND_FINALLY {
+                mono_rewrite_block(ctx, nodes, pnode.a, ret_ty)
+            } else {
+                atom mark: int = ctx.scope_names.len()
+                if node.text != "" {
+                    atom fresh: str = mono_fresh_local(ctx, node.text)
+                    shadow renamed_vortex = nodes.get(idx)
+                    renamed_vortex.text = fresh
+                    nodes.set(idx, renamed_vortex)
+                    mono_scope_push(ctx, node.text, "str", fresh)
+                }
+                mono_rewrite_block(ctx, nodes, part, ret_ty)
+                mono_scope_truncate(ctx, mark)
+            }
+            part = pnode.c
+        }
+        return 0
+    }
     if node.kind == ND_EXPR_STMT {
         if node.a >= 0 {
             mono_rewrite_expr(ctx, nodes, node.a, "")

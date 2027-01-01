@@ -31,6 +31,8 @@ atom HIR_CLOSURE: int = 25
 atom HIR_INDEX: int = 26
 atom HIR_NEXUS: int = 27
 atom HIR_IMPL: int = 28
+atom HIR_VORTEX: int = 29
+atom HIR_FINALLY: int = 30
 
 forge HirNode {
     kind: int = 0

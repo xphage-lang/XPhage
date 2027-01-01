@@ -44,9 +44,10 @@ pulse mono_clone_node(nodes: mut_ref Vec<Node>, idx: int, preserve_c: int) -> in
     } else {
         a = mono_clone_node(nodes, src.a, 0)
     }
-    // `b` is a list for call arguments and probe arms; a
+    // `b` is a list for call arguments, probe arms and the
+    // vortex catch/finally chain; a
     // single child otherwise (body, right operand, ...).
-    if src.kind == ND_CALL || src.kind == ND_PROBE {
+    if src.kind == ND_CALL || src.kind == ND_PROBE || src.kind == ND_VORTEX {
         b = mono_clone_list(nodes, src.b)
     } else { if src.kind == ND_IF {
         // Then-block: its `c` is the else block.

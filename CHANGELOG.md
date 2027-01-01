@@ -25,6 +25,27 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler (bootstrap compiler) now compiles
+  vortex/catch/finally with the main compiler's semantics
+  exact: the finally block runs on every exit path --
+  fallthrough, catch, return (value computed first),
+  break, continue and `?` propagation -- after the catch
+  block, through an RAII guard holding it as a
+  capture-by-reference lambda in the enclosing scope,
+  and `panic` exits the process without running it.
+  Catch catches C++ std::exceptions as the transpiler
+  backend does (the other main-compiler backends reject
+  it loudly with XP2080), never intercepts `?`, and binds
+  its variable as the str the main compiler types it as,
+  holding the exception message. A standalone `finally`
+  and a catch after finally are XP1000, try/catch locals
+  are not visible in finally, and a return/break/
+  continue/`?` escaping finally is XP2079, matching the
+  main compiler. The golden vortex/finally program and
+  vortex programs across closures, generics, methods,
+  realms, probe arms and loops compile through
+  xpcompiler to binaries matching the main compiler byte
+  for byte; xpcompiler is not yet self-hosting.
 - xpcompiler (bootstrap compiler) now compiles reached
   declared-only extern pulses: the runtime `xprt_*`
   signatures the standard library is written over, the

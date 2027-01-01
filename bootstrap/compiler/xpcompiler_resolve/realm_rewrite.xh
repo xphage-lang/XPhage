@@ -465,6 +465,24 @@ pulse realm_rewrite_expr(ctx: ref RealmCtx, nodes: mut_ref Vec<Node>, idx: int, 
         while locals.len() > mark { locals.pop() }
         return 1
     }
+    if node.kind == ND_VORTEX {
+        realm_rewrite_expr(ctx, nodes, node.a, prefix, locals, diags)
+        shadow part: int = node.b
+        while part >= 0 {
+            atom pnode = nodes.get(part)
+            atom next: int = pnode.c
+            if pnode.kind == ND_FINALLY {
+                realm_rewrite_expr(ctx, nodes, pnode.a, prefix, locals, diags)
+            } else {
+                atom mark: int = locals.len()
+                if node.text != "" { locals.push(node.text) }
+                realm_rewrite_expr(ctx, nodes, part, prefix, locals, diags)
+                while locals.len() > mark { locals.pop() }
+            }
+            part = next
+        }
+        return 1
+    }
     if node.kind == ND_PROBE {
         realm_rewrite_expr(ctx, nodes, node.a, prefix, locals, diags)
         shadow arm: int = node.b

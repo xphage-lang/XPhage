@@ -19,7 +19,8 @@
 // borrowck, exponent/underscore/float-suffix literals.
 // v5: XP2069/XP2076/XP2077 extern-signature diagnostics,
 // FFI contract and raw-pointer type grammar.
-atom INCREMENTAL_VERSION: int = 5
+// v6: vortex/catch/finally grammar and XP2079.
+atom INCREMENTAL_VERSION: int = 6
 
 forge IncrementalRecord {
     key: str = ""

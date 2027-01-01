@@ -1,0 +1,145 @@
+// xpcompiler_codegen_xil/vortex -- vortex/catch/finally
+// emission, mirroring stage 0's transpiler mechanism
+// (compiler/xphage_codegen_transpiler emit_vortex): the
+// finally block becomes a capture-by-reference lambda held
+// by an RAII guard for the whole vortex statement, so the
+// cleanup runs on every exit path -- fallthrough, catch,
+// break, continue, return and exception unwinding -- after
+// the catch block, with the return value already computed.
+// Sema (XP2079) rejects a transfer escaping the finally
+// block, so the lambda never overrides the exit in flight.
+// Panic exits the process and does not run finally, on any
+// backend. Catch catches C++ std::exceptions, as stage 0's
+// transpiler does (the other stage-0 backends reject catch
+// loudly with XP2080; this backend emits C++, so it honours
+// it). The `?` carrier is not a std::exception, so catch
+// never intercepts `?` propagation -- the guard still runs
+// the finally block as it throws through.
+//
+// Two emission shapes share the guard text:
+//  - Structured (closure bodies, and the finally lambda
+//    itself): xil_struct_vortex emits the whole statement.
+//  - MIR regions (pulse bodies): mir_build brackets the
+//    try/catch CFG blocks as a region (MirBlock vortex
+//    marking, contiguous block ids); xil_emit_pulse opens
+//    the guard/try text at the region entry label, the
+//    catch handler at the handler entry label, and closes
+//    before the join label. Return/break/continue gotos
+//    leave through the guard scope, so its destructor runs
+//    the finally block exactly once per entry. The entry
+//    label sits outside the guard scope, so a loop
+//    re-entering the vortex constructs a fresh guard.
+
+// The finally block of a vortex node, or -1.
+pulse xil_vortex_finally(nodes: ref Vec<Node>, idx: int) -> int {
+    shadow part: int = nodes.get(idx).b
+    while part >= 0 {
+        if nodes.get(part).kind == ND_FINALLY {
+            return nodes.get(part).a
+        }
+        part = nodes.get(part).c
+    }
+    return -1
+}
+
+// Whether a vortex node has a catch clause.
+pulse xil_vortex_has_catch(nodes: ref Vec<Node>, idx: int) -> bool {
+    shadow part: int = nodes.get(idx).b
+    while part >= 0 {
+        if nodes.get(part).kind != ND_FINALLY { return true }
+        part = nodes.get(part).c
+    }
+    return false
+}
+
+// Guard opening text for a vortex with a finally block:
+// the cleanup lambda (emitted structured, in the enclosing
+// scope, so its names resolve to the outer bindings --
+// never to a try/catch-local shadow) plus the RAII guard
+// holding it. "" when there is no finally block.
+pulse xil_vortex_guard(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom finally_block: int = xil_vortex_finally(nodes, idx)
+    if finally_block < 0 { return "" }
+    shadow out: str = f"    auto _xp_finally_fn_{idx} = [&]() " + "{\n"
+    out = f"{out}{xil_struct_block(ctx, nodes, body, finally_block)}"
+    out = f"{out}" + "    };\n"
+    out = f"{out}    xp_finally_guard<decltype(_xp_finally_fn_{idx})> _xp_finally_guard_{idx}" + "{" + f"_xp_finally_fn_{idx}" + "};\n"
+    return out
+}
+
+// Structured vortex statement (closure bodies). A bare
+// vortex is just its block; finally without catch needs
+// no C++ try at all -- the guard destructor runs on
+// return/break/continue and during unwinding alike.
+pulse xil_struct_vortex(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom has_catch: bool = xil_vortex_has_catch(nodes, idx)
+    atom finally_block: int = xil_vortex_finally(nodes, idx)
+    if !has_catch && finally_block < 0 {
+        return "    {\n" + xil_struct_block(ctx, nodes, body, node.a) + "    }\n"
+    }
+    shadow out: str = "    {\n"
+    out = f"{out}{xil_vortex_guard(ctx, nodes, body, idx)}"
+    if has_catch {
+        out = f"{out}    try " + "{\n"
+        out = f"{out}{xil_struct_block(ctx, nodes, body, node.a)}"
+        out = f"{out}    " + "}" + f" catch (const std::exception& _xp_ex_{idx}) " + "{\n"
+        shadow part: int = node.b
+        while part >= 0 {
+            if nodes.get(part).kind != ND_FINALLY {
+                atom mark: int = ctx.scope_names.len()
+                if node.text != "" {
+                    out = f"{out}    std::string {node.text} = std::string(_xp_ex_{idx}.what());\n"
+                    xil_scope_push(ctx, node.text, "str")
+                }
+                out = f"{out}{xil_struct_block(ctx, nodes, body, part)}"
+                xil_scope_truncate(ctx, mark)
+            }
+            part = nodes.get(part).c
+        }
+        out = f"{out}" + "    }\n"
+    } else {
+        out = f"{out}{xil_struct_block(ctx, nodes, body, node.a)}"
+    }
+    return f"{out}" + "    }\n"
+}
+
+// MIR region opening text, emitted after the region entry
+// label: guard scope plus the C++ try when there is a
+// catch clause. The region's blocks follow inside it.
+pulse xil_vortex_region_open(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx: int) -> str {
+    shadow out: str = "    {\n"
+    out = f"{out}{xil_vortex_guard(ctx, nodes, body, idx)}"
+    if xil_vortex_has_catch(nodes, idx) {
+        out = f"{out}    try " + "{\n"
+    }
+    return out
+}
+
+// MIR region catch handler opening text, emitted before
+// the handler entry label. The catch variable (a str, as
+// stage 0 types it) takes the exception's message; stage
+// 0's transpiler binds the std::exception object itself,
+// so reading the variable there leaks a C++ error -- a
+// stage-0 limit this backend does not reproduce.
+pulse xil_vortex_region_catch(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    shadow out: str = "    }" + f" catch (const std::exception& _xp_ex_{idx}) " + "{\n"
+    if node.text != "" {
+        out = f"{out}    {xil_cpp_name(node.text)} = std::string(_xp_ex_{idx}.what());\n"
+    }
+    return out
+}
+
+// MIR region closing text, emitted before the join label
+// (or before the next emitted block when the join is
+// unreachable, so the braces always balance): the catch
+// handler / try close when there is a catch clause, then
+// the guard scope close.
+pulse xil_vortex_region_close(nodes: ref Vec<Node>, idx: int) -> str {
+    shadow out: str = ""
+    if xil_vortex_has_catch(nodes, idx) {
+        out = "    }\n"
+    }
+    return f"{out}" + "    }\n"
+}

@@ -586,7 +586,7 @@ pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
         return infer_unknown(ctx.infer)
     }
     if node.kind == ND_CALL { return tc_call(ctx, nodes, idx, expected, diags) }
-    if node.kind == ND_PROBE || node.kind == ND_IF || node.kind == ND_BLOCK {
+    if node.kind == ND_PROBE || node.kind == ND_IF || node.kind == ND_BLOCK || node.kind == ND_VORTEX {
         tc_stmt(ctx, nodes, idx, diags)
         return infer_unknown(ctx.infer)
     }

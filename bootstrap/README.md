@@ -67,6 +67,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/call.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/extern.xh \
        bootstrap/compiler/xpcompiler_hir_typeck/src/propagate.xh \
+       bootstrap/compiler/xpcompiler_hir_typeck/src/vortex.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/place.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/expr.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/borrowck.xh \
@@ -90,6 +91,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/extern.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/closure.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/try.xh \
+       bootstrap/compiler/xpcompiler_codegen_xil/src/vortex.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/recursive.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/cast.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
@@ -156,7 +158,8 @@ grammar the
 examples and stdlib use: generic/declared-only/extern pulses,
 forges/enums, nexus/impl, realm/use/const, implicit main,
 `atom`/`shadow`/`flux`,
-if/elif/else, while, for/range, probe/diverge, closures, spawn
+if/elif/else, while, for/range, probe/diverge,
+vortex/catch/finally, closures, spawn
 literals, tuples, index, `::` paths, generic calls, `?`,
 bitwise/shift, numeric suffixes, f-strings, transitive `~link`
 stdlib loading and multi-file programs. Verified: the front-end
@@ -186,15 +189,20 @@ libm, and user `extern "C"` pulses emit stage 0's C-ABI
 declaration (an `_xp_extern_` alias bound to the real
 symbol by asm label), with `str` crossing as `const char*`,
 `pulse() -> int` as a refcounted task box, and a reached
-`xprt_*` pulse pulling `xprt_args_init` into main. The
+`xprt_*` pulse pulling `xprt_args_init` into main.
+Vortex/catch/finally compile with stage 0's semantics:
+the finally block runs on every exit path (fallthrough,
+catch, return, break, continue, `?`) through an RAII
+guard, `panic` skips it, catch catches C++
+std::exceptions with the variable bound as a str, and a
+transfer escaping finally is XP2079. The
 emitted C++ compiles through `--emit=xil` + a C++ compiler
 (linking `xprt/libxprt.a -pthread -ldl` when a runtime
 pulse is reached, the same link stage 0 performs) to
 binaries whose output, stderr and exit code match stage 0
 exactly -- but xpcompiler cannot yet compile itself to a
 binary: that is the stage-2 goal, gated on the remaining
-codegen coverage (vortex/catch/finally, decimal/bigint/
-SIMD) and driver parity.
+codegen coverage (decimal/bigint/SIMD) and driver parity.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 

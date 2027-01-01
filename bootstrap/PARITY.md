@@ -255,7 +255,54 @@ proves it -- never on a claim.
   integer literals keep stage 0's widths in emission
   (1u64 is an exact u64, an unsuffixed literal a 64-bit
   LL), which the bytes_bootstrap gate exposed: 1u64 << 63
-  had been wrapping through a 32-bit int. Unsupported
+  had been wrapping through a 32-bit int. Vortex/catch/
+  finally emit (codegen_xil/vortex.xh, hir_typeck/
+  vortex.xh) with stage 0's semantics exact: the finally
+  block runs on every exit path -- fallthrough, catch,
+  return (value computed first, so mutating the returned
+  variable inside finally does not change it), break,
+  continue and `?` propagation -- after the catch block,
+  and `panic` exits the process without running it. The
+  mechanism is stage 0's transpiler one: the finally
+  block is a capture-by-reference lambda held by an RAII
+  guard, emitted structured in the enclosing scope (try/
+  catch locals are not visible in it, XP2001), while the
+  try/catch bodies are MIR CFG regions bracketed by the
+  guard/try/catch text (mir_build region marking, the
+  catch handler reachable by an exception edge in
+  dataflow); closure bodies emit the same statement
+  structured. Catch catches C++ std::exceptions as stage
+  0's transpiler does -- the other stage-0 backends
+  reject it loudly with XP2080, this backend emits C++
+  so it honours it -- and the `?` carrier is not a
+  std::exception, so catch never intercepts `?`. The
+  catch variable is a str holding the exception message,
+  visible only in the catch block; `catch` stays a
+  contextual identifier (a variable may be named catch),
+  a standalone finally and a catch after finally are
+  XP1000, and a transfer escaping finally (return,
+  break, continue, `?`; a loop or closure inside finally
+  is a boundary) is XP2079, all as stage 0. Borrowck
+  merges try/catch state into finally (a move in try
+  used in finally is XP3001, as stage 0). Gate: the
+  golden vortex_finally program plus catch/finally,
+  bare vortex, loop break/continue, nested vortex,
+  closure, structured finally (loops, for, closure,
+  probe, stdlib calls), probe-arm, top-level, generic,
+  impl-method, realm, container, `?`-in-try/catch,
+  panic-skips-finally (exit 101), dead/unreachable-join
+  and finally-nested-vortex programs byte-identical to
+  stage 0, examples 01-09 re-gated, and XP2079 (return/
+  break/continue/`?`), XP1000 and XP2001 scope
+  diagnostics matching stage 0 code for code. Stage 0
+  limits xpcompiler does not reproduce: reading the
+  catch variable works here as the str stage 0 types it
+  as (stage 0 binds the std::exception object and leaks
+  a C++ error), assigning it is XP2030 here, a catch
+  after finally is one XP1000 here where stage 0
+  cascades, and a top-level vortex beside pulse main
+  runs the global initialisers here where stage 0 leaks
+  a C++ error. Unsupported
   constructs (unresolved package `~link`, tuple/list
   spawn, enum discriminants, by-value recursive
   definitions, unsupported types at any use site) fail
@@ -273,13 +320,14 @@ with FFI contract clauses and raw-pointer types),
 forges/enums (generic), nexus/impl, realm/use/const,
 implicit-main top-level statements, atom/shadow/flux, if/elif/else, while, for/range
 (`..`, `..=`), probe/diverge (bindings, break/continue/return
-arms), closures, spawn literals (struct/Vec/Map/Set, nested
+arms), vortex/catch/finally, closures, spawn literals (struct/Vec/Map/Set, nested
 generics `Vec<Vec<int>>`), tuple literals, index, field, `::`
 paths, generic calls, `?` try, bitwise/shift, numeric suffixes
 (`0u8`), f-strings, `~link` with real stdlib body loading
 (transitive, dependencies first), multi-file programs.
 
-Diagnostics: XP1000 realm entry/file-scope, XP1002/XP1003/
+Diagnostics: XP1000 realm entry/file-scope and
+standalone-finally/catch-after-finally, XP1002/XP1003/
 XP1005/XP1006 parse, XP2001 unresolved, XP2010/XP2011
 duplicate declaration, XP2030 atom/const assignment,
 XP2065 type mismatch,
@@ -344,8 +392,7 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): vortex/catch/finally grammar
-   and codegen, decimal/bigint/SIMD parity. Gate per construct: examples using it compile to
+   dependency -- then LLVM): decimal/bigint/SIMD parity. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.
 2. **MIR operand lowering + transforms**: expressions to
    operands/temporaries, move-path dataflow for borrowck
