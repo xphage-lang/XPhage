@@ -10,10 +10,10 @@
 //
 // Covered today, honestly: scalar/str/bool/float pulses,
 // locals, globals, implicit main, if/while/for-range, calls,
-// beam, f-strings, non-generic forges (spawn literals with
+// beam, f-strings, forges (spawn literals with
 // named fields, field defaults, field access and
-// assignment, structural equality/ordering), non-generic
-// enums (tagged union mirroring stage 0's shape: XpTag tag +
+// assignment, structural equality/ordering), enums (tagged
+// union mirroring stage 0's shape: XpTag tag +
 // std::variant payload + make_<Variant> constructors) and
 // probe/diverge (enum patterns with payload bindings,
 // literal/wildcard patterns), Vec<T> containers (spawn,
@@ -35,9 +35,11 @@
 // globals/flux stay live; named pulses as values; calls
 // through locals, fields, index/get results and call results
 // with stage 0's empty-closure panic contract; closures in
-// Vec/Map/forge fields/enum payloads, passed and returned).
-// Anything else (generic forge/enum/pulse,
-// nexus/impl, ~link, other methods,
+// Vec/Map/forge fields/enum payloads, passed and returned)
+// and generic forge/enum/pulse declarations, monomorphised
+// by xpcompiler_monomorphize into concrete specializations
+// before MIR building (unused generics emit nothing).
+// Anything else (nexus/impl, ~link, other methods,
 // tuple/list spawn) fails loudly with
 // the construct named -- never a silent wrong binary.
 // Coverage grows phase by phase toward stage-0 parity; see
@@ -1401,7 +1403,7 @@ pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stm
 pulse xil_pulse_signature(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, idx: int, name: str) -> str {
     atom node = nodes.get(idx)
     shadow ret: str = node.aux
-    if name == "main" { ret = "int" }
+    if node.text == "main" { ret = "int" }
     if ret == "" { ret = "void" }
     xil_check_type(ctx, nodes, ret)
     shadow out: str = f"{xil_cpp_type(ret)} {name}("
@@ -1842,7 +1844,7 @@ pulse xil_container_preamble() -> str {
 
 // Emit a whole module. Unsupported constructs set error and
 // return no code: a loud failure, never a wrong binary.
-pulse xil_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> XilResult {
+pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> XilResult {
     shadow result: XilResult = spawn XilResult {}
     shadow ctx: XilCtx = spawn XilCtx {}
     atom flow: MirDataflow = mir_dataflow(nodes, body)
@@ -2018,4 +2020,23 @@ pulse xil_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> X
     code = f"{code}" + "}\n"
     result.code = code
     return result
+}
+
+// Emit a whole module: monomorphise generic declarations
+// into concrete specializations first (xpcompiler_
+// monomorphize, demand-driven from the roots), rebuild MIR
+// over the concrete module, then emit. The caller's arena
+// and MIR are left untouched, so checks and dumps keep
+// describing the program as written.
+pulse xil_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> XilResult {
+    shadow mono_nodes: Vec<Node> = nodes
+    atom mono: MonoResult = monomorphize_module(mono_nodes, module)
+    if mono.error != "" {
+        shadow result: XilResult = spawn XilResult {}
+        result.error = mono.error
+        return result
+    }
+    shadow mono_body: MirBody = spawn MirBody {}
+    mir_build_module(mono_nodes, mono.module, mono_body)
+    return xil_emit_concrete_module(mono_nodes, mono.module, mono_body)
 }

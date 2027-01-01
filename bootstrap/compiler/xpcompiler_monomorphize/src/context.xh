@@ -1,0 +1,659 @@
+// xpcompiler_monomorphize/context -- pass state, registries,
+// unification and demand-driven instantiation.
+//
+// Collection is demand-driven, as in stage 0: a generic
+// declaration becomes zero or more concrete specializations,
+// one per distinct set of type arguments actually used, and
+// an unused generic declaration emits nothing. Each
+// specialization is registered before its signature/fields
+// are concretised, so a self-referential generic type
+// (forge Node<T> { next: Node<T> }) terminates; bodies are
+// rewritten from a work queue after the concrete program,
+// so nested instantiations discovered inside a
+// specialization enqueue in turn. Expanding recursion
+// (f<T> calling f<Box<T>>) is depth-bounded and fails
+// loudly by name instead of recursing forever.
+
+forge MonoCtx {
+    error: str = ""
+    // Instantiation depth of the specialization whose
+    // body/defaults are being rewritten (0 at the roots);
+    // each specialization records its own depth so
+    // expanding recursion through the work queue
+    // (f<T> calling f<Box<T>>) is bounded too.
+    depth: int = 0
+    module: int = -1
+    last_item: int = -1
+    global_count: int = 0
+    // Generic templates: name, node, kind, parameter names
+    // (newline-joined).
+    gen_names: Vec<str>
+    gen_nodes: Vec<int>
+    gen_kinds: Vec<int>
+    gen_params: Vec<str>
+    // Plain and specialized pulse signatures, bracket form:
+    // name, node, parameter types (newline-joined), return.
+    pulse_names: Vec<str>
+    pulse_nodes: Vec<int>
+    pulse_params: Vec<str>
+    pulse_rets: Vec<str>
+    // Plain and specialized forge/enum declarations: emitted
+    // name, bracket name, node, kind.
+    type_names: Vec<str>
+    type_brackets: Vec<str>
+    type_nodes: Vec<int>
+    type_kinds: Vec<int>
+    // Flattened fields/variants by bracket owner type.
+    field_owners: Vec<str>
+    field_names: Vec<str>
+    field_tys: Vec<str>
+    variant_owners: Vec<str>
+    variant_names: Vec<str>
+    variant_payloads: Vec<str>
+    // Specializations: mangled name, node, base, arguments
+    // and substitution (newline-joined), rewritten flag.
+    spec_names: Vec<str>
+    spec_nodes: Vec<int>
+    spec_bases: Vec<str>
+    spec_args: Vec<str>
+    spec_subst_names: Vec<str>
+    spec_subst_tys: Vec<str>
+    spec_done: Vec<int>
+    spec_depths: Vec<int>
+    queue: Vec<int>
+    // Lexical scope stack (globals at the bottom) and the
+    // substitution of the specialization being rewritten
+    // (f-string interpolations are parsed late and still
+    // name the type parameters).
+    scope_names: Vec<str>
+    scope_tys: Vec<str>
+    // Emitted name per scope entry. Every local declaration
+    // is renamed uniquely (v -> v__xpmono3): MIR locals are
+    // keyed by owner+name, so two disjoint bindings that
+    // reuse one source name with different types (probe
+    // payloads of two specializations) must not collide.
+    // Globals keep their name (renamed == name).
+    scope_renamed: Vec<str>
+    rename_counter: int = 0
+    subst_names: Vec<str>
+    subst_tys: Vec<str>
+}
+
+pulse mono_fail(ctx: mut_ref MonoCtx, message: str) -> int {
+    if ctx.error == "" { ctx.error = message }
+    return 0
+}
+
+// Index into the generic-template registry, -1 if absent.
+// kind 0 matches any kind.
+pulse mono_find_generic(ctx: ref MonoCtx, name: str, kind: int) -> int {
+    shadow i: int = 0
+    while i < ctx.gen_names.len() {
+        if ctx.gen_names.get(i) == name && (kind == 0 || ctx.gen_kinds.get(i) == kind) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+pulse mono_generic_params_of(ctx: ref MonoCtx, gen: int) -> Vec<str> {
+    return mono_split_newline(ctx.gen_params.get(gen))
+}
+
+pulse mono_find_pulse(ctx: ref MonoCtx, name: str) -> int {
+    shadow i: int = 0
+    while i < ctx.pulse_names.len() {
+        if ctx.pulse_names.get(i) == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+pulse mono_find_spec(ctx: ref MonoCtx, name: str) -> int {
+    shadow i: int = 0
+    while i < ctx.spec_names.len() {
+        if ctx.spec_names.get(i) == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Bracket form of a type that may name specializations by
+// their mangled names: Vec<Box__int> -> Vec<Box<int>>.
+pulse mono_bracket_type(ctx: ref MonoCtx, ty: str) -> str {
+    atom canon: str = mono_canon_type(ty)
+    atom qual: str = mono_qualifier(canon)
+    if qual != "" {
+        return f"{qual}{mono_bracket_type(ctx, mono_bare_type(canon))}"
+    }
+    if mono_is_closure_type(canon) {
+        atom params: Vec<str> = mono_closure_params(canon)
+        shadow out_params: Vec<str> = spawn Vec<str> {}
+        shadow i: int = 0
+        while i < params.len() {
+            out_params.push(mono_bracket_type(ctx, params.get(i)))
+            i += 1
+        }
+        return mono_closure_type_text(out_params, mono_bracket_type(ctx, mono_closure_ret(canon)))
+    }
+    atom elems: Vec<str> = mono_tuple_elems(canon)
+    if elems.len() > 0 {
+        shadow out: str = "("
+        shadow i: int = 0
+        while i < elems.len() {
+            if i > 0 { out = f"{out}," }
+            out = f"{out}{mono_bracket_type(ctx, elems.get(i))}"
+            i += 1
+        }
+        return f"{out})"
+    }
+    atom base: str = mono_type_base(canon)
+    if base != "" {
+        atom args: Vec<str> = mono_type_args(canon)
+        shadow out: str = f"{base}<"
+        shadow i: int = 0
+        while i < args.len() {
+            if i > 0 { out = f"{out}," }
+            out = f"{out}{mono_bracket_type(ctx, args.get(i))}"
+            i += 1
+        }
+        return f"{out}>"
+    }
+    atom spec: int = mono_find_spec(ctx, canon)
+    if spec >= 0 {
+        atom args: Vec<str> = mono_split_newline(ctx.spec_args.get(spec))
+        shadow out: str = f"{ctx.spec_bases.get(spec)}<"
+        shadow i: int = 0
+        while i < args.len() {
+            if i > 0 { out = f"{out}," }
+            out = f"{out}{args.get(i)}"
+            i += 1
+        }
+        return f"{out}>"
+    }
+    return canon
+}
+
+// Unify a declared pattern (may mention type parameters)
+// against a concrete bracket type, binding parameters.
+// Returns false on a genuine mismatch; a "?" concrete (an
+// unannotated closure parameter) carries no information
+// and never vetoes.
+pulse mono_unify(ctx: ref MonoCtx, pattern_in: str, concrete_in: str, params: ref Vec<str>, subst_names: mut_ref Vec<str>, subst_tys: mut_ref Vec<str>) -> bool {
+    atom pattern: str = mono_bare_type(pattern_in)
+    atom concrete: str = mono_bare_type(mono_bracket_type(ctx, concrete_in))
+    if concrete == "?" || concrete == "" { return true }
+    shadow i: int = 0
+    while i < params.len() {
+        if params.get(i) == pattern {
+            return mono_subst_set(subst_names, subst_tys, pattern, concrete)
+        }
+        i += 1
+    }
+    if mono_is_closure_type(pattern) {
+        if !mono_is_closure_type(concrete) { return false }
+        atom pparams: Vec<str> = mono_closure_params(pattern)
+        atom cparams: Vec<str> = mono_closure_params(concrete)
+        if pparams.len() != cparams.len() { return false }
+        i = 0
+        while i < pparams.len() {
+            if !mono_unify(ctx, pparams.get(i), cparams.get(i), params, subst_names, subst_tys) {
+                return false
+            }
+            i += 1
+        }
+        return mono_unify(ctx, mono_closure_ret(pattern), mono_closure_ret(concrete), params, subst_names, subst_tys)
+    }
+    atom pelems: Vec<str> = mono_tuple_elems(pattern)
+    if pelems.len() > 0 {
+        atom celems: Vec<str> = mono_tuple_elems(concrete)
+        if pelems.len() != celems.len() { return false }
+        i = 0
+        while i < pelems.len() {
+            if !mono_unify(ctx, pelems.get(i), celems.get(i), params, subst_names, subst_tys) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    atom pbase: str = mono_type_base(pattern)
+    if pbase == "" {
+        if pattern == concrete { return true }
+        // A bare generic name against one of its
+        // instantiations carries no argument information.
+        return mono_type_base(concrete) == pattern
+    }
+    if mono_type_base(concrete) != pbase { return false }
+    atom pargs: Vec<str> = mono_type_args(pattern)
+    atom cargs: Vec<str> = mono_type_args(concrete)
+    if pargs.len() != cargs.len() { return false }
+    i = 0
+    while i < pargs.len() {
+        if !mono_unify(ctx, pargs.get(i), cargs.get(i), params, subst_names, subst_tys) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Whether every parameter a pattern mentions is bound.
+pulse mono_pattern_bound(pattern: str, params: ref Vec<str>, subst_names: ref Vec<str>) -> bool {
+    shadow i: int = 0
+    while i < params.len() {
+        if mono_mentions_word(pattern, params.get(i)) && mono_subst_get(subst_names, subst_names, params.get(i)) == "" {
+            // subst_get needs parallel tys; presence is what
+            // matters here, so search the names directly.
+            shadow found: int = 0
+            shadow j: int = 0
+            while j < subst_names.len() {
+                if subst_names.get(j) == params.get(i) { found = 1 }
+                j += 1
+            }
+            if found == 0 { return false }
+        }
+        i += 1
+    }
+    return true
+}
+
+pulse mono_scope_type(ctx: ref MonoCtx, name: str) -> str {
+    shadow i: int = ctx.scope_names.len() - 1
+    while i >= 0 {
+        if ctx.scope_names.get(i) == name || ctx.scope_renamed.get(i) == name {
+            return ctx.scope_tys.get(i)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+// Emitted name for a source binding, "" if unbound.
+pulse mono_scope_renamed(ctx: ref MonoCtx, name: str) -> str {
+    shadow i: int = ctx.scope_names.len() - 1
+    while i >= 0 {
+        if ctx.scope_names.get(i) == name { return ctx.scope_renamed.get(i) }
+        i -= 1
+    }
+    return ""
+}
+
+pulse mono_scope_push(ctx: mut_ref MonoCtx, name: str, ty: str, renamed: str) -> int {
+    ctx.scope_names.push(name)
+    ctx.scope_tys.push(ty)
+    ctx.scope_renamed.push(renamed)
+    return ctx.scope_names.len()
+}
+
+pulse mono_fresh_local(ctx: mut_ref MonoCtx, name: str) -> str {
+    atom fresh: str = f"{name}__xpmono{ctx.rename_counter}"
+    ctx.rename_counter += 1
+    return fresh
+}
+
+pulse mono_is_bound(ctx: ref MonoCtx, name: str) -> bool {
+    shadow i: int = ctx.scope_names.len() - 1
+    while i >= 0 {
+        if ctx.scope_names.get(i) == name || ctx.scope_renamed.get(i) == name { return true }
+        i -= 1
+    }
+    return false
+}
+
+pulse mono_scope_truncate(ctx: mut_ref MonoCtx, mark: int) -> int {
+    while ctx.scope_names.len() > mark {
+        ctx.scope_names.pop()
+        ctx.scope_tys.pop()
+        ctx.scope_renamed.pop()
+    }
+    return mark
+}
+
+// Declared field type (bracket form) of a forge type text.
+pulse mono_field_type(ctx: ref MonoCtx, owner_ty: str, field: str) -> str {
+    atom owner: str = mono_bracket_type(ctx, mono_bare_type(owner_ty))
+    shadow i: int = 0
+    while i < ctx.field_owners.len() {
+        if ctx.field_owners.get(i) == owner && ctx.field_names.get(i) == field {
+            return ctx.field_tys.get(i)
+        }
+        i += 1
+    }
+    return ""
+}
+
+pulse mono_has_field(ctx: ref MonoCtx, owner_ty: str, field: str) -> bool {
+    atom owner: str = mono_bracket_type(ctx, mono_bare_type(owner_ty))
+    shadow i: int = 0
+    while i < ctx.field_owners.len() {
+        if ctx.field_owners.get(i) == owner && ctx.field_names.get(i) == field {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Payload types (bracket form) of an enum variant.
+pulse mono_variant_payload(ctx: ref MonoCtx, owner_ty: str, variant: str) -> Vec<str> {
+    atom owner: str = mono_bracket_type(ctx, mono_bare_type(owner_ty))
+    shadow i: int = 0
+    while i < ctx.variant_owners.len() {
+        if ctx.variant_owners.get(i) == owner && ctx.variant_names.get(i) == variant {
+            return mono_split_newline(ctx.variant_payloads.get(i))
+        }
+        i += 1
+    }
+    shadow out: Vec<str> = spawn Vec<str> {}
+    return out
+}
+
+pulse mono_has_variant(ctx: ref MonoCtx, owner_ty: str, variant: str) -> bool {
+    atom owner: str = mono_bracket_type(ctx, mono_bare_type(owner_ty))
+    shadow i: int = 0
+    while i < ctx.variant_owners.len() {
+        if ctx.variant_owners.get(i) == owner && ctx.variant_names.get(i) == variant {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Register a plain or specialized pulse signature in
+// bracket form. For a specialization the template's
+// declared types are substituted first.
+pulse mono_register_pulse(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, name: str, subst_names: ref Vec<str>, subst_tys: ref Vec<str>) -> int {
+    if mono_find_pulse(ctx, name) >= 0 { return 0 }
+    atom node = nodes.get(idx)
+    shadow params: Vec<str> = spawn Vec<str> {}
+    shadow param: int = node.a
+    while param >= 0 {
+        shadow ty: str = nodes.get(param).aux
+        if ty == "" { ty = "int" }
+        params.push(mono_substitute_type(ty, subst_names, subst_tys))
+        param = nodes.get(param).c
+    }
+    shadow ret: str = node.aux
+    if ret == "" { ret = "void" }
+    if name == "main" { ret = "int" }
+    ctx.pulse_names.push(name)
+    ctx.pulse_nodes.push(idx)
+    ctx.pulse_params.push(mono_join_newline(params))
+    ctx.pulse_rets.push(mono_substitute_type(ret, subst_names, subst_tys))
+    return 0
+}
+
+// Register a plain or specialized forge/enum and its
+// fields/variants in bracket form.
+pulse mono_register_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, name: str, bracket: str, subst_names: ref Vec<str>, subst_tys: ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < ctx.type_names.len() {
+        if ctx.type_names.get(i) == name { return 0 }
+        i += 1
+    }
+    atom node = nodes.get(idx)
+    ctx.type_names.push(name)
+    ctx.type_brackets.push(bracket)
+    ctx.type_nodes.push(idx)
+    ctx.type_kinds.push(node.kind)
+    shadow item: int = node.a
+    while item >= 0 {
+        atom child = nodes.get(item)
+        if node.kind == ND_FORGE {
+            ctx.field_owners.push(bracket)
+            ctx.field_names.push(child.text)
+            ctx.field_tys.push(mono_substitute_type(child.aux, subst_names, subst_tys))
+        } else {
+            atom payload: Vec<str> = mono_split_top(child.aux)
+            shadow substituted: Vec<str> = spawn Vec<str> {}
+            shadow pi: int = 0
+            while pi < payload.len() {
+                substituted.push(mono_substitute_type(payload.get(pi), subst_names, subst_tys))
+                pi += 1
+            }
+            ctx.variant_owners.push(bracket)
+            ctx.variant_names.push(child.text)
+            ctx.variant_payloads.push(mono_join_newline(substituted))
+        }
+        item = child.c
+    }
+    return 0
+}
+
+// Substitute type parameters in every type-bearing field
+// of a cloned subtree: declared types, spawn type text,
+// explicit call type arguments and probe pattern heads.
+// Identifiers and f-string text are left alone here; the
+// rewrite resolves those with scope and substitution in
+// hand.
+pulse mono_substitute_subtree(nodes: mut_ref Vec<Node>, idx: int, subst_names: ref Vec<str>, subst_tys: ref Vec<str>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    shadow node = nodes.get(idx)
+    if node.kind == ND_PULSE || node.kind == ND_PARAM || node.kind == ND_FIELD_DECL || node.kind == ND_VARIANT || node.kind == ND_ATOM || node.kind == ND_SHADOW || node.kind == ND_CLOSURE || node.kind == ND_IMPL {
+        if node.aux != "" {
+            node.aux = mono_substitute_type(node.aux, subst_names, subst_tys)
+        }
+    }
+    if node.kind == ND_SPAWN && node.text != "()" && node.text != "[]" {
+        node.text = mono_substitute_type(node.text, subst_names, subst_tys)
+    }
+    if node.kind == ND_CALL && node.generics != "" {
+        node.generics = mono_substitute_type(node.generics, subst_names, subst_tys)
+    }
+    if node.kind == ND_DIVERGE {
+        atom paren: int = str_find(node.text, "(")
+        if paren >= 0 {
+            node.text = f"{mono_substitute_type(node.text.slice(0, paren), subst_names, subst_tys)}{node.text.slice(paren, node.text.len())}"
+        } else {
+            node.text = mono_substitute_type(node.text, subst_names, subst_tys)
+        }
+    }
+    nodes.set(idx, node)
+    mono_substitute_subtree(nodes, node.a, subst_names, subst_tys)
+    mono_substitute_subtree(nodes, node.b, subst_names, subst_tys)
+    mono_substitute_subtree(nodes, node.c, subst_names, subst_tys)
+    return 0
+}
+
+pulse mono_append_item(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int) -> int {
+    shadow node = nodes.get(idx)
+    node.c = -1
+    nodes.set(idx, node)
+    if ctx.last_item < 0 {
+        shadow module_node = nodes.get(ctx.module)
+        module_node.a = idx
+        nodes.set(ctx.module, module_node)
+    } else {
+        shadow last = nodes.get(ctx.last_item)
+        last.c = idx
+        nodes.set(ctx.last_item, last)
+    }
+    ctx.last_item = idx
+    return idx
+}
+
+// Instantiate one generic declaration for concrete bracket
+// arguments; returns the mangled specialization name.
+// Registering before concretising the signature/fields is
+// what makes self-referential types terminate.
+pulse mono_instantiate_decl(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, base: str, args: ref Vec<str>) -> str {
+    atom gen: int = mono_find_generic(ctx, base, 0)
+    if gen < 0 {
+        mono_fail(ctx, f"generic declaration {base}")
+        return base
+    }
+    atom params: Vec<str> = mono_generic_params_of(ctx, gen)
+    if args.len() != params.len() {
+        mono_fail(ctx, f"generic {base} with {args.len()} type arguments")
+        return base
+    }
+    atom mangled: str = mono_mangle(base, args)
+    if mono_find_spec(ctx, mangled) >= 0 { return mangled }
+    if ctx.depth >= 64 {
+        mono_fail(ctx, f"generic instantiation depth at {base}")
+        return mangled
+    }
+    atom parent_depth: int = ctx.depth
+    ctx.depth = parent_depth + 1
+    atom template: int = ctx.gen_nodes.get(gen)
+    atom spec: int = mono_clone_root(nodes, template)
+    shadow decl = nodes.get(spec)
+    decl.text = mangled
+    decl.generics = ""
+    nodes.set(spec, decl)
+    ctx.spec_names.push(mangled)
+    ctx.spec_nodes.push(spec)
+    ctx.spec_bases.push(base)
+    ctx.spec_args.push(mono_join_newline(args))
+    ctx.spec_subst_names.push(mono_join_newline(params))
+    ctx.spec_subst_tys.push(mono_join_newline(args))
+    ctx.spec_done.push(0)
+    ctx.spec_depths.push(ctx.depth)
+    ctx.queue.push(ctx.spec_names.len() - 1)
+    mono_append_item(ctx, nodes, spec)
+    mono_substitute_subtree(nodes, spec, params, args)
+    if decl.kind == ND_PULSE {
+        mono_register_pulse(ctx, nodes, template, mangled, params, args)
+    } else {
+        shadow bracket: str = f"{base}<"
+        shadow i: int = 0
+        while i < args.len() {
+            if i > 0 { bracket = f"{bracket}," }
+            bracket = f"{bracket}{args.get(i)}"
+            i += 1
+        }
+        bracket = f"{bracket}>"
+        mono_register_type(ctx, nodes, template, mangled, bracket, params, args)
+    }
+    // Concretise the declared types written into the AST:
+    // parameter/return types, field types, payload types.
+    mono_concretize_decl_types(ctx, nodes, spec)
+    ctx.depth = parent_depth
+    return mangled
+}
+
+// Rewrite a declaration's written types from bracket form
+// to emitted form, instantiating nested generic types.
+pulse mono_concretize_decl_types(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int) -> int {
+    shadow node = nodes.get(idx)
+    if node.kind == ND_PULSE {
+        // Compute before copying the node back: instantiating
+        // a nested generic type appends a specialization and
+        // links it from ctx.last_item, which may be this very
+        // declaration -- writing back a stale copy would cut
+        // the module item chain.
+        if node.aux != "" {
+            atom concrete: str = mono_instantiate_type(ctx, nodes, node.aux)
+            shadow updated = nodes.get(idx)
+            updated.aux = concrete
+            nodes.set(idx, updated)
+        }
+        shadow param: int = node.a
+        while param >= 0 {
+            shadow p = nodes.get(param)
+            if p.aux != "" {
+                atom concrete: str = mono_instantiate_type(ctx, nodes, p.aux)
+                shadow updated = nodes.get(param)
+                updated.aux = concrete
+                nodes.set(param, updated)
+            }
+            param = p.c
+        }
+        return 0
+    }
+    if node.kind == ND_FORGE || node.kind == ND_ENUM {
+        shadow item: int = node.a
+        while item >= 0 {
+            shadow child = nodes.get(item)
+            if child.aux != "" {
+                if node.kind == ND_ENUM {
+                    atom payload: Vec<str> = mono_split_top(child.aux)
+                    shadow out: str = ""
+                    shadow pi: int = 0
+                    while pi < payload.len() {
+                        if pi > 0 { out = f"{out}," }
+                        out = f"{out}{mono_instantiate_type(ctx, nodes, payload.get(pi))}"
+                        pi += 1
+                    }
+                    child.aux = out
+                    shadow updated = nodes.get(item)
+                    updated.aux = child.aux
+                    nodes.set(item, updated)
+                } else {
+                    atom concrete: str = mono_instantiate_type(ctx, nodes, child.aux)
+                    shadow updated = nodes.get(item)
+                    updated.aux = concrete
+                    nodes.set(item, updated)
+                }
+            }
+            item = child.c
+        }
+        return 0
+    }
+    return 0
+}
+
+// Concretise a bracket type text to emitted form,
+// instantiating every generic forge/enum it mentions.
+// Builtin containers keep their bracket shape with
+// concretised elements, exactly as codegen consumes them.
+pulse mono_instantiate_type(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, ty_in: str) -> str {
+    atom ty: str = mono_canon_type(ty_in)
+    if ty == "" || ty == "?" { return ty }
+    atom qual: str = mono_qualifier(ty)
+    if qual != "" {
+        return f"{qual}{mono_instantiate_type(ctx, nodes, mono_bare_type(ty))}"
+    }
+    if mono_is_closure_type(ty) {
+        atom params: Vec<str> = mono_closure_params(ty)
+        shadow out_params: Vec<str> = spawn Vec<str> {}
+        shadow i: int = 0
+        while i < params.len() {
+            out_params.push(mono_instantiate_type(ctx, nodes, params.get(i)))
+            i += 1
+        }
+        return mono_closure_type_text(out_params, mono_instantiate_type(ctx, nodes, mono_closure_ret(ty)))
+    }
+    atom elems: Vec<str> = mono_tuple_elems(ty)
+    if elems.len() > 0 {
+        shadow out: str = "("
+        shadow i: int = 0
+        while i < elems.len() {
+            if i > 0 { out = f"{out}," }
+            out = f"{out}{mono_instantiate_type(ctx, nodes, elems.get(i))}"
+            i += 1
+        }
+        return f"{out})"
+    }
+    if str_starts_with(ty, "[") && str_ends_with(ty, "]") {
+        return f"[{mono_instantiate_type(ctx, nodes, ty.slice(1, ty.len() - 1))}]"
+    }
+    atom base: str = mono_type_base(ty)
+    if base != "" {
+        atom args: Vec<str> = mono_type_args(ty)
+        if (base == "Vec" || base == "Map" || base == "Set") && mono_find_generic(ctx, base, 0) < 0 {
+            shadow out: str = f"{base}<"
+            shadow i: int = 0
+            while i < args.len() {
+                if i > 0 { out = f"{out}," }
+                out = f"{out}{mono_instantiate_type(ctx, nodes, args.get(i))}"
+                i += 1
+            }
+            return f"{out}>"
+        }
+        atom gen: int = mono_find_generic(ctx, base, 0)
+        if gen >= 0 && ctx.gen_kinds.get(gen) != ND_PULSE {
+            return mono_instantiate_decl(ctx, nodes, base, args)
+        }
+        mono_fail(ctx, f"generic type {ty}")
+        return ty
+    }
+    if mono_find_generic(ctx, ty, 0) >= 0 {
+        mono_fail(ctx, f"generic type {ty} without type arguments")
+        return ty
+    }
+    return ty
+}

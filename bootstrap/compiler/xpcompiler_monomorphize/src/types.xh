@@ -1,0 +1,367 @@
+// xpcompiler_monomorphize/types -- type-text algebra for
+// monomorphisation: canonical form, substitution, unification
+// and mangling.
+//
+// The pass as a whole follows the demand-driven shape the
+// Rust Compiler Development Guide describes for
+// monomorphisation (stamp out one concrete copy per set of
+// type arguments actually used; collection discovers the
+// instantiations from the roots) and stage 0's own
+// monomorphize pass (compiler/xphage_generics), which runs
+// after semantic analysis so a generic body is checked once
+// generically and instantiated per concrete use:
+//   https://rustc-dev-guide.rust-lang.org/backend/monomorph.html
+// No code is copied from either; the implementation here is
+// XPhage's own, over xpcompiler's arena AST.
+//
+// Type texts inside the pass are kept in bracket form
+// (Box<int>, Vec<Box<str>>, pulse(Box<int>) -> int) so
+// unification and mangling see the real arguments. Only when
+// a type is written back into the concrete AST is it
+// concretised to the emitted name (Box__int,
+// Vec<Box__int>). Keeping the bracket form in substitutions
+// is what makes nested instantiations mangle consistently:
+// Box<Box<int>> is Box__Box_int_ everywhere it appears.
+
+forge MonoResult {
+    module: int = -1
+    error: str = ""
+}
+
+// One generic-call / enum-construction inference outcome:
+// the bound type arguments (names/tys, bracket form), the
+// concrete return / constructed type (bracket form) and, for
+// a pulse, the specialization name once instantiated.
+forge MonoInfer {
+    ok: int = 0
+    names: Vec<str>
+    tys: Vec<str>
+    ret: str = ""
+    spec: str = ""
+}
+
+pulse mono_is_ident_byte(b: int) -> bool {
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    if b >= 48 && b <= 57 { return true }
+    return b == 95
+}
+
+pulse mono_is_space_byte(b: int) -> bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+// Canonical type text: no spaces except after an ownership
+// qualifier and around a closure return arrow, matching the
+// shapes the parser produces and codegen consumes.
+pulse mono_canon_type(ty: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < ty.len() {
+        atom b: int = cast(ty.byte_at(i), int)
+        if mono_is_space_byte(b) {
+            i += 1
+        } else { if mono_is_ident_byte(b) {
+            shadow j: int = i
+            while j < ty.len() && mono_is_ident_byte(cast(ty.byte_at(j), int)) {
+                j += 1
+            }
+            atom word: str = ty.slice(i, j)
+            if out.len() > 0 {
+                atom prev: int = cast(out.byte_at(out.len() - 1), int)
+                if mono_is_ident_byte(prev) { out = f"{out} " }
+            }
+            out = f"{out}{word}"
+            i = j
+        } else { if b == 45 && i + 1 < ty.len() && cast(ty.byte_at(i + 1), int) == 62 {
+            out = f"{out} -> "
+            i += 2
+        } else {
+            out = f"{out}{ty.slice(i, i + 1)}"
+            i += 1
+        } } }
+    }
+    return str_trim(out)
+}
+
+pulse mono_qualifier(ty: str) -> str {
+    atom canon: str = mono_canon_type(ty)
+    if str_starts_with(canon, "mut_ref ") { return "mut_ref " }
+    if str_starts_with(canon, "ref ") { return "ref " }
+    if str_starts_with(canon, "own ") { return "own " }
+    return ""
+}
+
+pulse mono_bare_type(ty: str) -> str {
+    atom canon: str = mono_canon_type(ty)
+    atom qual: str = mono_qualifier(canon)
+    if qual != "" { return canon.slice(qual.len(), canon.len()) }
+    return canon
+}
+
+// Split on top-level commas: commas inside <...>, (...) and
+// [...] belong to the nested type, and the > of a closure
+// return arrow is not a closer.
+pulse mono_split_top(text: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    if str_trim(text) == "" { return out }
+    shadow depth: int = 0
+    shadow start: int = 0
+    shadow i: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 60 || b == 40 || b == 91 { depth += 1 }
+        if b == 41 || b == 93 { depth -= 1 }
+        if b == 62 && (i == 0 || cast(text.byte_at(i - 1), int) != 45) {
+            depth -= 1
+        }
+        if b == 44 && depth == 0 {
+            out.push(mono_canon_type(text.slice(start, i)))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(mono_canon_type(text.slice(start, text.len())))
+    return out
+}
+
+// Parameter names of a declaration generics text
+// ("<T, E: Bound>" -> ["T", "E"]); bounds are the front
+// end's concern, already checked before codegen.
+pulse mono_generic_params(text: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom canon: str = mono_canon_type(text)
+    if !str_starts_with(canon, "<") || !str_ends_with(canon, ">") {
+        return out
+    }
+    atom parts: Vec<str> = mono_split_top(canon.slice(1, canon.len() - 1))
+    shadow i: int = 0
+    while i < parts.len() {
+        shadow part: str = parts.get(i)
+        atom colon: int = str_find(part, ":")
+        if colon >= 0 { part = part.slice(0, colon) }
+        part = mono_canon_type(part)
+        if part != "" { out.push(part) }
+        i += 1
+    }
+    return out
+}
+
+// Explicit type arguments of a call generics text
+// ("<Box<int>, str>" -> ["Box<int>", "str"]).
+pulse mono_explicit_args(text: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom canon: str = mono_canon_type(text)
+    if !str_starts_with(canon, "<") || !str_ends_with(canon, ">") {
+        return out
+    }
+    return mono_split_top(canon.slice(1, canon.len() - 1))
+}
+
+pulse mono_is_closure_type(ty: str) -> bool {
+    atom bare: str = mono_bare_type(ty)
+    return str_starts_with(bare, "pulse(")
+}
+
+pulse mono_matching_paren(text: str, open: int) -> int {
+    shadow depth: int = 0
+    shadow i: int = open
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 40 { depth += 1 }
+        if b == 41 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+pulse mono_closure_params(ty: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom bare: str = mono_bare_type(ty)
+    atom open: int = str_find(bare, "(")
+    if open < 0 { return out }
+    atom close: int = mono_matching_paren(bare, open)
+    if close < 0 { return out }
+    return mono_split_top(bare.slice(open + 1, close))
+}
+
+pulse mono_closure_ret(ty: str) -> str {
+    atom bare: str = mono_bare_type(ty)
+    atom open: int = str_find(bare, "(")
+    if open < 0 { return "void" }
+    atom close: int = mono_matching_paren(bare, open)
+    if close < 0 { return "void" }
+    atom rest: str = str_trim(bare.slice(close + 1, bare.len()))
+    if str_starts_with(rest, "->") {
+        return mono_canon_type(rest.slice(2, rest.len()))
+    }
+    return "void"
+}
+
+pulse mono_closure_type_text(params: ref Vec<str>, ret: str) -> str {
+    shadow out: str = "pulse("
+    shadow i: int = 0
+    while i < params.len() {
+        if i > 0 { out = f"{out}," }
+        out = f"{out}{mono_canon_type(params.get(i))}"
+        i += 1
+    }
+    return f"{out}) -> {mono_canon_type(ret)}"
+}
+
+pulse mono_tuple_elems(ty: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom bare: str = mono_bare_type(ty)
+    if bare.len() >= 2 && str_starts_with(bare, "(") && str_ends_with(bare, ")") {
+        if mono_is_closure_type(bare) { return out }
+        return mono_split_top(bare.slice(1, bare.len() - 1))
+    }
+    return out
+}
+
+// Base name of a generic instantiation text ("Box<int>" ->
+// "Box"); "" for closure/tuple/array/plain types.
+pulse mono_type_base(ty: str) -> str {
+    atom bare: str = mono_bare_type(ty)
+    if mono_is_closure_type(bare) { return "" }
+    atom lt: int = str_find(bare, "<")
+    if lt <= 0 || !str_ends_with(bare, ">") { return "" }
+    return bare.slice(0, lt)
+}
+
+pulse mono_type_args(ty: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom bare: str = mono_bare_type(ty)
+    atom base: str = mono_type_base(bare)
+    if base == "" { return out }
+    return mono_split_top(bare.slice(base.len() + 1, bare.len() - 1))
+}
+
+pulse mono_join_newline(list: ref Vec<str>) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < list.len() {
+        if i > 0 { out = f"{out}\n" }
+        out = f"{out}{list.get(i)}"
+        i += 1
+    }
+    return out
+}
+
+pulse mono_split_newline(text: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    if text == "" { return out }
+    return str_split(text, "\n")
+}
+
+pulse mono_subst_get(names: ref Vec<str>, tys: ref Vec<str>, name: str) -> str {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return tys.get(i) }
+        i += 1
+    }
+    return ""
+}
+
+// Bind name -> ty; false on a conflicting earlier binding.
+pulse mono_subst_set(names: mut_ref Vec<str>, tys: mut_ref Vec<str>, name: str, ty: str) -> bool {
+    atom existing: str = mono_subst_get(names, tys, name)
+    if existing != "" {
+        return mono_canon_type(existing) == mono_canon_type(ty)
+    }
+    names.push(name)
+    tys.push(mono_canon_type(ty))
+    return true
+}
+
+pulse mono_mentions_word(ty: str, word: str) -> bool {
+    shadow i: int = 0
+    while i < ty.len() {
+        atom b: int = cast(ty.byte_at(i), int)
+        if mono_is_ident_byte(b) {
+            shadow j: int = i
+            while j < ty.len() && mono_is_ident_byte(cast(ty.byte_at(j), int)) {
+                j += 1
+            }
+            if ty.slice(i, j) == word { return true }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    return false
+}
+
+pulse mono_mentions_any(ty: str, params: ref Vec<str>) -> bool {
+    shadow i: int = 0
+    while i < params.len() {
+        if mono_mentions_word(ty, params.get(i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Whole-word type-parameter substitution in a type text:
+// substituting T must not corrupt Team or TreeNode.
+pulse mono_substitute_type(ty: str, names: ref Vec<str>, tys: ref Vec<str>) -> str {
+    if names.len() == 0 || ty == "" { return mono_canon_type(ty) }
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < ty.len() {
+        atom b: int = cast(ty.byte_at(i), int)
+        if mono_is_ident_byte(b) {
+            shadow j: int = i
+            while j < ty.len() && mono_is_ident_byte(cast(ty.byte_at(j), int)) {
+                j += 1
+            }
+            atom word: str = ty.slice(i, j)
+            atom replacement: str = mono_subst_get(names, tys, word)
+            if replacement != "" {
+                out = f"{out}{replacement}"
+            } else {
+                out = f"{out}{word}"
+            }
+            i = j
+        } else {
+            out = f"{out}{ty.slice(i, i + 1)}"
+            i += 1
+        }
+    }
+    return mono_canon_type(out)
+}
+
+// Stage 0's mangling: base + "__" + each argument with
+// non-alphanumeric bytes flattened to "_".
+pulse mono_mangle(base: str, args: ref Vec<str>) -> str {
+    shadow out: str = base
+    shadow i: int = 0
+    while i < args.len() {
+        out = f"{out}__"
+        atom arg: str = mono_canon_type(args.get(i))
+        shadow j: int = 0
+        while j < arg.len() {
+            atom b: int = cast(arg.byte_at(j), int)
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                out = f"{out}{arg.slice(j, j + 1)}"
+            } else {
+                out = f"{out}_"
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse mono_is_numeric_type(ty: str) -> bool {
+    atom bare: str = mono_bare_type(ty)
+    if bare == "int" || bare == "float" || bare == "f32" || bare == "f64" { return true }
+    if bare == "i8" || bare == "i16" || bare == "i32" || bare == "i64" || bare == "isize" { return true }
+    if bare == "u8" || bare == "u16" || bare == "u32" || bare == "u64" || bare == "usize" { return true }
+    if bare == "decimal" || bare == "bigint" { return true }
+    if bare == "f32x4" || bare == "f64x2" || bare == "i32x4" || bare == "i64x2" { return true }
+    return false
+}

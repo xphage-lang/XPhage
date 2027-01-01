@@ -10,16 +10,17 @@ pipeline, query system and planned phases.
 
 ## Modules
 
-28 modules today: span, errors, data_structures (interner,
+29 modules today: span, errors, data_structures (interner,
 fingerprint), lexer, ast, parse, resolve, hir, ast_lowering,
 middle (structured types, declaration registry), infer
 (unification, generic instantiation), trait_selection
 (nexus obligations, method selection, impl validation),
 hir_typeck, borrowck (ownership),
 lint, mir, mir_build, mir_dataflow, const_eval, query_system
-(dep graph, query cache), incremental, codegen_xil, metadata, target, abi,
+(dep graph, query cache), incremental, monomorphize (demand-driven generic
+specialization), codegen_xil, metadata, target, abi,
 session, interface, driver. Each maps to its rustc analogue;
-later phases (expand, monomorphize,
+later phases (expand,
 codegen_llvm/lysogen) are added only with real implementations.
 [INFERENCE.md](INFERENCE.md) is the design record for the
 inference phase.
@@ -73,6 +74,12 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_query_system/src/dep_graph.xh \
        bootstrap/compiler/xpcompiler_query_system/src/query_cache.xh \
        bootstrap/compiler/xpcompiler_incremental/src/cache.xh \
+       bootstrap/compiler/xpcompiler_monomorphize/src/types.xh \
+       bootstrap/compiler/xpcompiler_monomorphize/src/clone.xh \
+       bootstrap/compiler/xpcompiler_monomorphize/src/context.xh \
+       bootstrap/compiler/xpcompiler_monomorphize/src/infer.xh \
+       bootstrap/compiler/xpcompiler_monomorphize/src/fstring.xh \
+       bootstrap/compiler/xpcompiler_monomorphize/src/rewrite.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/closure.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
@@ -122,9 +129,11 @@ XP2022, XP2023, XP2050, XP2057-XP2060, XP2065, XP2078),
 ownership checking (XP3001-XP3008, stage-0 codes/messages),
 lint, a real MIR CFG (blocks, terminators, locals;
 reachability + liveness dataflow) and XIL code generation
-for the scalar/str/bool/float subset plus non-generic
-forge/enum/probe, Vec<T>/Map<K, V>/Set<T> containers and
-closures (pulses, locals,
+for the scalar/str/bool/float subset plus
+forge/enum/probe, Vec<T>/Map<K, V>/Set<T> containers,
+closures and generic forge/enum/pulse declarations
+(monomorphised demand-driven into concrete specializations;
+unused generics emit nothing) (pulses, locals,
 if/while/for-range/for-in, calls, beam, f-strings, spawn
 literals, variant construction, probe/diverge bindings,
 Vec/Map/Set methods and Vec indexing with stage 0's panic contract,
@@ -146,11 +155,11 @@ return unknown and a bound against a linked nexus is deferred
 unless an impl in the checked module satisfies it.
 
 Code generation covers the subset above -- examples 01/02
-and forge/enum/probe/Vec/Map/Set/closure programs compile through
+and forge/enum/probe/Vec/Map/Set/closure/generic programs compile through
 `--emit=xil` + a C++ compiler to binaries whose output,
 stderr and exit code match stage 0 exactly -- but
 xpcompiler cannot yet compile itself to a binary: that is
-the stage-2 goal, gated on generic/`~link`
+the stage-2 goal, gated on nexus/impl and `~link`
 codegen and driver parity.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.

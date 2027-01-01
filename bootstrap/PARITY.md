@@ -25,10 +25,10 @@ proves it -- never on a claim.
   become goto labels exactly as stage 0's XIL emitter walks its
   IR. Scalar/str/bool/float subset -- pulses, locals, globals,
   implicit main, if/while/for-range, calls, beam, f-strings,
-  field access, `len()` -- plus non-generic forges (spawn
+  field access, `len()` -- plus forges (spawn
   literals with named fields, field defaults, field assignment,
   structural equality/ordering, definitions emitted in
-  dependency order), non-generic enums (stage 0's tagged-union
+  dependency order), enums (stage 0's tagged-union
   shape: `XpTag` + `std::variant` payload + `make_<Variant>`
   constructors, multi-field payloads as `std::tuple`) and
   probe/diverge (scrutinee evaluated once into a MIR temp,
@@ -74,7 +74,18 @@ proves it -- never on a claim.
   values, forge fields and enum payloads; untyped parameters
   from the expected type; structured closure bodies with
   if/while/for/probe/beam/break/continue and nested
-  closures). F-string interpolations are parsed and emitted through the
+  closures). Generic forge/enum/pulse declarations are
+  monomorphised (`xpcompiler_monomorphize`) demand-driven
+  from the roots -- one concrete specialization per set of
+  type arguments actually used, unused generics emit
+  nothing, expanding recursion is depth-bounded and fails
+  loudly -- with type arguments inferred from explicit
+  arguments, call arguments and expected types (annotations,
+  returns, spawn fields, probe scrutinees, f-string
+  interpolations), nested generics and generic containers
+  included; local bindings are renamed uniquely so reused
+  probe-payload names of different specializations never
+  collide. F-string interpolations are parsed and emitted through the
   same expression emitter, so method calls interpolate
   correctly. Gate met for that subset: examples 01/02 and
   forge/enum/probe/Vec/Map/Set programs (nested forge/enum embedding,
@@ -87,8 +98,14 @@ proves it -- never on a claim.
   enum storage, higher-order map/filter, captured-container
   mutation, void/multi-parameter/immediate lambdas, control
   flow and probe inside closures, live flux, field defaults,
-  fall-off-end panic) likewise byte-identical.
-  Unsupported constructs (generic forge/enum/pulse, nexus/impl
+  fall-off-end panic) likewise byte-identical; generic gate
+  programs (the golden generics and generic-enum files plus
+  nested/explicit/recursive generics, generic containers,
+  closures over generic pulses, bound parameters, generic
+  calls in f-strings and probe scrutinees) likewise
+  byte-identical, except the two golden files that use
+  `~link "core"`, which stop loudly at the `~link` phase.
+  Unsupported constructs (nexus/impl
   declarations, `~link`,
   tuple/list spawn, enum discriminants, recursive forge/enum
   definitions, other methods, unsupported types at any use
@@ -170,9 +187,8 @@ and loan-liveness (XP3020/XP3021) checks are not ported yet.
 
 1. **Codegen coverage** (`xpcompiler_codegen_xil` widening,
    then `xpcompiler_codegen_lysogen` -- own backend, no LLVM
-   dependency -- then LLVM): generic forge/enum/pulse
-   (monomorphisation), nexus/impl methods, `~link` stdlib
-   bodies. Gate per construct: examples using it compile to
+   dependency -- then LLVM): nexus/impl methods, `~link`
+   stdlib bodies. Gate per construct: examples using it compile to
    binaries that run with the same output as stage 0.
 2. **MIR operand lowering + transforms**: expressions to
    operands/temporaries, move-path dataflow for borrowck

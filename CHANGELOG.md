@@ -26,6 +26,16 @@ of the release notes, not an afterthought.
 ### Added
 
 - xpcompiler (bootstrap compiler) XIL codegen now compiles
+  generic forge/enum/pulse declarations: a new
+  `xpcompiler_monomorphize` module specialises them
+  demand-driven (one concrete copy per set of type
+  arguments actually used; unused generics emit nothing),
+  inferring type arguments from explicit arguments, call
+  arguments and expected types, including nested generics,
+  generic containers, generic calls in f-strings and probe
+  scrutinees. Nexus/impl and `~link` codegen still fails
+  loudly by name; xpcompiler is not yet self-hosting.
+- xpcompiler (bootstrap compiler) XIL codegen now compiles
   closures: `pulse(...) -> ...` types, lambda literals with
   snapshot captures in a shared heap environment (mutated
   captures persist across calls and are shared between
@@ -35,7 +45,7 @@ of the release notes, not an afterthought.
   results and immediate lambdas with the empty-closure
   panic contract, and closures passed, returned and stored
   in Vec/Map values, forge fields and enum payloads.
-  Generic/nexus/impl/`~link` codegen still fails loudly by
+  Nexus/impl/`~link` codegen still fails loudly by
   name; xpcompiler is not yet self-hosting.
 - `--message-format=json` (rustc-style): one JSON object per
   diagnostic on stderr with message, code, level, primary and

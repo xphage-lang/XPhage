@@ -1,0 +1,72 @@
+// xpcompiler_monomorphize/clone -- deep-cloning arena AST
+// subtrees so each specialization owns its nodes: mutating
+// one instantiation's types and call sites must never touch
+// the generic template or a sibling instantiation.
+//
+// Arena shape (xpcompiler_ast): `a` is the first child or a
+// child list head, `b` the second child / body / argument
+// list, and `c` the next sibling in a list. The one place
+// `c` is not a sibling is an if node's then-block, whose
+// `c` is the else block; clone preserves exactly that.
+
+pulse mono_clone_list(nodes: mut_ref Vec<Node>, first: int) -> int {
+    shadow head: int = -1
+    shadow last: int = -1
+    shadow item: int = first
+    while item >= 0 {
+        atom copied: int = mono_clone_node(nodes, item, 0)
+        if head < 0 {
+            head = copied
+        } else {
+            shadow prev = nodes.get(last)
+            prev.c = copied
+            nodes.set(last, prev)
+        }
+        last = copied
+        item = nodes.get(item).c
+    }
+    return head
+}
+
+pulse mono_clone_node(nodes: mut_ref Vec<Node>, idx: int, preserve_c: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return -1 }
+    atom src = nodes.get(idx)
+    nodes.push(src)
+    atom out: int = nodes.len() - 1
+    shadow a: int = -1
+    shadow b: int = -1
+    shadow c: int = -1
+    // `a` is a list for declarations, blocks, spawn fields
+    // and closure parameters; a single child otherwise
+    // (callee, operand, scrutinee, initialiser, ...).
+    if src.kind == ND_MODULE || src.kind == ND_PULSE || src.kind == ND_FORGE || src.kind == ND_ENUM || src.kind == ND_NEXUS || src.kind == ND_IMPL || src.kind == ND_BLOCK || src.kind == ND_SPAWN || src.kind == ND_CLOSURE {
+        a = mono_clone_list(nodes, src.a)
+    } else {
+        a = mono_clone_node(nodes, src.a, 0)
+    }
+    // `b` is a list for call arguments and probe arms; a
+    // single child otherwise (body, right operand, ...).
+    if src.kind == ND_CALL || src.kind == ND_PROBE {
+        b = mono_clone_list(nodes, src.b)
+    } else { if src.kind == ND_IF {
+        // Then-block: its `c` is the else block.
+        b = mono_clone_node(nodes, src.b, 1)
+    } else {
+        b = mono_clone_node(nodes, src.b, 0)
+    } }
+    if preserve_c == 1 {
+        c = mono_clone_node(nodes, src.c, 0)
+    }
+    shadow copied = nodes.get(out)
+    copied.a = a
+    copied.b = b
+    copied.c = c
+    nodes.set(out, copied)
+    return out
+}
+
+// Clone one declaration/expression as a root: its sibling
+// chain is not part of the subtree.
+pulse mono_clone_root(nodes: mut_ref Vec<Node>, idx: int) -> int {
+    return mono_clone_node(nodes, idx, 0)
+}

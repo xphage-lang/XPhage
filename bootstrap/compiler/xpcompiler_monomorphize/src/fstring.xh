@@ -1,0 +1,216 @@
+// xpcompiler_monomorphize/fstring -- generic uses inside
+// f-string interpolations. Interpolations are source text
+// in the AST, parsed by codegen at emission, so a generic
+// call there (f"{identity(x)}") must be specialised here
+// and rendered back to source naming the specialization.
+// Interpolations without generic uses keep their original
+// text untouched.
+
+pulse mono_expr_has_generic(ctx: ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 || idx >= nodes.len() { return false }
+    atom node = nodes.get(idx)
+    if node.kind == ND_CALL && node.generics != "" { return true }
+    if node.kind == ND_SPAWN && node.text != "()" && node.text != "[]" {
+        atom base: str = mono_type_base(node.text)
+        if base != "" && mono_find_generic(ctx, base, 0) >= 0 { return true }
+        if mono_find_generic(ctx, node.text, 0) >= 0 { return true }
+        shadow i: int = 0
+        while i < ctx.subst_names.len() {
+            if mono_mentions_word(node.text, ctx.subst_names.get(i)) { return true }
+            i += 1
+        }
+    }
+    if node.kind == ND_IDENT {
+        if mono_find_generic(ctx, node.text, ND_PULSE) >= 0 && !mono_is_bound(ctx, node.text) {
+            return true
+        }
+        if mono_find_generic(ctx, node.text, ND_ENUM) >= 0 && !mono_is_bound(ctx, node.text) {
+            return true
+        }
+    }
+    if node.aux != "" {
+        shadow i: int = 0
+        while i < ctx.gen_names.len() {
+            if mono_mentions_word(node.aux, ctx.gen_names.get(i)) { return true }
+            i += 1
+        }
+        i = 0
+        while i < ctx.subst_names.len() {
+            if mono_mentions_word(node.aux, ctx.subst_names.get(i)) { return true }
+            i += 1
+        }
+    }
+    if mono_expr_has_generic(ctx, nodes, node.a) { return true }
+    if mono_expr_has_generic(ctx, nodes, node.b) { return true }
+    // `c` is a sibling chain here (call arguments, spawn
+    // fields); the else-block shape does not occur inside
+    // an interpolation expression.
+    if mono_expr_has_generic(ctx, nodes, node.c) { return true }
+    return false
+}
+
+// Render a rewritten interpolation expression back to
+// source. Fully parenthesised, so precedence is preserved
+// exactly; constructs with no expression rendering fail
+// loudly by name.
+pulse mono_render_expr(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 {
+        mono_fail(ctx, "generic expression in f-string interpolation")
+        return "0"
+    }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT || node.kind == ND_FLOAT || node.kind == ND_STR || node.kind == ND_BOOL || node.kind == ND_CHAR || node.kind == ND_IDENT {
+        return node.text
+    }
+    if node.kind == ND_BINARY {
+        return f"({mono_render_expr(ctx, nodes, node.a)} {node.text} {mono_render_expr(ctx, nodes, node.b)})"
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "?" {
+            return f"({mono_render_expr(ctx, nodes, node.a)}?)"
+        }
+        return f"({node.text}{mono_render_expr(ctx, nodes, node.a)})"
+    }
+    if node.kind == ND_FIELD {
+        return f"{mono_render_expr(ctx, nodes, node.a)}.{node.text}"
+    }
+    if node.kind == ND_INDEX {
+        return f"{mono_render_expr(ctx, nodes, node.a)}[{mono_render_expr(ctx, nodes, node.b)}]"
+    }
+    if node.kind == ND_CALL {
+        shadow out: str = f"{mono_render_expr(ctx, nodes, node.a)}("
+        shadow arg: int = node.b
+        shadow first: int = 1
+        while arg >= 0 {
+            if first == 0 { out = f"{out}, " }
+            first = 0
+            out = f"{out}{mono_render_expr(ctx, nodes, arg)}"
+            arg = nodes.get(arg).c
+        }
+        return f"{out})"
+    }
+    if node.kind == ND_SPAWN && (node.text == "()" || node.text == "[]") {
+        shadow open: str = "("
+        shadow close: str = ")"
+        if node.text == "[]" {
+            open = "["
+            close = "]"
+        }
+        shadow out: str = open
+        shadow elem: int = node.a
+        shadow first: int = 1
+        while elem >= 0 {
+            if first == 0 { out = f"{out}, " }
+            first = 0
+            out = f"{out}{mono_render_expr(ctx, nodes, elem)}"
+            elem = nodes.get(elem).c
+        }
+        return f"{out}{close}"
+    }
+    if node.kind == ND_SPAWN && node.text != "()" && node.text != "[]" {
+        shadow out: str = f"spawn {node.text} " + "{"
+        shadow field: int = node.a
+        shadow first: int = 1
+        while field >= 0 {
+            if first == 0 { out = f"{out}, " }
+            first = 0
+            out = f"{out} {nodes.get(field).text}: {mono_render_expr(ctx, nodes, nodes.get(field).a)}"
+            field = nodes.get(field).c
+        }
+        return f"{out} " + "}"
+    }
+    if node.kind == ND_CLOSURE && node.b >= 0 && nodes.get(node.b).kind != ND_BLOCK {
+        shadow out: str = "|"
+        shadow param: int = node.a
+        shadow first: int = 1
+        while param >= 0 {
+            if first == 0 { out = f"{out}, " }
+            first = 0
+            out = f"{out}{nodes.get(param).text}"
+            if nodes.get(param).aux != "" {
+                out = f"{out}: {nodes.get(param).aux}"
+            }
+            param = nodes.get(param).c
+        }
+        out = f"{out}|"
+        if node.aux != "" { out = f"{out} -> {node.aux}" }
+        return f"({out} {mono_render_expr(ctx, nodes, node.b)})"
+    }
+    mono_fail(ctx, f"generic {ast_kind_name(node.kind)} in f-string interpolation")
+    return "0"
+}
+
+// Whether an interpolation names a renamed local; such an
+// interpolation must render back with the emitted name.
+pulse mono_expr_has_renamed(ctx: ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 || idx >= nodes.len() { return false }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        atom renamed: str = mono_scope_renamed(ctx, node.text)
+        if renamed != "" && renamed != node.text { return true }
+    }
+    if mono_expr_has_renamed(ctx, nodes, node.a) { return true }
+    if mono_expr_has_renamed(ctx, nodes, node.b) { return true }
+    if mono_expr_has_renamed(ctx, nodes, node.c) { return true }
+    return false
+}
+
+// Rewrite one f-string literal node in place when any
+// interpolation uses a generic declaration, a type
+// parameter of the specialization being rewritten, or a
+// renamed local binding.
+pulse mono_rewrite_fstring(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    if !str_starts_with(node.text, "f\"") { return 0 }
+    atom inner: str = node.text.slice(2, node.text.len() - 1)
+    shadow out: str = "f\""
+    shadow i: int = 0
+    shadow lit_start: int = 0
+    while i < inner.len() {
+        if cast(inner.byte_at(i), int) == 123 {
+            shadow depth: int = 1
+            shadow j: int = i + 1
+            while j < inner.len() && depth > 0 {
+                if cast(inner.byte_at(j), int) == 123 { depth += 1 }
+                if cast(inner.byte_at(j), int) == 125 { depth -= 1 }
+                j += 1
+            }
+            if depth != 0 {
+                mono_fail(ctx, "f-string interpolation")
+                return 0
+            }
+            atom expr_src: str = inner.slice(i + 1, j - 1)
+            shadow toks: Vec<Token> = spawn Vec<Token> {}
+            shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+            lex(expr_src, toks, diags)
+            shadow parser: Parser = spawn Parser { pos: 0 }
+            atom expr_idx: int = p_parse_expr(parser, toks, nodes, diags, 0)
+            if diags.len() > 0 || expr_idx < 0 {
+                mono_fail(ctx, f"f-string interpolation {expr_src}")
+                return 0
+            }
+            if i > lit_start {
+                out = f"{out}{inner.slice(lit_start, i)}"
+            }
+            if mono_expr_has_generic(ctx, nodes, expr_idx) || mono_expr_has_renamed(ctx, nodes, expr_idx) {
+                mono_substitute_subtree(nodes, expr_idx, ctx.subst_names, ctx.subst_tys)
+                mono_rewrite_expr(ctx, nodes, expr_idx, "")
+                out = f"{out}" + "{" + mono_render_expr(ctx, nodes, expr_idx) + "}"
+            } else {
+                out = f"{out}" + "{" + expr_src + "}"
+            }
+            i = j
+            lit_start = j
+        } else {
+            i += 1
+        }
+    }
+    if lit_start < inner.len() {
+        out = f"{out}{inner.slice(lit_start, inner.len())}"
+    }
+    out = f"{out}\""
+    shadow updated = nodes.get(idx)
+    updated.text = out
+    nodes.set(idx, updated)
+    return 0
+}

@@ -231,7 +231,8 @@ pulse main() -> int {
     shadow gen_body: MirBody = spawn MirBody {}
     shadow gen_diags: Vec<Diag> = spawn Vec<Diag> {}
     atom generic_summary: CompileSummary = run_compiler("forge Box<T> { v: T } pulse main() -> int { return 0 }", gen_toks, gen_nodes, gen_hir, gen_body, gen_diags)
-    check("xil: generic forge fails loudly", str_contains(xil_emit_module(gen_nodes, generic_summary.module, gen_body).error, "generic forge"))
+    atom gen_xil: XilResult = xil_emit_module(gen_nodes, generic_summary.module, gen_body)
+    check("xil: unused generic forge emits nothing", gen_xil.error == "" && !str_contains(gen_xil.code, "struct Box"))
 
     // Codegen forge/enum/probe: struct + tagged union + arm
     // tests/bindings in the emitted C++.
@@ -247,8 +248,24 @@ pulse main() -> int {
     check("xil: spawn literal emitted", str_contains(fe_xil.code, "_xp_r.title ="))
     check("xil: enum tagged union emitted", str_contains(fe_xil.code, "enum class XpTag") && str_contains(fe_xil.code, "std::variant<long long, std::monostate>") && str_contains(fe_xil.code, "make_Found"))
     check("xil: variant construction emitted", str_contains(fe_xil.code, "Lookup::make_Found(42)") && str_contains(fe_xil.code, "Lookup::make_Missing()"))
-    check("xil: probe tag test + binding emitted", str_contains(fe_xil.code, ".xp_tag == Lookup::XpTag::Found") && str_contains(fe_xil.code, "v = std::get<0>("))
-    check("xil: multi-field payload binding emitted", str_contains(fe_xil.code, "std::tuple<long long, std::string>") && str_contains(fe_xil.code, "y = std::get<1>(std::get<0>("))
+    check("xil: probe tag test + binding emitted", str_contains(fe_xil.code, ".xp_tag == Lookup::XpTag::Found") && str_contains(fe_xil.code, "__xpmono") && str_contains(fe_xil.code, "= std::get<0>("))
+    check("xil: multi-field payload binding emitted", str_contains(fe_xil.code, "std::tuple<long long, std::string>") && str_contains(fe_xil.code, "= std::get<1>(std::get<0>("))
+
+    // Codegen generics: monomorphised specializations for
+    // generic forge/enum/pulse, demand-driven (the unused
+    // generic above emitted nothing), with probe bindings
+    // renamed per arm so reused names never collide.
+    shadow gm_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow gm_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow gm_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow gm_body: MirBody = spawn MirBody {}
+    shadow gm_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom gm_src: str = "forge Box<T> { v: T } enum Opt<T> { Some(T) None } pulse identity<T>(x: T) -> T { return x } pulse main() -> int { atom b = spawn Box<int> { v: 42 } atom n = identity(b.v) atom o: Opt<str> = Opt.Some(\"hi\") probe o { diverge Opt.Some(v) -> { beam v } diverge Opt.None -> { beam 0 } } beam n return 0 }"
+    atom gm_summary: CompileSummary = run_compiler(gm_src, gm_toks, gm_nodes, gm_hir, gm_body, gm_diags)
+    atom gm_xil: XilResult = xil_emit_module(gm_nodes, gm_summary.module, gm_body)
+    check("xil: generic forge specialization emitted", gm_xil.error == "" && str_contains(gm_xil.code, "struct Box__int"))
+    check("xil: generic pulse specialization emitted", str_contains(gm_xil.code, "identity__int"))
+    check("xil: generic enum specialization emitted", str_contains(gm_xil.code, "struct Opt__str") && str_contains(gm_xil.code, "Opt__str::XpTag::Some"))
 
     // Codegen Vec<T>: container type, methods with the panic
     // contract, index assignment, for-in temps, f-string
@@ -281,7 +298,7 @@ pulse main() -> int {
     check("xil: map container emitted", map_xil.error == "" && str_contains(map_xil.code, "xp_map<std::string, long long> m"))
     check("xil: set container emitted", str_contains(map_xil.code, "xp_set<long long> s") && str_contains(map_xil.code, "_xp_m.xp_insert(3)"))
     check("xil: map get panic contract emitted", str_contains(map_xil.code, "Map.get: key not present") && str_contains(map_xil.code, "std::exit(101)"))
-    check("xil: map set/get_or emitted", str_contains(map_xil.code, "_xp_m.xp_at(_xp_k) = _xp_pv") && str_contains(map_xil.code, "xp_find(kz)"))
+    check("xil: map set/get_or emitted", str_contains(map_xil.code, "_xp_m.xp_at(_xp_k) = _xp_pv") && str_contains(map_xil.code, "xp_find(kz__xpmono"))
     check("xil: map keys snapshot emitted", str_contains(map_xil.code, "for (const auto& _xp_p : _xp_m.xp_entries()) _xp_vs.push_back(_xp_p.first)"))
     check("xil: set to_vec emitted", str_contains(map_xil.code, "return _xp_m.xp_entries()"))
     shadow fk_toks: Vec<Token> = spawn Vec<Token> {}
@@ -313,10 +330,10 @@ pulse main() -> int {
     atom cl_summary: CompileSummary = run_compiler(cl_src, cl_toks, cl_nodes, cl_hir, cl_body, cl_diags)
     atom cl_xil: XilResult = xil_emit_module(cl_nodes, cl_summary.module, cl_body)
     check("xil: closure type emitted", cl_xil.error == "" && str_contains(cl_xil.code, "std::function<long long(long long)>"))
-    check("xil: closure snapshot env emitted", str_contains(cl_xil.code, "std::make_shared<std::tuple<long long>>(c)") && str_contains(cl_xil.code, "std::get<0>(*_xp_env) += 1"))
+    check("xil: closure snapshot env emitted", str_contains(cl_xil.code, "std::make_shared<std::tuple<long long>>(c__xpmono") && str_contains(cl_xil.code, "std::get<0>(*_xp_env) += 1"))
     check("xil: empty closure panic contract emitted", str_contains(cl_xil.code, "called an empty closure (it was never assigned a value)"))
     check("xil: named pulse value emitted", str_contains(cl_xil.code, "(&::double_it)"))
-    check("xil: untyped closure parameter from expected type", str_contains(cl_xil.code, "(long long x) -> long long"))
+    check("xil: untyped closure parameter from expected type", str_contains(cl_xil.code, "(long long x__xpmono"))
     shadow mk_toks: Vec<Token> = spawn Vec<Token> {}
     shadow mk_nodes: Vec<Node> = spawn Vec<Node> {}
     shadow mk_hir: Vec<HirNode> = spawn Vec<HirNode> {}
@@ -330,7 +347,7 @@ pulse main() -> int {
     shadow ut_body: MirBody = spawn MirBody {}
     shadow ut_diags: Vec<Diag> = spawn Vec<Diag> {}
     atom ut_summary: CompileSummary = run_compiler("pulse main() -> int { atom f = |x| x + 1 return f(1) }", ut_toks, ut_nodes, ut_hir, ut_body, ut_diags)
-    check("xil: untyped closure parameter fails loudly", str_contains(xil_emit_module(ut_nodes, ut_summary.module, ut_body).error, "closure parameter x without a type"))
+    check("xil: untyped closure parameter fails loudly", str_contains(xil_emit_module(ut_nodes, ut_summary.module, ut_body).error, "closure parameter x__xpmono"))
 
     // Incremental cache: key depends on source+path+links,
     // records round-trip, stale keys never replay.

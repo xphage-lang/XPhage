@@ -591,9 +591,24 @@ pulse p_parse_diverge(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
         } else { if p_at(p, toks, "break") || p_at(p, toks, "continue") {
             atom kw2 = p_bump(p, toks)
             ast_set_a(nodes, node, ast_new(nodes, ND_EXPR_STMT, kw2.text, kw2.lo, kw2.hi))
+        } else { if p_at(p, toks, "beam") {
+            atom kw2 = p_bump(p, toks)
+            atom beam_stmt: int = ast_new(nodes, ND_EXPR_STMT, "beam", kw2.lo, kw2.hi)
+            ast_set_a(nodes, beam_stmt, p_parse_expr(p, toks, nodes, diags, 1))
+            ast_set_a(nodes, node, beam_stmt)
         } else {
-            ast_set_a(nodes, node, p_parse_expr(p, toks, nodes, diags, 1))
-        } }
+            atom expr: int = p_parse_expr(p, toks, nodes, diags, 1)
+            atom next = p_peek(p, toks)
+            if next.text == "=" || next.text == "+=" || next.text == "-=" || next.text == "*=" || next.text == "/=" || next.text == "%=" || next.text == "|=" || next.text == "&=" {
+                p_bump(p, toks)
+                atom assign: int = ast_new(nodes, ND_ASSIGN, next.text, next.lo, next.hi)
+                ast_set_a(nodes, assign, expr)
+                ast_set_b(nodes, assign, p_parse_expr(p, toks, nodes, diags, 1))
+                ast_set_a(nodes, node, assign)
+            } else {
+                ast_set_a(nodes, node, expr)
+            }
+        } } }
         p_eat(p, toks, ",")
     }
     return node

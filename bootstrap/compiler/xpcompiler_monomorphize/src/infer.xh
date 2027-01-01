@@ -1,0 +1,509 @@
+// xpcompiler_monomorphize/infer -- concrete type inference
+// for instantiation: the type of an expression in bracket
+// form, and binding a generic pulse's / enum's type
+// parameters from explicit arguments, the expected type
+// and the argument types, in that order. This mirrors how
+// stage 0's monomorphize pass re-infers call sites (the
+// front end has already checked the program; this pass
+// only needs the concrete arguments each use selects).
+//
+// A closure argument binds parameters through its own
+// signature: annotated parameter/return types first, then
+// the expected pattern's parameter types, then the body
+// return type -- so map2(v, |x| f"n={x}") binds the result
+// parameter from the closure body exactly as stage 0 does.
+
+pulse mono_find_type_bracket(ctx: ref MonoCtx, bracket: str) -> int {
+    shadow i: int = 0
+    while i < ctx.type_brackets.len() {
+        if ctx.type_brackets.get(i) == bracket { return i }
+        i += 1
+    }
+    return -1
+}
+
+pulse mono_is_enum_name(ctx: ref MonoCtx, name: str) -> bool {
+    if mono_find_generic(ctx, name, ND_ENUM) >= 0 { return true }
+    atom found: int = mono_find_type_bracket(ctx, name)
+    return found >= 0 && ctx.type_kinds.get(found) == ND_ENUM
+}
+
+pulse mono_is_literal_kind(kind: int) -> bool {
+    return kind == ND_INT || kind == ND_FLOAT || kind == ND_STR || kind == ND_BOOL || kind == ND_CHAR
+}
+
+// Return type of a closure block body ("" if no return).
+pulse mono_block_ret_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_RETURN {
+        if node.a < 0 { return "void" }
+        return mono_expr_type(ctx, nodes, node.a, "")
+    }
+    if node.kind == ND_BLOCK {
+        atom mark: int = ctx.scope_names.len()
+        shadow stmt: int = node.a
+        shadow found: str = ""
+        while stmt >= 0 && found == "" {
+            atom snode = nodes.get(stmt)
+            if snode.kind == ND_ATOM || snode.kind == ND_SHADOW {
+                shadow ty: str = snode.aux
+                if ty == "" && snode.a >= 0 {
+                    ty = mono_expr_type(ctx, nodes, snode.a, "")
+                }
+                mono_scope_push(ctx, snode.text, mono_canon_type(ty), snode.text)
+            } else {
+                found = mono_block_ret_type(ctx, nodes, stmt)
+            }
+            stmt = snode.c
+        }
+        mono_scope_truncate(ctx, mark)
+        return found
+    }
+    if node.kind == ND_IF {
+        atom then_ret: str = mono_block_ret_type(ctx, nodes, node.b)
+        if then_ret != "" { return then_ret }
+        if node.b >= 0 { return mono_block_ret_type(ctx, nodes, nodes.get(node.b).c) }
+        return ""
+    }
+    if node.kind == ND_WHILE || node.kind == ND_FOR {
+        return mono_block_ret_type(ctx, nodes, node.b)
+    }
+    if node.kind == ND_PROBE {
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom found: str = mono_block_ret_type(ctx, nodes, nodes.get(arm).a)
+            if found != "" { return found }
+            arm = nodes.get(arm).c
+        }
+        return ""
+    }
+    return ""
+}
+
+// Closure type of a lambda literal in bracket form.
+// Unannotated parameters read from the expected type, else
+// "?" (no information); the return reads from annotation,
+// else the body, else the expected type.
+pulse mono_closure_type_of(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    shadow expected_params: Vec<str> = spawn Vec<str> {}
+    if mono_is_closure_type(expected) {
+        expected_params = mono_closure_params(expected)
+    }
+    shadow param_names: Vec<str> = spawn Vec<str> {}
+    shadow param_tys: Vec<str> = spawn Vec<str> {}
+    shadow param: int = node.a
+    shadow i: int = 0
+    while param >= 0 {
+        param_names.push(nodes.get(param).text)
+        shadow ty: str = nodes.get(param).aux
+        if ty == "" && i < expected_params.len() { ty = expected_params.get(i) }
+        if ty == "" { ty = "?" }
+        param_tys.push(mono_canon_type(ty))
+        param = nodes.get(param).c
+        i += 1
+    }
+    shadow ret: str = node.aux
+    if ret == "" {
+        atom mark: int = ctx.scope_names.len()
+        i = 0
+        while i < param_names.len() {
+            mono_scope_push(ctx, param_names.get(i), param_tys.get(i), param_names.get(i))
+            i += 1
+        }
+        if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+            ret = mono_block_ret_type(ctx, nodes, node.b)
+            if ret == "" { ret = "void" }
+        } else {
+            ret = mono_expr_type(ctx, nodes, node.b, "")
+        }
+        mono_scope_truncate(ctx, mark)
+    }
+    if ret == "" && mono_is_closure_type(expected) {
+        ret = mono_closure_ret(expected)
+    }
+    if ret == "" { ret = "void" }
+    return mono_closure_type_text(param_tys, ret)
+}
+
+// Builtin container/str method result type ("" if the
+// method is not a builtin one this pass types).
+pulse mono_builtin_method_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    if node.a < 0 || nodes.get(node.a).kind != ND_FIELD { return "" }
+    atom callee = nodes.get(node.a)
+    if callee.a < 0 { return "" }
+    atom recv_ty: str = mono_bare_type(mono_expr_type(ctx, nodes, callee.a, ""))
+    atom method: str = callee.text
+    if mono_type_base(recv_ty) == "Vec" {
+        atom args: Vec<str> = mono_type_args(recv_ty)
+        if args.len() != 1 { return "" }
+        if method == "get" || method == "at" || method == "set" || method == "pop" || method == "first" || method == "last" || method == "remove_at" {
+            return args.get(0)
+        }
+        if method == "len" || method == "size" { return "int" }
+        if method == "is_empty" { return "bool" }
+        if method == "push" || method == "clear" || method == "reserve" { return "void" }
+        return ""
+    }
+    if mono_type_base(recv_ty) == "Map" {
+        atom args: Vec<str> = mono_type_args(recv_ty)
+        if args.len() != 2 { return "" }
+        if method == "get" || method == "get_or" || method == "set" { return args.get(1) }
+        if method == "has" || method == "is_empty" { return "bool" }
+        if method == "len" || method == "size" || method == "remove" { return "int" }
+        if method == "clear" { return "void" }
+        if method == "keys" { return f"Vec<{args.get(0)}>" }
+        if method == "values" { return f"Vec<{args.get(1)}>" }
+        return ""
+    }
+    if mono_type_base(recv_ty) == "Set" {
+        atom args: Vec<str> = mono_type_args(recv_ty)
+        if args.len() != 1 { return "" }
+        if method == "add" || method == "has" || method == "is_empty" { return "bool" }
+        if method == "len" || method == "size" || method == "remove" { return "int" }
+        if method == "clear" { return "void" }
+        if method == "to_vec" { return f"Vec<{args.get(0)}>" }
+        return ""
+    }
+    if recv_ty == "str" {
+        if method == "len" || method == "size" { return "int" }
+        if method == "is_empty" || method == "contains" || method == "starts_with" || method == "ends_with" {
+            return "bool"
+        }
+        if method == "slice" || method == "trim" || method == "upper" || method == "lower" || method == "char_at" {
+            return "str"
+        }
+        if method == "split" { return "Vec<str>" }
+        if method == "byte_at" { return "u8" }
+        return ""
+    }
+    return ""
+}
+
+// Concrete bracket type of an expression ("" if this pass
+// cannot determine it; the caller then relies on other
+// arguments or fails loudly at rewrite).
+pulse mono_expr_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    if idx < 0 { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT { return "int" }
+    if node.kind == ND_FLOAT { return "float" }
+    if node.kind == ND_STR { return "str" }
+    if node.kind == ND_BOOL { return "bool" }
+    if node.kind == ND_CHAR { return "char" }
+    if node.kind == ND_IDENT {
+        atom scoped: str = mono_scope_type(ctx, node.text)
+        if scoped != "" { return mono_bracket_type(ctx, scoped) }
+        if mono_is_bound(ctx, node.text) { return "" }
+        atom pulse_idx: int = mono_find_pulse(ctx, node.text)
+        if pulse_idx >= 0 {
+            atom params: Vec<str> = mono_split_newline(ctx.pulse_params.get(pulse_idx))
+            return mono_closure_type_text(params, ctx.pulse_rets.get(pulse_idx))
+        }
+        return ""
+    }
+    if node.kind == ND_CLOSURE {
+        return mono_closure_type_of(ctx, nodes, idx, expected)
+    }
+    if node.kind == ND_BINARY {
+        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "&&" || node.text == "||" {
+            return "bool"
+        }
+        if node.text == ".." || node.text == "..=" { return "Vec<int>" }
+        atom left: str = mono_expr_type(ctx, nodes, node.a, "")
+        atom right: str = mono_expr_type(ctx, nodes, node.b, "")
+        if node.text == "+" && (left == "str" || right == "str") { return "str" }
+        if left == "float" || right == "float" { return "float" }
+        if mono_is_numeric_type(left) { return left }
+        if mono_is_numeric_type(right) { return right }
+        if left != "" && left != "?" { return left }
+        return right
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "!" { return "bool" }
+        atom operand: str = mono_expr_type(ctx, nodes, node.a, "")
+        if node.text == "?" {
+            atom bare: str = mono_bracket_type(ctx, mono_bare_type(operand))
+            atom base: str = mono_type_base(bare)
+            if base == "Option" || base == "Result" {
+                atom args: Vec<str> = mono_type_args(bare)
+                if args.len() >= 1 { return args.get(0) }
+            }
+            return ""
+        }
+        return operand
+    }
+    if node.kind == ND_SPAWN {
+        if node.text == "()" {
+            shadow elems: Vec<str> = spawn Vec<str> {}
+            shadow elem: int = node.a
+            while elem >= 0 {
+                elems.push(mono_expr_type(ctx, nodes, elem, ""))
+                elem = nodes.get(elem).c
+            }
+            shadow out: str = "("
+            shadow i: int = 0
+            while i < elems.len() {
+                if i > 0 { out = f"{out}," }
+                out = f"{out}{elems.get(i)}"
+                i += 1
+            }
+            return f"{out})"
+        }
+        if node.text == "[]" {
+            if node.a >= 0 {
+                atom elem_ty: str = mono_expr_type(ctx, nodes, node.a, "")
+                return f"Vec<{elem_ty}>"
+            }
+            return "Vec<int>"
+        }
+        return mono_bracket_type(ctx, mono_canon_type(node.text))
+    }
+    if node.kind == ND_FIELD && node.a >= 0 {
+        atom base = nodes.get(node.a)
+        if base.kind == ND_IDENT && mono_is_enum_name(ctx, base.text) && !mono_is_bound(ctx, base.text) {
+            atom gen: int = mono_find_generic(ctx, base.text, ND_ENUM)
+            if gen >= 0 {
+                atom inferred: MonoInfer = mono_infer_enum(ctx, nodes, idx, gen, node.text, expected)
+                if inferred.ok == 1 { return inferred.ret }
+                return ""
+            }
+            return base.text
+        }
+        atom base_ty: str = mono_bare_type(mono_expr_type(ctx, nodes, node.a, ""))
+        atom elems: Vec<str> = mono_tuple_elems(base_ty)
+        if elems.len() > 0 {
+            // Tuple field .0/.1/...: the field text is digits.
+            shadow index: int = 0
+            shadow i: int = 0
+            shadow numeric: int = 1
+            while i < node.text.len() {
+                atom b: int = cast(node.text.byte_at(i), int)
+                if b < 48 || b > 57 { numeric = 0 }
+                index = index * 10 + (b - 48)
+                i += 1
+            }
+            if numeric == 1 && index < elems.len() { return elems.get(index) }
+            return ""
+        }
+        return mono_field_type(ctx, base_ty, node.text)
+    }
+    if node.kind == ND_INDEX && node.a >= 0 {
+        atom base_ty: str = mono_bare_type(mono_expr_type(ctx, nodes, node.a, ""))
+        if mono_type_base(base_ty) == "Vec" {
+            atom args: Vec<str> = mono_type_args(base_ty)
+            if args.len() == 1 { return args.get(0) }
+        }
+        return ""
+    }
+    if node.kind == ND_CALL && node.a >= 0 {
+        atom callee = nodes.get(node.a)
+        if callee.kind == ND_FIELD && callee.a >= 0 && nodes.get(callee.a).kind == ND_IDENT && mono_is_enum_name(ctx, nodes.get(callee.a).text) && !mono_is_bound(ctx, nodes.get(callee.a).text) {
+            atom enum_name: str = nodes.get(callee.a).text
+            atom gen: int = mono_find_generic(ctx, enum_name, ND_ENUM)
+            if gen >= 0 {
+                atom inferred: MonoInfer = mono_infer_enum(ctx, nodes, idx, gen, callee.text, expected)
+                if inferred.ok == 1 { return inferred.ret }
+                return ""
+            }
+            return enum_name
+        }
+        if callee.kind == ND_IDENT && !mono_is_bound(ctx, callee.text) {
+            atom gen: int = mono_find_generic(ctx, callee.text, ND_PULSE)
+            if gen >= 0 {
+                atom inferred: MonoInfer = mono_infer_generic_call(ctx, nodes, idx, gen, expected)
+                if inferred.ok == 1 { return inferred.ret }
+                return ""
+            }
+            atom pulse_idx: int = mono_find_pulse(ctx, callee.text)
+            if pulse_idx >= 0 { return ctx.pulse_rets.get(pulse_idx) }
+        }
+        atom builtin: str = mono_builtin_method_type(ctx, nodes, idx)
+        if builtin != "" { return builtin }
+        atom callee_ty: str = mono_expr_type(ctx, nodes, node.a, "")
+        if mono_is_closure_type(callee_ty) {
+            return mono_closure_ret(callee_ty)
+        }
+        return ""
+    }
+    return ""
+}
+
+// Bind a generic pulse's parameters for one call site.
+pulse mono_infer_generic_call(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, gen: int, expected: str) -> MonoInfer {
+    shadow result: MonoInfer = spawn MonoInfer {}
+    atom node = nodes.get(idx)
+    atom template: int = ctx.gen_nodes.get(gen)
+    atom params: Vec<str> = mono_generic_params_of(ctx, gen)
+    shadow subst_names: Vec<str> = spawn Vec<str> {}
+    shadow subst_tys: Vec<str> = spawn Vec<str> {}
+    if node.generics != "" {
+        atom given: Vec<str> = mono_explicit_args(node.generics)
+        if given.len() != params.len() { return result }
+        shadow i: int = 0
+        while i < given.len() {
+            if !mono_subst_set(subst_names, subst_tys, params.get(i), mono_bracket_type(ctx, given.get(i))) {
+                return result
+            }
+            i += 1
+        }
+    }
+    shadow ret_pattern: str = nodes.get(template).aux
+    if ret_pattern == "" { ret_pattern = "void" }
+    if expected != "" && expected != "void" && ret_pattern != "void" {
+        if !mono_unify(ctx, ret_pattern, expected, params, subst_names, subst_tys) {
+            return result
+        }
+    }
+    // Parameter patterns in declaration order.
+    shadow patterns: Vec<str> = spawn Vec<str> {}
+    shadow param: int = nodes.get(template).a
+    while param >= 0 {
+        shadow ty: str = nodes.get(param).aux
+        if ty == "" { ty = "int" }
+        patterns.push(ty)
+        param = nodes.get(param).c
+    }
+    shadow args: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = node.b
+    while arg >= 0 {
+        args.push(arg)
+        arg = nodes.get(arg).c
+    }
+    // Two passes: a later argument may bind a parameter an
+    // earlier closure argument needs as its expected type.
+    shadow pass: int = 0
+    while pass < 2 {
+        shadow i: int = 0
+        while i < patterns.len() && i < args.len() {
+            atom pattern: str = patterns.get(i)
+            if mono_mentions_any(pattern, params) {
+                // A hint still naming an unbound parameter is
+                // no information for the argument, and its
+                // names could collide with the argument's own
+                // generic declaration (wrap(wrap(x))).
+                shadow hint: str = mono_substitute_type(pattern, subst_names, subst_tys)
+                if !mono_pattern_bound(pattern, params, subst_names) { hint = "" }
+                atom arg_ty: str = mono_expr_type(ctx, nodes, args.get(i), hint)
+                if arg_ty != "" && arg_ty != "?" {
+                    shadow abstract: int = 0
+                    shadow pi: int = 0
+                    while pi < params.len() {
+                        if mono_mentions_word(arg_ty, params.get(pi)) && mono_subst_get(subst_names, subst_tys, params.get(pi)) == "" {
+                            abstract = 1
+                        }
+                        pi += 1
+                    }
+                    if abstract == 0 {
+                        if !mono_unify(ctx, pattern, arg_ty, params, subst_names, subst_tys) {
+                            if !mono_pattern_bound(pattern, params, subst_names) && !mono_is_literal_kind(nodes.get(args.get(i)).kind) {
+                                return result
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        pass += 1
+    }
+    shadow i: int = 0
+    while i < params.len() {
+        if mono_subst_get(subst_names, subst_tys, params.get(i)) == "" {
+            return result
+        }
+        i += 1
+    }
+    result.ok = 1
+    result.names = subst_names
+    result.tys = subst_tys
+    result.ret = mono_substitute_type(ret_pattern, subst_names, subst_tys)
+    return result
+}
+
+// Bind a generic enum's parameters for one variant
+// construction (payload call or unit variant field).
+pulse mono_infer_enum(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, gen: int, variant: str, expected: str) -> MonoInfer {
+    shadow result: MonoInfer = spawn MonoInfer {}
+    atom node = nodes.get(idx)
+    atom template: int = ctx.gen_nodes.get(gen)
+    atom params: Vec<str> = mono_generic_params_of(ctx, gen)
+    shadow subst_names: Vec<str> = spawn Vec<str> {}
+    shadow subst_tys: Vec<str> = spawn Vec<str> {}
+    atom enum_name: str = ctx.gen_names.get(gen)
+    if expected != "" && expected != "void" {
+        shadow pattern: str = f"{enum_name}<"
+        shadow i: int = 0
+        while i < params.len() {
+            if i > 0 { pattern = f"{pattern}," }
+            pattern = f"{pattern}{params.get(i)}"
+            i += 1
+        }
+        pattern = f"{pattern}>"
+        if !mono_unify(ctx, pattern, expected, params, subst_names, subst_tys) {
+            return result
+        }
+    }
+    // Payload patterns of the constructed variant.
+    shadow payload: Vec<str> = spawn Vec<str> {}
+    shadow item: int = nodes.get(template).a
+    shadow found: int = 0
+    while item >= 0 {
+        if nodes.get(item).text == variant {
+            payload = mono_split_top(nodes.get(item).aux)
+            found = 1
+        }
+        item = nodes.get(item).c
+    }
+    if found == 0 { return result }
+    if node.kind == ND_CALL {
+        shadow args: Vec<int> = spawn Vec<int> {}
+        shadow arg: int = node.b
+        while arg >= 0 {
+            args.push(arg)
+            arg = nodes.get(arg).c
+        }
+        shadow pass: int = 0
+        while pass < 2 {
+            shadow i: int = 0
+            while i < payload.len() && i < args.len() {
+                atom pattern: str = payload.get(i)
+                if mono_mentions_any(pattern, params) {
+                    shadow hint: str = mono_substitute_type(pattern, subst_names, subst_tys)
+                    if !mono_pattern_bound(pattern, params, subst_names) { hint = "" }
+                    atom arg_ty: str = mono_expr_type(ctx, nodes, args.get(i), hint)
+                    if arg_ty != "" && arg_ty != "?" {
+                        if !mono_unify(ctx, pattern, arg_ty, params, subst_names, subst_tys) {
+                            if !mono_pattern_bound(pattern, params, subst_names) && !mono_is_literal_kind(nodes.get(args.get(i)).kind) {
+                                return result
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+            pass += 1
+        }
+    }
+    shadow i: int = 0
+    while i < params.len() {
+        if mono_subst_get(subst_names, subst_tys, params.get(i)) == "" {
+            return result
+        }
+        i += 1
+    }
+    shadow ret: str = f"{enum_name}<"
+    i = 0
+    while i < params.len() {
+        if i > 0 { ret = f"{ret}," }
+        ret = f"{ret}{mono_subst_get(subst_names, subst_tys, params.get(i))}"
+        i += 1
+    }
+    result.ok = 1
+    result.names = subst_names
+    result.tys = subst_tys
+    result.ret = f"{ret}>"
+    return result
+}
