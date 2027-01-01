@@ -375,8 +375,7 @@ ZoneAnalysis analyze_zones(const Program& prog) {
               }), out.issues.end());
 
     // ── Unsafe-surface report ────────────────────────────────
-    std::string r = "XPhage unsafe-surface report (Lysogen Phase 4+6, "
-                    "Tri-Modular Trust Zone)\n";
+    std::string r = "XPhage unsafe-surface report (Tri-Modular Trust Zone)\n";
     int tot_surface = 0, tot_restricted_surface = 0;
     for (auto& [path, st] : files) {
         if (st.zone == Zone::Unknown) continue;

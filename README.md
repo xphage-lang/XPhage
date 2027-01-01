@@ -602,7 +602,7 @@ xforge current         # print the global default version
 **Verify:**
 
 ```bash
-xphage --version   # XPhage Language v0.3.4
+xphage --version   # xphage 0.3.4
 xpm version        # xpm 0.1.7
 ```
 

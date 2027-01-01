@@ -46,6 +46,7 @@ $IsArm = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or
 $Triple = if ($IsArm) { "aarch64-pc-windows-gnullvm" }
           else        { "x86_64-pc-windows-gnu" }
 
+Info "default host triple is $Triple"
 $Tmp = Join-Path $env:TEMP "xphage-install-$PID"
 New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
 
@@ -79,7 +80,7 @@ try {
         }
         $Asset = "xphage-$Version-$Triple.zip"
         $Base = "https://github.com/$Repo/releases/download/v$Version"
-        Info "downloading $Asset"
+        Info "downloading xphage $Version ($Triple)"
         Invoke-WebRequest -Uri "$Base/$Asset" -OutFile (Join-Path $Tmp $Asset)
         Invoke-WebRequest -Uri "$Base/SHA256SUMS" -OutFile (Join-Path $Tmp "SHA256SUMS")
         $line = Get-Content (Join-Path $Tmp "SHA256SUMS") |
@@ -93,7 +94,7 @@ try {
     }
 
     if (-not $Version) { Die "could not determine version (pass -Version)" }
-    Info "installing xphage $Version ($Triple) into $XforgeHome"
+    Info "installing xphage $Version"
 
     $Extract = Join-Path $Tmp "extract"
     Expand-Archive -Path $Archive -DestinationPath $Extract
@@ -157,21 +158,31 @@ try {
     $currentFile = Join-Path $XforgeHome "current"
     if (-not $NoDefault -or -not (Test-Path $currentFile)) {
         Set-Content -Encoding ascii $currentFile $Version
-        Info "default toolchain set to $Version"
+        Info "default toolchain set to '$Version'"
     }
 
     & (Join-Path $Tc "bin\xphage.exe") --version | Out-Null
     if ($LASTEXITCODE -ne 0) { Die "installed binary does not run" }
 
-    Info "xphage $Version installed (backends: $Backends)"
     Write-Host ""
-    Write-Host "Add the shim directory to your PATH:"
-    Write-Host "  $XforgeHome\bin"
+    Write-Host "  $Version installed - xphage $Version ($Triple)"
+    Write-Host "  backends: $Backends"
     Write-Host ""
-    Write-Host "Then:  xphage --version"
-    Write-Host "Note:  compiling programs also needs MSYS2 g++ on PATH"
-    Write-Host "       for the final link (not yet verified on Windows)"
-    Write-Host "       - see RELEASING.md."
+    Write-Host "XPhage is installed now. Great!"
+    Write-Host ""
+    if (($env:PATH -split ';') -contains "$XforgeHome\bin") {
+        Write-Host "To get started, verify the installation:"
+    } else {
+        Write-Host "To get started, add XPhage's bin directory to your PATH:"
+        Write-Host "  $XforgeHome\bin"
+        Write-Host ""
+        Write-Host "Then verify the installation:"
+    }
+    Write-Host "  xphage --version"
+    Write-Host ""
+    Write-Host "Note: compiling programs also needs MSYS2 g++ on PATH"
+    Write-Host "      for the final link (not yet verified on Windows)"
+    Write-Host "      - see RELEASING.md."
 }
 finally {
     Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue

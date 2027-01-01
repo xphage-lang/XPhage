@@ -90,6 +90,7 @@ download() {  # url dest
 }
 
 TRIPLE=$(detect_triple)
+info "default host triple is $TRIPLE"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/xphage-install.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
@@ -128,7 +129,7 @@ else
     fi
     ASSET="xphage-$VERSION-$TRIPLE.tar.gz"
     BASE="https://github.com/$REPO/releases/download/v$VERSION"
-    info "downloading $ASSET"
+    info "downloading xphage $VERSION ($TRIPLE)"
     download "$BASE/$ASSET" "$TMP/$ASSET" \
         || die "download failed: $BASE/$ASSET (is v$VERSION released for $TRIPLE?)"
     download "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" \
@@ -142,7 +143,7 @@ else
 fi
 
 [ -n "$VERSION" ] || die "could not determine version (pass it explicitly)"
-info "installing xphage $VERSION ($TRIPLE) into $XFORGE_HOME"
+info "installing xphage $VERSION"
 
 mkdir -p "$TMP/extract"
 # --no-same-owner: archives built on CI (root) must extract
@@ -210,7 +211,7 @@ fi
 
 if [ "$SET_DEFAULT" = 1 ] || [ ! -f "$XFORGE_HOME/current" ]; then
     printf '%s\n' "$VERSION" > "$XFORGE_HOME/current"
-    info "default toolchain set to $VERSION"
+    info "default toolchain set to '$VERSION'"
 fi
 
 # Verify the installed binary runs. Show the real error (e.g.
@@ -221,11 +222,24 @@ if ! ver_out=$("$TC/bin/xphage" --version 2>&1); then
     die "installed binary does not run: $TC/bin/xphage"
 fi
 
-info "xphage $VERSION installed (backends: $BACKENDS)"
 echo ""
-echo "Add the shim directory to your PATH:"
-echo "  export PATH=\"$XFORGE_HOME/bin:\$PATH\""
+echo "  $VERSION installed - xphage $VERSION ($TRIPLE)"
+echo "  backends: $BACKENDS"
 echo ""
-echo "Then:  xphage --version"
-echo "Note:  compiling programs also needs a system C++ compiler"
-echo "       (g++/clang++) for the final link — see RELEASING.md."
+echo "XPhage is installed now. Great!"
+echo ""
+case ":$PATH:" in
+    *":$XFORGE_HOME/bin:"*)
+        echo "To get started, verify the installation:"
+        ;;
+    *)
+        echo "To get started, add XPhage's bin directory to your PATH:"
+        echo "  export PATH=\"$XFORGE_HOME/bin:\$PATH\""
+        echo ""
+        echo "Then verify the installation:"
+        ;;
+esac
+echo "  xphage --version"
+echo ""
+echo "Note: compiling programs also needs a system C++ compiler"
+echo "      (g++/clang++) for the final link — see RELEASING.md."

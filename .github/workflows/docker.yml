@@ -119,8 +119,8 @@ jobs:
           out="$(docker run --rm xphage:verify --version)"
           echo "$out"
           case "$out" in
-            *"v${{ steps.final.outputs.version }}"*) ;;
-            *) echo "::error::--version output does not contain v${{ steps.final.outputs.version }}"; exit 1 ;;
+            "xphage ${{ steps.final.outputs.version }}") ;;
+            *) echo "::error::--version output is not 'xphage ${{ steps.final.outputs.version }}'"; exit 1 ;;
           esac
           mkdir -p /tmp/xphage-smoke
           printf '%s\n' 'pulse main() {' '    beam 6 * 7' '}' > /tmp/xphage-smoke/main.xp

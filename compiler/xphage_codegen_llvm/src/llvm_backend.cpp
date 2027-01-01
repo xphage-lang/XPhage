@@ -237,7 +237,7 @@ LLVMResult compile_ir(const xphage::ir::IRModule& mod,
                        const std::string& output_obj,
                        const LLVMConfig& cfg) {
     LLVMResult r;
-    r.error = "compile_ir: use compile_ast for Phase 4. LLVM IR module path in Phase 5.";
+    r.error = "compile_ir: the LLVM backend compiles from the AST; use compile_ast instead.";
     return r;
 }
 

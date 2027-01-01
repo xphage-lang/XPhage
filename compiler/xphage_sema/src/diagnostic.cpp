@@ -633,7 +633,7 @@ const Explanation kExplanations[] = {
      "it there. `xphage --allocation-report` shows how every\n"
      "aggregate binding was classified."},
     {"XP3010", "FFI capability outside the Engine zone",
-     "Tri-modular files are trust zones (Lysogen Phase 4). The\n"
+     "Tri-modular files are trust zones. The\n"
      "Logic (.xh) and UI (.xui) zones may not declare or call\n"
      "`extern` pulses: foreign code cannot be checked by the\n"
      "compiler, so it lives in the Engine zone (.xp0), behind a\n"
@@ -683,7 +683,7 @@ const Explanation kExplanations[] = {
      "A child task runs concurrently with its parent. Reading or\n"
      "writing a mutable global or `flux` from the child races\n"
      "with any parent access: two threads, one write, no\n"
-     "synchronization ordering (Lysogen Phase 6). Snapshot\n"
+     "synchronization ordering. Snapshot\n"
      "captures copy values into the child and are safe;\n"
      "immutable globals and consts may be read freely. Share\n"
      "changing state through a channel, atomic, mutex or\n"
@@ -699,7 +699,7 @@ const Explanation kExplanations[] = {
      "pointer capture has the same problem with no ownership\n"
      "at all. Bind a snapshot copy with `atom` first, share\n"
      "immutable data, or communicate through a channel, atomic,\n"
-     "mutex or generational handle (Lysogen Phase 6)."},
+     "mutex or generational handle."},
     {"XP3017", "FFI contract malformed or provably violated",
      "An extern pulse may declare its boundary:\n"
      "  contract { nonnull(p) length(p, n) owner(caller)\n"
@@ -715,7 +715,7 @@ const Explanation kExplanations[] = {
      "An extern pulse crossing a raw pointer or callback with\n"
      "no `contract { ... }` clause leaves nullability, length,\n"
      "ownership, freeing, thread-safety and callback lifetime\n"
-     "undeclared (Lysogen Phase 6). This is a warning so\n"
+     "undeclared. This is a warning so\n"
      "existing bindings keep building; declare the contract\n"
      "and wrap the call in a safe pulse (Engine zone or\n"
      "stdlib), using the `ffi` module's callback guard when\n"

@@ -20,16 +20,61 @@
 
 using namespace xphage::interface;
 
-static void print_version() {
+// Version output follows the rustc convention: `--version` is a
+// single machine-parseable line with no colour or banner, and
+// the details live behind `--version --verbose` (`-vV`).
+static const char* host_triple() {
+#if defined(__x86_64__) || defined(_M_X64)
+    const char* arch = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const char* arch = "aarch64";
+#else
+    const char* arch = "unknown";
+#endif
+#if defined(_WIN32)
+    (void)arch;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64-pc-windows-gnullvm";
+#else
+    return "x86_64-pc-windows-gnu";
+#endif
+#elif defined(__APPLE__)
+    (void)arch;
+    return "aarch64-apple-darwin";
+#elif defined(__ANDROID__)
+    return arch[0] == 'a' ? "aarch64-linux-android"
+                          : "x86_64-linux-android";
+#elif defined(__FreeBSD__)
+    return arch[0] == 'a' ? "aarch64-unknown-freebsd"
+                          : "x86_64-unknown-freebsd";
+#elif defined(__NetBSD__)
+    return arch[0] == 'a' ? "aarch64-unknown-netbsd"
+                          : "x86_64-unknown-netbsd";
+#elif defined(__OpenBSD__)
+    return arch[0] == 'a' ? "aarch64-unknown-openbsd"
+                          : "x86_64-unknown-openbsd";
+#elif defined(__linux__)
+    return arch[0] == 'a' ? "aarch64-unknown-linux-gnu"
+                          : "x86_64-unknown-linux-gnu";
+#else
+    return "unknown";
+#endif
+}
+
+static void print_version(bool verbose) {
+    std::cout << "xphage " << xphage::VERSION << "\n";
+    if (!verbose) return;
+    bool llvm = xphage::codegen_llvm::is_available();
     std::cout
-        << "\033[1;36mXPhage Language v" << xphage::VERSION << "\033[0m\n"
-        << "  Phases 1-4 + Single-file .xp + Smart Tri-Modular\n"
-        << "  LLVM: "
-        << (xphage::codegen_llvm::is_available()
-              ? xphage::codegen_llvm::llvm_version_str()
-              : "disabled (build with -DENABLE_LLVM=ON)")
-        << "\n"
-        << "  AeonCoreX — github.com/xphage-lang\n";
+        << "binary: xphage\n"
+        << "host: " << host_triple() << "\n"
+        << "release: " << xphage::VERSION << "\n"
+        << "backends: transpiler, xil, lysogen"
+        << (llvm ? ", llvm" : "") << "\n"
+        << "LLVM version: "
+        << (llvm ? xphage::codegen_llvm::llvm_version_str()
+                 : "disabled")
+        << "\n";
 }
 
 static void print_usage(const char* prog) {
@@ -57,8 +102,8 @@ R"(Usage:
   )" << prog << R"( --emit=cpp  <files...>       Emit generated C++
   )" << prog << R"( --emit=ir   <files...>       Emit XPIR text
   )" << prog << R"( --emit=ast  <files...>       Dump AST
-  )" << prog << R"( --emit=llvm <files...>       Emit LLVM IR  [Phase 4]
-  )" << prog << R"( --backend=llvm <files...>    LLVM native   [Phase 4]
+  )" << prog << R"( --emit=llvm <files...>       Emit LLVM IR
+  )" << prog << R"( --backend=llvm <files...>    LLVM native backend
   )" << prog << R"( --backend=xil  <files...>    XIL backend (IR-based C++ codegen)
   )" << prog << R"( --backend=lysogen <files...>  Lysogen native backend (IR -> XCU object + own linker, x86_64 / AArch64 via --target, no LLVM/C++)
   )" << prog << R"( --emit=xcu <files...>         Emit Lysogen XCU object only
@@ -80,14 +125,15 @@ R"(Usage:
   )" << prog << R"( --zone=warn|strict|off        Trust-zone findings (default warn; strict = errors)
   )" << prog << R"( --libs                       List stdlib modules
   )" << prog << R"( --version                    Show version
+  )" << prog << R"( --version --verbose          Show version details (-vV)
   )" << prog << R"( -O / -O3                     Optimise
   )" << prog << R"( -v                           Verbose
 
 File Extensions:
   .xp   → Single file (all layers — beginner friendly)
   .xh   → Logic Layer   (declarations, forge, nexus)
-  .xui  → UI Layer      (declarative fusion screens, lowered
-                         by the compiler; add Fusion engine
+  .xui  → UI Layer      (declarative PhageUI screens, lowered
+                         by the compiler; add PhageUI engine
                          modules to the build)
   .xp0  → Execution Layer (entry, logic bodies, events)
 )";
@@ -233,7 +279,15 @@ int main(int argc, char* argv[]) {
     if (argc < 2) { start_repl(); return 0; }
 
     std::string cmd = argv[1];
-    if (cmd == "--version" || cmd == "-V") { print_version(); return 0; }
+    if (cmd == "--version" || cmd == "-V" || cmd == "-vV" ||
+        (cmd == "--verbose" && argc > 2 &&
+         std::string(argv[2]) == "--version")) {
+        bool verbose = (cmd == "-vV");
+        for (int i = 2; i < argc; i++)
+            if (std::string(argv[i]) == "--verbose") verbose = true;
+        print_version(verbose);
+        return 0;
+    }
     if (cmd == "--help"    || cmd == "-h") { print_usage(argv[0]); return 0; }
     if (cmd == "repl")                     { start_repl(); return 0; }
     if (cmd == "fmt" || cmd == "doc" || cmd == "lsp") {

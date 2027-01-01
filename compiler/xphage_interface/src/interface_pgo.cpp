@@ -1052,7 +1052,7 @@ bool apply_pgo(Program& prog, const CompileConfig& cfg,
         std::sort(hot.begin(), hot.end(),
                   [](auto& a, auto& b) { return a.first > b.first; });
         std::string head = "  profile-guided layout/allocation "
-                           "(Lysogen Phase 7 PGO, profile: " +
+                           "(profile: " +
                            cfg.pgo_use + ")\n";
         if (!hot.empty()) {
             head += "    hot pulses:";
@@ -1173,7 +1173,7 @@ std::string build_layout_report(
             return -1;
         };
 
-    std::string out = "XPhage layout report (Lysogen Phase 5)\n";
+    std::string out = "XPhage layout report\n";
     out += "  native layout: one 8-byte word per field/payload, "
            "declaration order on every backend (never reordered)\n";
     bool any = false;

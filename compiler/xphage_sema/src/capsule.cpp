@@ -129,7 +129,7 @@ std::string SemanticAnalyzer::build_allocation_report() const {
         {"thread-escape", "owned transfer to task"},
         {"ffi-escape",    "FFI boundary"},
     };
-    std::string out = "XPhage allocation report (Lysogen Phase 2)\n";
+    std::string out = "XPhage allocation report\n";
     // Inferred region signatures (region polymorphism): each
     // aggregate parameter is quantified over its own region
     // r<i> (self is rself); the result region, allocation and

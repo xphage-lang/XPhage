@@ -1975,7 +1975,7 @@ TranspilerResult transpile_tokens(const std::vector<Token>& tokens,
     if (!out.is_open()) { res.error = "Cannot write: " + output_cpp; return res; }
     out << boilerplate_header();
     out << "#include <iostream>\n#include <string>\n\n";
-    out << "// Note: use transpile_ast() for full Phase 1-3 output\n";
+    out << "// Note: this is a placeholder; use transpile_ast() for the full output\n";
     out << "int main() { return 0; }\n";
     out.close();
     res.success     = true;

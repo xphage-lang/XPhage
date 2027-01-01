@@ -515,6 +515,27 @@ of the release notes, not an afterthought.
   1994; Talpin & Jouvelot, JFP 1992; Minamide,
   Morrisett & Harper, POPL 1996.
 
+### Changed
+
+- Professional install/version messages, following the
+  rustc/rustup convention: `xphage --version` now prints one
+  machine-parseable line (`xphage 0.3.4`, no colour or
+  banner) instead of the internal "Phases 1-4" banner, and
+  the details moved to `xphage --version --verbose` (`-vV`:
+  binary, host triple, release, backends, LLVM version).
+  The installers (`scripts/install.sh`,
+  `scripts/install.ps1`) now report each step rustup-style
+  (`info: default host triple is ...`, downloading,
+  checksum verified, installing, default toolchain) and end
+  with an installed summary plus the exact PATH line (only
+  when the bin directory is not already on PATH) and the
+  `xphage --version` verification step. Internal roadmap
+  wording ("Phase N") was also removed from user-facing
+  output: `--help`, the allocation/layout/unsafe-surface
+  reports, diagnostic explanations, and the LLVM backend
+  error; `--help` now says PhageUI instead of the old Fusion
+  name.
+
 ### Removed
 
 - The pre-v0.1.0 stub files in `examples/` and `samples/`
