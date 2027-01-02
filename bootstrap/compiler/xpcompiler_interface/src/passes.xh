@@ -29,7 +29,7 @@ pulse run_compiler_with_link_sources(source: str, lib_names: ref Vec<str>, lib_s
     resolve_module_with_libs(nodes, module, lib_names, diags)
     atom hir_module: int = lower_module(nodes, module, hir)
     typeck_module_with_libs(nodes, module, lib_names, diags)
-    borrowck_module(nodes, module, diags)
+    borrowck_module(nodes, module, source, diags)
     // No unused-binding lint emission: stage 0 never emits
     // XP4001, and an extra warning breaks diagnostic and
     // report parity with it.
@@ -101,7 +101,7 @@ pulse run_compiler_multi(sources: ref Vec<str>, lib_names: ref Vec<str>, lib_sou
     resolve_module_with_libs(nodes, module, lib_names, diags)
     atom hir_module: int = lower_module(nodes, module, hir)
     typeck_module_with_libs(nodes, module, lib_names, diags)
-    borrowck_module(nodes, module, diags)
+    borrowck_module(nodes, module, sources.get(0), diags)
     // No unused-binding lint emission: stage 0 never emits
     // XP4001, and an extra warning breaks diagnostic and
     // report parity with it.
