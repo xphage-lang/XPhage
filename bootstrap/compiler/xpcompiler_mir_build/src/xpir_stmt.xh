@@ -1,0 +1,549 @@
+// xpcompiler_mir_build/xpir_stmt -- XPIR statement
+// lowering: bindings, beam/bypass, return/break/continue
+// with finally and capsule exits inlined as stage 0
+// inlines them, if/elif/else, while, for over ranges and
+// Vecs, probe arms, vortex/finally, capsule and unsafe.
+
+pulse xpir_snapshot_locals(ctx: ref XpirCtx) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < ctx.local_names.len() {
+        if out != "" { out = f"{out}\n" }
+        out = f"{out}{ctx.local_names.get(i)}\t{ctx.local_slots.get(i)}\t{ctx.local_tys.get(i)}"
+        i += 1
+    }
+    return out
+}
+
+pulse xpir_restore_locals(ctx: mut_ref XpirCtx, snapshot: str) -> int {
+    ctx.local_names = spawn Vec<str> {}
+    ctx.local_slots = spawn Vec<str> {}
+    ctx.local_tys = spawn Vec<str> {}
+    shadow start: int = 0
+    shadow i: int = 0
+    while i <= snapshot.len() {
+        if i == snapshot.len() || snapshot.byte_at(i) == 10u8 {
+            if i > start {
+                atom row: str = snapshot.slice(start, i)
+                atom tab1: int = str_find(row, "\t")
+                if tab1 > 0 {
+                    atom rest: str = row.slice(tab1 + 1, row.len())
+                    atom tab2: int = str_find(rest, "\t")
+                    if tab2 >= 0 {
+                        ctx.local_names.push(row.slice(0, tab1))
+                        ctx.local_slots.push(rest.slice(0, tab2))
+                        ctx.local_tys.push(rest.slice(tab2 + 1, rest.len()))
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return ctx.local_names.len()
+}
+
+// Inline the finally copies an exit crosses, innermost
+// first, interleaved with capsule exits exactly as stage
+// 0's lower_finally_exits. min_loop_depth 0 crosses all
+// (return/propagate); a break/continue crosses only those
+// entered inside its loop.
+pulse xpir_finally_exits(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, min_loop_depth: int) -> int {
+    shadow capsule_target: int = 0
+    if min_loop_depth > 0 && ctx.loop_capsule_depths.len() > 0 {
+        capsule_target = ctx.loop_capsule_depths.get(ctx.loop_capsule_depths.len() - 1)
+    }
+    shadow capsule_here: int = ctx.capsule_depth
+    shadow i: int = ctx.finally_blocks.len() - 1
+    while i >= 0 {
+        if ctx.finally_loop_depths.get(i) >= min_loop_depth {
+            shadow to_depth: int = ctx.finally_capsule_depths.get(i)
+            if capsule_target > to_depth { to_depth = capsule_target }
+            while capsule_here > to_depth {
+                xpir_line(ctx, "  capsule_exit")
+                capsule_here -= 1
+            }
+            atom block: int = ctx.finally_blocks.get(i)
+            atom snapshot: str = ctx.finally_snapshots.get(i)
+            atom saved_snapshot: str = xpir_snapshot_locals(ctx)
+            shadow saved_blocks: Vec<int> = ctx.finally_blocks
+            shadow saved_loop_depths: Vec<int> = ctx.finally_loop_depths
+            shadow saved_capsule_depths: Vec<int> = ctx.finally_capsule_depths
+            shadow saved_snapshots: Vec<str> = ctx.finally_snapshots
+            atom saved_capsule_depth: int = ctx.capsule_depth
+            ctx.finally_blocks = spawn Vec<int> {}
+            ctx.finally_loop_depths = spawn Vec<int> {}
+            ctx.finally_capsule_depths = spawn Vec<int> {}
+            ctx.finally_snapshots = spawn Vec<str> {}
+            ctx.capsule_depth = ctx.finally_capsule_depths.len()
+            ctx.capsule_depth = saved_capsule_depths.get(i)
+            xpir_restore_locals(ctx, snapshot)
+            xpir_block(ctx, nodes, block)
+            xpir_restore_locals(ctx, saved_snapshot)
+            ctx.finally_blocks = saved_blocks
+            ctx.finally_loop_depths = saved_loop_depths
+            ctx.finally_capsule_depths = saved_capsule_depths
+            ctx.finally_snapshots = saved_snapshots
+            ctx.capsule_depth = saved_capsule_depth
+            if ctx.error != "" { return 0 }
+        }
+        i -= 1
+    }
+    while capsule_here > capsule_target {
+        xpir_line(ctx, "  capsule_exit")
+        capsule_here -= 1
+    }
+    return 0
+}
+
+pulse xpir_block(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 { return 0 }
+    atom mark: int = ctx.local_names.len()
+    shadow stmt: int = nodes.get(idx).a
+    while stmt >= 0 && ctx.error == "" {
+        xpir_stmt(ctx, nodes, stmt)
+        stmt = nodes.get(stmt).c
+    }
+    xpir_truncate_locals(ctx, mark)
+    return 0
+}
+
+pulse xpir_stmt_chain(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, first: int) -> int {
+    shadow stmt: int = first
+    while stmt >= 0 && ctx.error == "" {
+        xpir_stmt(ctx, nodes, stmt)
+        stmt = nodes.get(stmt).c
+    }
+    return 0
+}
+
+pulse xpir_binding(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    shadow ty: str = ""
+    if node.aux != "" {
+        ty = xpir_ty(ctx, node.aux)
+    } else { if node.a >= 0 {
+        if nodes.get(node.a).kind == ND_SPAWN && nodes.get(node.a).text != "()" && nodes.get(node.a).text != "[]" {
+            ty = xpir_ty(ctx, nodes.get(node.a).text)
+        } else {
+            ty = xpir_expr_ty(ctx, nodes, node.a, "")
+        }
+    } }
+    shadow value: str = ""
+    if node.a >= 0 {
+        value = xpir_expr(ctx, nodes, node.a, ty)
+        if ctx.error != "" { return 0 }
+    }
+    shadow display: str = xpir_demand_type(ctx, nodes, ty)
+    atom slot: str = xpir_declare_local(ctx, node.text, xpir_strip_qual(ty))
+    if node.aux == "" && node.a >= 0 && nodes.get(node.a).kind == ND_UNARY && nodes.get(node.a).text == "?" {
+        ctx.propagate_bound.push(slot)
+    }
+    if node.value % 2 == 1 && node.kind == ND_SHADOW {
+        xpir_line(ctx, f"  {slot} = alloca ; flux:{display}")
+        if node.a >= 0 {
+            xpir_line(ctx, f"  store {value} {slot} ; flux_init")
+        }
+        return 0
+    }
+    xpir_line(ctx, f"  {slot} = alloca ; {display}")
+    if node.a >= 0 {
+        xpir_line(ctx, f"  store {value} {slot} ; {node.text}")
+    }
+    return 0
+}
+
+pulse xpir_stmt(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 || ctx.error != "" { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        return xpir_binding(ctx, nodes, idx)
+    }
+    if node.kind == ND_EXPR_STMT {
+        if node.text == "beam" {
+            shadow value: str = "\"\""
+            if node.a >= 0 {
+                value = xpir_expr(ctx, nodes, node.a, "")
+                if ctx.error != "" { return 0 }
+            }
+            xpir_line(ctx, f"  beam {value}")
+            return 0
+        }
+        if node.text == "break" {
+            if ctx.loop_end.len() > 0 {
+                xpir_finally_exits(ctx, nodes, ctx.loop_end.len())
+                xpir_line(ctx, f"  br {ctx.loop_end.get(ctx.loop_end.len() - 1)}")
+            } else {
+                xpir_line(ctx, "  br ; break")
+            }
+            return 0
+        }
+        if node.text == "continue" {
+            if ctx.loop_continue.len() > 0 {
+                xpir_finally_exits(ctx, nodes, ctx.loop_continue.len())
+                xpir_line(ctx, f"  br {ctx.loop_continue.get(ctx.loop_continue.len() - 1)}")
+            } else {
+                xpir_line(ctx, "  br ; continue")
+            }
+            return 0
+        }
+        if node.a >= 0 {
+            xpir_expr(ctx, nodes, node.a, "")
+        }
+        return 0
+    }
+    if node.kind == ND_ASSIGN {
+        xpir_assign(ctx, nodes, idx)
+        return 0
+    }
+    if node.kind == ND_RETURN {
+        shadow value: str = "void"
+        if node.a >= 0 {
+            value = xpir_expr(ctx, nodes, node.a, ctx.ret_ty)
+            if ctx.error != "" { return 0 }
+        }
+        xpir_finally_exits(ctx, nodes, 0)
+        xpir_line(ctx, f"  ret {value}")
+        return 0
+    }
+    if node.kind == ND_BLOCK {
+        return xpir_block(ctx, nodes, idx)
+    }
+    if node.kind == ND_IF {
+        return xpir_if(ctx, nodes, idx, "")
+    }
+    if node.kind == ND_WHILE {
+        atom cond_label: str = xpir_label(ctx, "while_cond")
+        atom body_label: str = xpir_label(ctx, "while_body")
+        shadow end_label: str = xpir_label(ctx, "while_end")
+        xpir_line(ctx, f"  br {cond_label}")
+        xpir_line(ctx, f"{cond_label}:")
+        atom cond: str = xpir_expr(ctx, nodes, node.a, "bool")
+        if ctx.error != "" { return 0 }
+        xpir_line(ctx, f"  brcond {cond} {body_label} {end_label}")
+        xpir_line(ctx, f"{body_label}:")
+        ctx.loop_continue.push(cond_label)
+        ctx.loop_end.push(end_label)
+        ctx.loop_capsule_depths.push(ctx.capsule_depth)
+        xpir_block(ctx, nodes, node.b)
+        shadow popped_continue: str = ctx.loop_continue.pop()
+        shadow popped_end: str = ctx.loop_end.pop()
+        shadow popped_depth: int = ctx.loop_capsule_depths.pop()
+        xpir_line(ctx, f"  br {cond_label}")
+        xpir_line(ctx, f"{end_label}:")
+        return 0
+    }
+    if node.kind == ND_FOR {
+        return xpir_for(ctx, nodes, idx)
+    }
+    if node.kind == ND_PROBE {
+        return xpir_probe(ctx, nodes, idx)
+    }
+    if node.kind == ND_VORTEX {
+        shadow finally_block: int = -1
+        shadow part: int = node.b
+        while part >= 0 {
+            if nodes.get(part).kind == ND_FINALLY {
+                finally_block = nodes.get(part).a
+            }
+            part = nodes.get(part).c
+        }
+        if finally_block >= 0 {
+            ctx.finally_blocks.push(finally_block)
+            ctx.finally_loop_depths.push(ctx.loop_end.len())
+            ctx.finally_capsule_depths.push(ctx.capsule_depth)
+            ctx.finally_snapshots.push(xpir_snapshot_locals(ctx))
+        }
+        xpir_block(ctx, nodes, node.a)
+        if finally_block >= 0 {
+            shadow popped_block: int = ctx.finally_blocks.pop()
+            shadow popped_loop: int = ctx.finally_loop_depths.pop()
+            shadow popped_capsule: int = ctx.finally_capsule_depths.pop()
+            shadow popped_snapshot: str = ctx.finally_snapshots.pop()
+            xpir_block(ctx, nodes, finally_block)
+        }
+        return 0
+    }
+    if node.kind == ND_CAPSULE {
+        if node.text == "" {
+            xpir_line(ctx, "  capsule_enter")
+        } else {
+            xpir_line(ctx, f"  capsule_enter ; {node.text}")
+        }
+        ctx.capsule_depth += 1
+        xpir_block(ctx, nodes, node.a)
+        ctx.capsule_depth -= 1
+        if node.text == "" {
+            xpir_line(ctx, "  capsule_exit")
+        } else {
+            xpir_line(ctx, f"  capsule_exit ; {node.text}")
+        }
+        return 0
+    }
+    if node.kind == ND_UNSAFE {
+        xpir_block(ctx, nodes, node.a)
+        return 0
+    }
+    if node.kind == ND_AMBIENT {
+        if node.text == "bypass" {
+            shadow value: str = "\"\""
+            if node.a >= 0 {
+                value = xpir_expr(ctx, nodes, node.a, "str")
+                if ctx.error != "" { return 0 }
+            }
+            xpir_line(ctx, f"  bypass {value}")
+            return 0
+        }
+        xpir_expr(ctx, nodes, idx, "")
+        return 0
+    }
+    if node.kind == ND_USE {
+        return 0
+    }
+    xpir_fail(ctx, f"statement {ast_kind_name(node.kind)}")
+    return 0
+}
+
+// if/elif/else: elif is a nested if in the else block,
+// lowered with elif_then/elif_else labels inside the
+// outer else, as stage 0 lowers its ElifStmt chain.
+pulse xpir_if(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, end_label_in: str) -> int {
+    atom node = nodes.get(idx)
+    atom cond: str = xpir_expr(ctx, nodes, node.a, "bool")
+    if ctx.error != "" { return 0 }
+    shadow end_label: str = end_label_in
+    shadow then_label: str = ""
+    shadow else_label: str = ""
+    if end_label == "" {
+        then_label = xpir_label(ctx, "then")
+        else_label = xpir_label(ctx, "else")
+        end_label = xpir_label(ctx, "end")
+    } else {
+        then_label = xpir_label(ctx, "elif_then")
+        else_label = xpir_label(ctx, "elif_else")
+    }
+    xpir_line(ctx, f"  brcond {cond} {then_label} {else_label}")
+    xpir_line(ctx, f"{then_label}:")
+    xpir_block(ctx, nodes, node.b)
+    xpir_line(ctx, f"  br {end_label}")
+    xpir_line(ctx, f"{else_label}:")
+    if node.aux == "else" && node.b >= 0 {
+        atom else_block: int = nodes.get(node.b).c
+        if else_block >= 0 {
+            atom first: int = nodes.get(else_block).a
+            if first >= 0 && nodes.get(first).kind == ND_IF && nodes.get(first).assoc == 1 && nodes.get(first).c < 0 {
+                xpir_if(ctx, nodes, first, end_label)
+            } else {
+                xpir_block(ctx, nodes, else_block)
+            }
+        }
+    }
+    if end_label_in == "" {
+        xpir_line(ctx, f"  br {end_label}")
+        xpir_line(ctx, f"{end_label}:")
+    }
+    return 0
+}
+
+pulse xpir_for(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom iterable = nodes.get(node.a)
+    shadow is_range: bool = iterable.kind == ND_BINARY && (iterable.text == ".." || iterable.text == "..=")
+    shadow iter_ty: str = "int"
+    shadow elem_ty: str = "int"
+    shadow start_value: str = "0"
+    shadow end_value: str = "0"
+    shadow vec_operand: str = ""
+    if is_range {
+        start_value = xpir_expr(ctx, nodes, iterable.a, "int")
+        if ctx.error != "" { return 0 }
+        end_value = xpir_expr(ctx, nodes, iterable.b, "int")
+        if ctx.error != "" { return 0 }
+        if iterable.text == "..=" {
+            atom adjusted: str = xpir_temp(ctx)
+            xpir_line(ctx, f"  {adjusted} = add {end_value} 1 ; +")
+            end_value = adjusted
+        }
+    } else {
+        iter_ty = xpir_strip_qual(xpir_expr_ty(ctx, nodes, node.a, ""))
+        shadow args: Vec<str> = spawn Vec<str> {}
+        atom head: str = xpir_type_args(iter_ty, args)
+        if head != "Vec" || args.len() != 1 {
+            xpir_fail(ctx, f"for over {iter_ty}")
+            return 0
+        }
+        elem_ty = args.get(0)
+        atom source: str = xpir_expr(ctx, nodes, node.a, iter_ty)
+        if ctx.error != "" { return 0 }
+        vec_operand = xpir_temp(ctx)
+        xpir_line(ctx, f"  {vec_operand} = alloca ; {xpir_display_ty(ctx, iter_ty)}")
+        xpir_line(ctx, f"  store {source} {vec_operand} ; for_snapshot")
+        end_value = xpir_temp(ctx)
+        xpir_line(ctx, f"  {end_value} = call {vec_operand} ; ty={xpir_norm_ty(iter_ty)} ; $coll:len")
+    }
+    atom cond_label: str = xpir_label(ctx, "for_cond")
+    atom body_label: str = xpir_label(ctx, "for_body")
+    shadow end_label: str = xpir_label(ctx, "for_end")
+    atom step_label: str = xpir_label(ctx, "for_step")
+    atom mark: int = ctx.local_names.len()
+    atom var_slot: str = xpir_declare_local(ctx, node.text, elem_ty)
+    xpir_line(ctx, f"  {var_slot} = alloca ; {xpir_display_ty(ctx, elem_ty)}")
+    atom idx_slot: str = xpir_declare_local(ctx, "_xpfor_idx", "int")
+    if !is_range {
+        xpir_line(ctx, f"  {idx_slot} = alloca ; int")
+        xpir_line(ctx, f"  store 0 {idx_slot} ; for_init")
+    } else {
+        xpir_line(ctx, f"  store {start_value} {var_slot} ; for_init")
+    }
+    xpir_line(ctx, f"  br {cond_label}")
+    xpir_line(ctx, f"{cond_label}:")
+    shadow counter_slot: str = idx_slot
+    if is_range { counter_slot = var_slot }
+    atom cond: str = xpir_temp(ctx)
+    xpir_line(ctx, f"  {cond} = call {counter_slot} {end_value} ; iter_has_next")
+    xpir_line(ctx, f"  brcond {cond} {body_label} {end_label}")
+    xpir_line(ctx, f"{body_label}:")
+    if !is_range {
+        atom elem: str = xpir_temp(ctx)
+        xpir_line(ctx, f"  {elem} = call {vec_operand} {idx_slot} ; ty={xpir_norm_ty(iter_ty)} ; $coll:get")
+        xpir_line(ctx, f"  store {elem} {var_slot} ; for_elem")
+    }
+    ctx.loop_continue.push(step_label)
+    ctx.loop_end.push(end_label)
+    ctx.loop_capsule_depths.push(ctx.capsule_depth)
+    xpir_block(ctx, nodes, node.b)
+    shadow popped_continue: str = ctx.loop_continue.pop()
+    shadow popped_end: str = ctx.loop_end.pop()
+    shadow popped_depth: int = ctx.loop_capsule_depths.pop()
+    xpir_line(ctx, f"  br {step_label}")
+    xpir_line(ctx, f"{step_label}:")
+    atom next: str = xpir_temp(ctx)
+    xpir_line(ctx, f"  {next} = add {counter_slot} 1 ; +")
+    xpir_line(ctx, f"  store {next} {counter_slot} ; for_step")
+    xpir_line(ctx, f"  br {cond_label}")
+    xpir_line(ctx, f"{end_label}:")
+    xpir_truncate_locals(ctx, mark)
+    return 0
+}
+
+pulse xpir_probe(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom subj_ty: str = xpir_expr_ty(ctx, nodes, node.a, "")
+    atom subj: str = xpir_expr(ctx, nodes, node.a, "")
+    if ctx.error != "" { return 0 }
+    shadow end_label: str = xpir_label(ctx, "probe_end")
+    shadow arm: int = node.b
+    while arm >= 0 && ctx.error == "" {
+        atom arm_node = nodes.get(arm)
+        atom arm_label: str = xpir_label(ctx, "arm")
+        atom next_label: str = xpir_label(ctx, "arm_next")
+        shadow mark: int = ctx.local_names.len()
+        atom dot: int = str_find(arm_node.text, ".")
+        shadow is_enum: bool = false
+        shadow enum_name: str = ""
+        shadow variant_name: str = ""
+        if dot > 0 {
+            enum_name = arm_node.text.slice(0, dot)
+            variant_name = arm_node.text.slice(dot + 1, arm_node.text.len())
+            atom paren: int = str_find(variant_name, "(")
+            if paren >= 0 { variant_name = variant_name.slice(0, paren) }
+            if defs_enum(ctx.db, enum_name) >= 0 || enum_name == "Option" || enum_name == "Result" {
+                is_enum = true
+            }
+        }
+        if is_enum {
+            shadow display: str = enum_name
+            if defs_type_head(subj_ty) == enum_name {
+                display = xpir_demand_type(ctx, nodes, subj_ty)
+            }
+            shadow binds: Vec<str> = spawn Vec<str> {}
+            if arm_node.aux != "" {
+                shadow start: int = 0
+                shadow i: int = 0
+                while i <= arm_node.aux.len() {
+                    if i == arm_node.aux.len() || arm_node.aux.byte_at(i) == 44u8 {
+                        if i > start { binds.push(arm_node.aux.slice(start, i)) }
+                        start = i + 1
+                    }
+                    i += 1
+                }
+            }
+            shadow payload: Vec<str> = spawn Vec<str> {}
+            atom enum_node: int = defs_enum(ctx.db, enum_name)
+            if enum_node >= 0 {
+                atom variant: int = defs_child(nodes, enum_node, variant_name)
+                if variant >= 0 && nodes.get(variant).aux != "" {
+                    shadow raw: Vec<str> = spawn Vec<str> {}
+                    tc_split_payload(nodes.get(variant).aux, raw)
+                    shadow names: Vec<str> = spawn Vec<str> {}
+                    shadow bounds: Vec<str> = spawn Vec<str> {}
+                    generics_parse(nodes.get(enum_node).generics, names, bounds)
+                    shadow args: Vec<str> = spawn Vec<str> {}
+                    xpir_type_args(subj_ty, args)
+                    shadow i: int = 0
+                    while i < raw.len() {
+                        payload.push(xpir_apply_subst(xpir_ty(ctx, raw.get(i)), names, args))
+                        i += 1
+                    }
+                }
+            }
+            if enum_name == "Option" && variant_name == "Some" {
+                shadow args: Vec<str> = spawn Vec<str> {}
+                xpir_type_args(subj_ty, args)
+                if args.len() == 1 { payload.push(args.get(0)) }
+            }
+            if enum_name == "Result" {
+                shadow args: Vec<str> = spawn Vec<str> {}
+                xpir_type_args(subj_ty, args)
+                if variant_name == "Ok" && args.len() == 2 { payload.push(args.get(0)) }
+                if variant_name == "Err" && args.len() == 2 { payload.push(args.get(1)) }
+            }
+            atom cond: str = xpir_temp(ctx)
+            shadow emitted: bool = false
+            shadow j: int = 0
+            while j < binds.len() {
+                if binds.get(j) != "" && binds.get(j) != "_" {
+                    atom bind_name: str = f"{binds.get(j)}__pb{ctx.probe_binds}"
+                    ctx.probe_binds += 1
+                    shadow this_cond: str = cond
+                    if emitted { this_cond = xpir_temp(ctx) }
+                    emitted = true
+                    xpir_line(ctx, f"  {this_cond} = enummatch {subj} {bind_name} {j} ; {display}.{variant_name}")
+                    shadow bind_ty: str = ""
+                    if j < payload.len() { bind_ty = payload.get(j) }
+                    ctx.local_names.push(binds.get(j))
+                    ctx.local_slots.push(f"%{bind_name}")
+                    ctx.local_tys.push(bind_ty)
+                }
+                j += 1
+            }
+            if !emitted {
+                xpir_line(ctx, f"  {cond} = enummatch {subj}  ; {display}.{variant_name}")
+            }
+            xpir_line(ctx, f"  brcond {cond} {arm_label} {next_label}")
+            xpir_line(ctx, f"{arm_label}:")
+        } else { if arm_node.text != "_" {
+            atom cond: str = xpir_temp(ctx)
+            xpir_line(ctx, f"  {cond} = eq {subj} {arm_node.text} ; ==")
+            xpir_line(ctx, f"  brcond {cond} {arm_label} {next_label}")
+            xpir_line(ctx, f"{arm_label}:")
+        } else {
+            xpir_line(ctx, f"{arm_label}:")
+        } }
+        if arm_node.a >= 0 {
+            if nodes.get(arm_node.a).kind == ND_BLOCK {
+                xpir_block(ctx, nodes, arm_node.a)
+            } else { if nodes.get(arm_node.a).kind == ND_RETURN || nodes.get(arm_node.a).kind == ND_EXPR_STMT || nodes.get(arm_node.a).kind == ND_ASSIGN {
+                xpir_stmt(ctx, nodes, arm_node.a)
+            } else {
+                xpir_expr(ctx, nodes, arm_node.a, "")
+            } }
+        }
+        xpir_truncate_locals(ctx, mark)
+        xpir_line(ctx, f"  br {end_label}")
+        xpir_line(ctx, f"{next_label}:")
+        arm = arm_node.c
+    }
+    xpir_line(ctx, f"{end_label}:")
+    return 0
+}
