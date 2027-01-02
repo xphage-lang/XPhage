@@ -1,0 +1,171 @@
+// xpcompiler_codegen_llvm/try -- the `?` propagate
+// operator for the LLVM backend.
+//
+// Stage 0 decides which enums `?` accepts purely by
+// variant structure (the XIL backend's try.xh is the
+// reference): a Result-like enum has Ok(T) and Err(E),
+// one field each; an Option-like enum has Some(T) and a
+// fieldless None. The name never matters, so a
+// user-declared Outcome { Ok(int) Err(str) } propagates
+// exactly like Result. `expr?` unwraps the success
+// payload, or returns the failure from the enclosing
+// pulse or closure at once, rebuilt in that return enum
+// so the error payload crosses unchanged; Result and
+// Option never convert into each other and there is no
+// implicit error conversion (XP2040-XP2045 in the front
+// end, xpcompiler_hir_typeck).
+//
+// Emission is a conditional branch in the current
+// function: the operand evaluates exactly once, the
+// failure block constructs the return enum and returns
+// it, the success block continues with the payload.
+// That is sound mid-expression -- inside a call or
+// container argument, a binary operand, a loop
+// condition -- because this emitter never wraps a
+// subexpression in a nested function, and short-circuit
+// evaluation is preserved: control reaches the operand
+// only when the surrounding expression evaluates it. A
+// closure is its own function, so `?` inside one
+// returns from the closure first, exactly as stage 0
+// scopes it. The one place `?` must not emit is an
+// f-string interpolation: stage 0 rejects it there
+// (XP2045), and parity means rejecting it here too,
+// loudly, if the front end's diagnostic was bypassed.
+
+// 1 = Result-like, 2 = Option-like, 0 = neither. `name`
+// is a concrete (monomorphised) enum type name.
+pulse llvm_try_kind(ctx: ref LlvmCtx, name: str) -> int {
+    atom bare: str = llvm_bare_type(name)
+    if !llvm_is_enum(ctx, bare) { return 0 }
+    shadow ok: int = -1
+    shadow err: int = -1
+    shadow some: int = -1
+    shadow none: int = -1
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(llvm_decl_index(ctx, bare))).a
+    while item >= 0 {
+        atom vnode = ctx.module_nodes.get(item)
+        atom payload: Vec<str> = llvm_split_types(vnode.aux)
+        if vnode.text == "Ok" && payload.len() == 1 { ok = item }
+        if vnode.text == "Err" && payload.len() == 1 { err = item }
+        if vnode.text == "Some" && payload.len() == 1 { some = item }
+        if vnode.text == "None" && payload.len() == 0 { none = item }
+        item = vnode.c
+    }
+    if ok >= 0 && err >= 0 { return 1 }
+    if some >= 0 && none >= 0 { return 2 }
+    return 0
+}
+
+// Success payload type of a try-shaped enum ("" if
+// neither), canonical.
+pulse llvm_try_ok_type(ctx: ref LlvmCtx, name: str) -> str {
+    atom kind: int = llvm_try_kind(ctx, name)
+    if kind == 0 { return "" }
+    shadow variant: str = "Ok"
+    if kind == 2 { variant = "Some" }
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(llvm_decl_index(ctx, llvm_bare_type(name)))).a
+    while item >= 0 {
+        atom vnode = ctx.module_nodes.get(item)
+        if vnode.text == variant {
+            atom payload: Vec<str> = llvm_split_types(vnode.aux)
+            if payload.len() == 1 { return llvm_normalize_type(payload.get(0)) }
+            return ""
+        }
+        item = vnode.c
+    }
+    return ""
+}
+
+// Failure payload type of a Result-like enum (""
+// otherwise), canonical.
+pulse llvm_try_err_type(ctx: ref LlvmCtx, name: str) -> str {
+    if llvm_try_kind(ctx, name) != 1 { return "" }
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(llvm_decl_index(ctx, llvm_bare_type(name)))).a
+    while item >= 0 {
+        atom vnode = ctx.module_nodes.get(item)
+        if vnode.text == "Err" {
+            atom payload: Vec<str> = llvm_split_types(vnode.aux)
+            if payload.len() == 1 { return llvm_normalize_type(payload.get(0)) }
+            return ""
+        }
+        item = vnode.c
+    }
+    return ""
+}
+
+// Emit `operand?`: operand once, failure returns the
+// rebuilt failure enum from the enclosing pulse or
+// closure, success continues with the payload value.
+// Anything the front end should have rejected
+// (XP2040-XP2045) fails loudly here by name rather than
+// emitting a wrong binary.
+pulse llvm_try_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal {
+    atom node = nodes.get(idx)
+    if ctx.in_fstring > 0 {
+        llvm_fail(ctx, "try operator (?) in f-string interpolation")
+        return llvm_val("int", "0")
+    }
+    atom operand_ty: str = llvm_expr_type(ctx, nodes, node.a)
+    atom ret_ty: str = ctx.ret_ty
+    atom op_kind: int = llvm_try_kind(ctx, operand_ty)
+    atom ret_kind: int = llvm_try_kind(ctx, ret_ty)
+    if op_kind == 0 {
+        llvm_fail(ctx, f"try operator (?) on {operand_ty}")
+        return llvm_val("int", "0")
+    }
+    if ret_kind == 0 {
+        llvm_fail(ctx, f"try operator (?) in a pulse returning {ret_ty}")
+        return llvm_val("int", "0")
+    }
+    if op_kind != ret_kind {
+        llvm_fail(ctx, f"try operator (?) on {operand_ty} in a pulse returning {ret_ty}")
+        return llvm_val("int", "0")
+    }
+    if op_kind == 1 && llvm_try_err_type(ctx, operand_ty) != llvm_try_err_type(ctx, ret_ty) {
+        llvm_fail(ctx, f"try operator (?) error type {llvm_try_err_type(ctx, operand_ty)} does not match {llvm_try_err_type(ctx, ret_ty)}")
+        return llvm_val("int", "0")
+    }
+    llvm_validate_decl(ctx, llvm_bare_type(operand_ty), "")
+    llvm_validate_decl(ctx, llvm_bare_type(ret_ty), "")
+    if ctx.error != "" { return llvm_val("int", "0") }
+    atom ok_ty: str = llvm_try_ok_type(ctx, operand_ty)
+    shadow succ: str = "Ok"
+    shadow fail: str = "Err"
+    if op_kind == 2 {
+        succ = "Some"
+        fail = "None"
+    }
+    atom operand: LlvmVal = llvm_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return operand }
+    atom tag: str = llvm_load_tag(ctx, llvm_bare_type(operand_ty), operand.reg)
+    atom fail_index: int = llvm_variant_index(ctx, llvm_bare_type(operand_ty), fail)
+    atom is_fail: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{is_fail} = icmp eq i64 {tag}, {fail_index}")
+    atom fail_label: str = llvm_new_label(ctx)
+    atom ok_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {is_fail}, label %{fail_label}, label %{ok_label}")
+    llvm_emit_label(ctx, fail_label)
+    // Rebuild the failure in the return enum, the error
+    // payload copied across unchanged (llvm_store_payload
+    // deep-copies a heap payload, so the operand value
+    // the caller still holds is never aliased).
+    atom base: str = llvm_alloc(ctx, llvm_bare_type(ret_ty))
+    atom tag_slot: str = llvm_member_ptr(ctx, llvm_bare_type(ret_ty), base, 0)
+    atom ret_fail_index: int = llvm_variant_index(ctx, llvm_bare_type(ret_ty), fail)
+    llvm_insn(ctx, f"store i64 {ret_fail_index}, ptr {tag_slot}")
+    shadow i: int = 0
+    while i < llvm_enum_slots(ctx, llvm_bare_type(ret_ty)) {
+        atom slot: str = llvm_member_ptr(ctx, llvm_bare_type(ret_ty), base, i + 1)
+        llvm_insn(ctx, f"store i64 0, ptr {slot}")
+        i += 1
+    }
+    if op_kind == 1 {
+        atom err_ty: str = llvm_try_err_type(ctx, operand_ty)
+        atom payload: LlvmVal = llvm_load_payload(ctx, llvm_bare_type(operand_ty), operand.reg, 0, err_ty)
+        llvm_store_payload(ctx, nodes, llvm_bare_type(ret_ty), base, 0, err_ty, payload)
+        if ctx.error != "" { return operand }
+    }
+    llvm_branch(ctx, f"ret ptr {base}")
+    llvm_emit_label(ctx, ok_label)
+    return llvm_load_payload(ctx, llvm_bare_type(operand_ty), operand.reg, 0, ok_ty)
+}
