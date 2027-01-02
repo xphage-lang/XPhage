@@ -1,0 +1,80 @@
+// xpcompiler_tools/split -- single-file .xp to tri-modular
+// .xh/.xui/.xp0, ported from stage 0's section detector:
+// forge/nexus/enum/const/realm and signature-only pulses
+// are Logic, fusion/strand declarations are UI, bodies
+// and side effects are Execution. Item text is sliced
+// from the original source so formatting and comments
+// inside an item survive the split verbatim.
+
+forge SplitParts {
+    logic: str = ""
+    ui: str = ""
+    exec: str = ""
+    logic_nodes: int = 0
+    ui_nodes: int = 0
+    exec_nodes: int = 0
+}
+
+pulse split_is_pure_literal(nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 { return true }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT || node.kind == ND_FLOAT || node.kind == ND_BOOL || node.kind == ND_STR || node.kind == ND_CHAR {
+        return true
+    }
+    if node.kind == ND_UNARY { return split_is_pure_literal(nodes, node.a) }
+    return false
+}
+
+pulse split_classify(nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    if node.kind == ND_FORGE || node.kind == ND_NEXUS || node.kind == ND_ENUM || node.kind == ND_REALM {
+        return "logic"
+    }
+    if node.kind == ND_ATOM {
+        if node.a < 0 || split_is_pure_literal(nodes, node.a) { return "logic" }
+        return "exec"
+    }
+    if node.kind == ND_PULSE {
+        if node.b >= 0 { return "exec" }
+        return "logic"
+    }
+    if node.kind == ND_IDENT && node.aux == "link" {
+        if node.text == "fusion-ui" || node.text == "fusion" { return "ui" }
+        return "logic"
+    }
+    return "exec"
+}
+
+pulse split_source(nodes: ref Vec<Node>, module: int, src: str, orig_path: str, stem: str) -> SplitParts {
+    shadow parts: SplitParts = spawn SplitParts {}
+    shadow items: Vec<int> = spawn Vec<int> {}
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        items.push(item)
+        item = nodes.get(item).c
+    }
+    shadow i: int = 0
+    while i < items.len() {
+        atom idx: int = items.get(i)
+        atom node = nodes.get(idx)
+        shadow end: int = src.len()
+        if i + 1 < items.len() { end = nodes.get(items.get(i + 1)).lo }
+        shadow text: str = fmt_trim(src.slice(node.lo, end))
+        atom section: str = split_classify(nodes, idx)
+        if section == "logic" {
+            parts.logic = f"{parts.logic}{text}\n\n"
+            parts.logic_nodes += 1
+        } else { if section == "ui" {
+            parts.ui = f"{parts.ui}{text}\n\n"
+            parts.ui_nodes += 1
+        } else {
+            parts.exec = f"{parts.exec}{text}\n\n"
+            parts.exec_nodes += 1
+        } }
+        i += 1
+    }
+    parts.logic = f"// XPhage Logic Layer — generated from: {orig_path}\n// AeonCoreX Lab\n\n{parts.logic}"
+    parts.ui = f"// XPhage UI Layer — generated from: {orig_path}\n// AeonCoreX Lab\n\n{parts.ui}"
+    parts.exec = f"// XPhage Execution Layer — generated from: {orig_path}\n// AeonCoreX Lab\n\n~link \"{stem}\"\n\n{parts.exec}"
+    return parts
+}
