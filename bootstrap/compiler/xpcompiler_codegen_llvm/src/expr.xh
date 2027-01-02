@@ -99,14 +99,45 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
             if sig >= 0 { return ctx.sig_rets.get(sig) }
             return "int"
         }
-        if callee.kind == ND_FIELD && (callee.text == "len" || callee.text == "size") {
-            return "int"
+        if callee.kind == ND_FIELD {
+            shadow variant_box: Vec<str> = spawn Vec<str> {}
+            atom enum_name: str = llvm_enum_chain(ctx, nodes, node.a, variant_box)
+            if enum_name != "" { return enum_name }
+            if callee.text == "len" || callee.text == "size" {
+                return "int"
+            }
         }
         return "int"
     }
     if node.kind == ND_SPAWN { return node.text }
     if node.kind == ND_CLOSURE { return "closure" }
-    if node.kind == ND_FIELD { return f"field {node.text}" }
+    if node.kind == ND_FIELD {
+        shadow variant_box: Vec<str> = spawn Vec<str> {}
+        atom enum_name: str = llvm_enum_chain(ctx, nodes, idx, variant_box)
+        if enum_name != "" { return enum_name }
+        atom base_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        if llvm_is_forge(ctx, base_ty) {
+            atom decl: int = llvm_decl_index(ctx, base_ty)
+            shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+            while item >= 0 {
+                atom fnode = ctx.module_nodes.get(item)
+                if fnode.text == node.text {
+                    if fnode.aux != "" {
+                        atom canon: str = llvm_canon_type(fnode.aux)
+                        if canon != "" { return canon }
+                        return llvm_bare_type(fnode.aux)
+                    }
+                    if fnode.a >= 0 {
+                        return llvm_expr_type(ctx, ctx.module_nodes, fnode.a)
+                    }
+                    return "int"
+                }
+                item = fnode.c
+            }
+            return f"field {node.text}"
+        }
+        return f"field {node.text}"
+    }
     if node.kind == ND_INDEX { return "indexing" }
     return ast_kind_name(node.kind)
 }
@@ -172,14 +203,14 @@ pulse llvm_load_name(ctx: mut_ref LlvmCtx, name: str) -> LlvmVal {
     if scoped >= 0 {
         atom ty: str = ctx.scope_tys.get(scoped)
         atom reg: str = llvm_new_tmp(ctx)
-        llvm_insn(ctx, f"{reg} = load {llvm_ir_type(ty)}, ptr {ctx.scope_slots.get(scoped)}")
+        llvm_insn(ctx, f"{reg} = load {llvm_ir_type_ctx(ctx, ty)}, ptr {ctx.scope_slots.get(scoped)}")
         return llvm_val(ty, reg)
     }
     atom global_index: int = llvm_glob_index(ctx, name)
     if global_index >= 0 {
         atom ty: str = ctx.glob_tys.get(global_index)
         atom reg: str = llvm_new_tmp(ctx)
-        llvm_insn(ctx, f"{reg} = load {llvm_ir_type(ty)}, ptr @xp_llvm_g_{llvm_mangle(name)}")
+        llvm_insn(ctx, f"{reg} = load {llvm_ir_type_ctx(ctx, ty)}, ptr @xp_llvm_g_{llvm_mangle(name)}")
         return llvm_val(ty, reg)
     }
     if llvm_sig_index(ctx, name) >= 0 {
@@ -360,11 +391,44 @@ pulse llvm_int_divmod(ctx: mut_ref LlvmCtx, op: str, lhs: LlvmVal, rhs: LlvmVal)
 
 // A binary operation on two already-emitted values (the
 // compound-assignment path reuses this with the base op).
-pulse llvm_binary_values(ctx: mut_ref LlvmCtx, op: str, lhs: LlvmVal, rhs: LlvmVal) -> LlvmVal {
+pulse llvm_binary_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lhs: LlvmVal, rhs: LlvmVal) -> LlvmVal {
     if ctx.error != "" { return lhs }
     shadow compare: int = 0
     if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
         compare = 1
+    }
+    if llvm_is_aggregate(ctx, lhs.ty) || llvm_is_aggregate(ctx, rhs.ty) {
+        if compare == 0 || lhs.ty != rhs.ty {
+            llvm_fail(ctx, f"operator {op} on {lhs.ty} and {rhs.ty}")
+            return lhs
+        }
+        // Derived operators exactly as stage 0 defines
+        // them over == and < (forge.xh).
+        if op == "==" {
+            return llvm_agg_compare(ctx, nodes, "==", lhs.ty, lhs.reg, rhs.reg)
+        }
+        if op == "!=" {
+            atom eq: LlvmVal = llvm_agg_compare(ctx, nodes, "==", lhs.ty, lhs.reg, rhs.reg)
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = xor i1 {eq.reg}, true")
+            return llvm_val("bool", reg)
+        }
+        if op == "<" {
+            return llvm_agg_compare(ctx, nodes, "<", lhs.ty, lhs.reg, rhs.reg)
+        }
+        if op == ">" {
+            return llvm_agg_compare(ctx, nodes, "<", lhs.ty, rhs.reg, lhs.reg)
+        }
+        if op == "<=" {
+            atom lt: LlvmVal = llvm_agg_compare(ctx, nodes, "<", lhs.ty, rhs.reg, lhs.reg)
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = xor i1 {lt.reg}, true")
+            return llvm_val("bool", reg)
+        }
+        atom lt: LlvmVal = llvm_agg_compare(ctx, nodes, "<", lhs.ty, lhs.reg, rhs.reg)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = xor i1 {lt.reg}, true")
+        return llvm_val("bool", reg)
     }
     if lhs.ty == "str" || rhs.ty == "str" {
         if lhs.ty != "str" || rhs.ty != "str" {
@@ -593,6 +657,11 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
     }
     atom callee = nodes.get(node.a)
     if callee.kind == ND_FIELD {
+        shadow variant_box: Vec<str> = spawn Vec<str> {}
+        atom enum_name: str = llvm_enum_chain(ctx, nodes, node.a, variant_box)
+        if enum_name != "" {
+            return llvm_enum_construct(ctx, nodes, enum_name, variant_box.get(0), node.b)
+        }
         if callee.assoc == 1 {
             llvm_fail(ctx, f"associated call {callee.text}")
             return llvm_val("int", "0")
@@ -691,7 +760,7 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         if ctx.error != "" { return value }
         atom coerced: LlvmVal = llvm_coerce(ctx, value, params.get(i))
         if i > 0 { joined = f"{joined}, " }
-        joined = f"{joined}{llvm_ir_type(params.get(i))} {coerced.reg}"
+        joined = f"{joined}{llvm_ir_type_ctx(ctx, params.get(i))} {coerced.reg}"
         i += 1
     }
     atom ret: str = ctx.sig_rets.get(sig)
@@ -702,7 +771,7 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         return llvm_val("void", "")
     }
     atom reg: str = llvm_new_tmp(ctx)
-    llvm_insn(ctx, f"{reg} = call {llvm_ir_type(ret)} {symbol}({joined})")
+    llvm_insn(ctx, f"{reg} = call {llvm_ir_type_ctx(ctx, ret)} {symbol}({joined})")
     return llvm_val(ret, reg)
 }
 
@@ -744,7 +813,7 @@ pulse llvm_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         if ctx.error != "" { return lhs }
         atom rhs: LlvmVal = llvm_expr(ctx, nodes, node.b)
         if ctx.error != "" { return rhs }
-        return llvm_binary_values(ctx, node.text, lhs, rhs)
+        return llvm_binary_values(ctx, nodes, node.text, lhs, rhs)
     }
     if node.kind == ND_UNARY {
         return llvm_unary(ctx, nodes, idx)
@@ -753,16 +822,19 @@ pulse llvm_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         return llvm_call(ctx, nodes, idx)
     }
     if node.kind == ND_SPAWN {
-        llvm_fail(ctx, f"spawn {node.text}")
-        return llvm_val("int", "0")
+        return llvm_spawn(ctx, nodes, idx)
     }
     if node.kind == ND_CLOSURE {
         llvm_fail(ctx, "closure literal")
         return llvm_val("int", "0")
     }
     if node.kind == ND_FIELD {
-        llvm_fail(ctx, f"field access {node.text}")
-        return llvm_val("int", "0")
+        shadow variant_box: Vec<str> = spawn Vec<str> {}
+        atom enum_name: str = llvm_enum_chain(ctx, nodes, idx, variant_box)
+        if enum_name != "" {
+            return llvm_enum_construct(ctx, nodes, enum_name, variant_box.get(0), -1)
+        }
+        return llvm_field_access(ctx, nodes, idx)
     }
     if node.kind == ND_INDEX {
         llvm_fail(ctx, "indexing")
