@@ -108,7 +108,7 @@ pulse lys_enum_slots(ctx: ref LysCtx, enum_name: str) -> int {
 // of the enum whose ptr is on top of the expression
 // stack (peeked), deep-copying an aggregate payload.
 pulse lys_store_payload_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, index: int) -> int {
-    if lys_is_aggregate(ctx, ty) {
+    if lys_is_heap(ctx, ty) {
         lys_copy_value(ctx, nodes, ty)
         if ctx.error != "" { return 0 }
     }
@@ -152,7 +152,7 @@ pulse lys_enum_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, enum_nam
     while i < payload.len() {
         lys_default_value(ctx, nodes, payload.get(i))
         if ctx.error != "" { return "" }
-        if lys_is_aggregate(ctx, payload.get(i)) {
+        if lys_is_heap(ctx, payload.get(i)) {
             // Fresh default, owned as it stands.
             lys_load_rsp(ctx, LYS_RCX, 0)
             lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
@@ -319,7 +319,7 @@ pulse lys_enum_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, 
                 // at [rsp+8].
                 lys_load_rsp(ctx, LYS_RAX, 16)
                 lys_load_payload(ctx, payload.get(pi), pi)
-                if lys_is_aggregate(ctx, payload.get(pi)) {
+                if lys_is_heap(ctx, payload.get(pi)) {
                     lys_copy_value(ctx, nodes, payload.get(pi))
                     if ctx.error != "" { return 0 }
                 }
@@ -599,7 +599,7 @@ pulse lys_probe(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
             lys_e32(ctx, variant_index)
             lys_setcc_rax(ctx, 4)
         } else {
-            if lys_is_aggregate(ctx, scrutinee_ty) {
+            if lys_is_heap(ctx, scrutinee_ty) {
                 lys_fail(ctx, f"probe pattern {pattern} on {scrutinee_ty}")
                 return 0
             }
