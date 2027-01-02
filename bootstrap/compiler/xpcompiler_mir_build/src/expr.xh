@@ -1,0 +1,218 @@
+// xpcompiler_mir_build/expr -- MIR operand lowering
+// (rustc_mir_build's expression lowering analogue). Every
+// statement and terminator expression tree in the CFG is
+// decomposed into MirOperand temporaries in evaluation
+// order: leaves are places and constants, each computed
+// subexpression defines one `_xp_op_<ast index>` temporary.
+// Ownership dataflow (move paths in xpcompiler_mir_dataflow,
+// loan liveness in xpcompiler_borrowck) reads these
+// operands instead of re-walking expression trees, so a
+// use, a move sink and a mutation point are all named the
+// same way in every analysis.
+//
+// Lowering is a pure annotation pass: statements keep their
+// AST expression index and code generation is unchanged.
+// A closure body is a new region (it runs later), so only
+// its captures -- the place reads in its body that name
+// outer bindings -- are lowered here, as place operands
+// ahead of the closure operand; the body itself lowers
+// when its own pulse-like region is analysed.
+
+forge MirOperandCtx {
+    owner: str = ""
+    block: int = -1
+    stmt: int = -1
+}
+
+pulse mirb_place_of(nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 || idx >= nodes.len() { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT { return node.text }
+    if node.kind == ND_FIELD && node.assoc == 0 {
+        atom base: str = mirb_place_of(nodes, node.a)
+        if base == "" { return "" }
+        return f"{base}.{node.text}"
+    }
+    if node.kind == ND_INDEX {
+        atom base: str = mirb_place_of(nodes, node.a)
+        if base == "" { return "" }
+        return f"{base}[]"
+    }
+    return ""
+}
+
+pulse mirb_emit_operand(body: mut_ref MirBody, ctx: ref MirOperandCtx, kind: str, dest: str, op: str, a: str, b: str, expr: int, lo: int) -> str {
+    body.operands.push(spawn MirOperand {
+        kind: kind
+        dest: dest
+        op: op
+        a: a
+        b: b
+        owner: ctx.owner
+        block: ctx.block
+        stmt: ctx.stmt
+        expr: expr
+        lo: lo
+    })
+    if !mir_operand_is_leaf(kind) {
+        mir_add_local(body, dest, "", ctx.owner, 0)
+    }
+    return dest
+}
+
+pulse mirb_join_operands(parts: ref Vec<str>) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < parts.len() {
+        if out == "" { out = parts.get(i) } else { out = f"{out},{parts.get(i)}" }
+        i += 1
+    }
+    return out
+}
+
+// Record the place reads inside an expression that has no
+// operand decomposition of its own (closure captures, the
+// `other` fallback), so dataflow never misses a use.
+pulse mirb_collect_place_reads(body: mut_ref MirBody, ctx: ref MirOperandCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    atom place: str = mirb_place_of(nodes, idx)
+    if place != "" {
+        mirb_emit_operand(body, ctx, "place", place, "", "", "", idx, node.lo)
+        if node.kind == ND_INDEX {
+            mirb_collect_place_reads(body, ctx, nodes, node.b)
+        }
+        return 1
+    }
+    if node.kind == ND_PARAM || node.kind == ND_FIELD_DECL {
+        return mirb_collect_place_reads(body, ctx, nodes, node.a)
+    }
+    mirb_collect_place_reads(body, ctx, nodes, node.a)
+    mirb_collect_place_reads(body, ctx, nodes, node.b)
+    mirb_collect_place_reads(body, ctx, nodes, node.c)
+    return 1
+}
+
+// Lower one expression; returns the operand name holding
+// its value (a place, a `const:` leaf, or a temporary).
+pulse mirb_lower_expr(body: mut_ref MirBody, ctx: ref MirOperandCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 || idx >= nodes.len() { return "" }
+    atom node = nodes.get(idx)
+    atom temp: str = f"_xp_op_{idx}"
+
+    if node.kind == ND_INT || node.kind == ND_FLOAT || node.kind == ND_STR || node.kind == ND_BOOL || node.kind == ND_CHAR {
+        atom leaf: str = f"const:{node.text}"
+        return mirb_emit_operand(body, ctx, "const", leaf, node.text, "", "", idx, node.lo)
+    }
+    atom place: str = mirb_place_of(nodes, idx)
+    if place != "" {
+        if node.kind == ND_INDEX {
+            mirb_lower_expr(body, ctx, nodes, node.b)
+        }
+        return mirb_emit_operand(body, ctx, "place", place, "", "", "", idx, node.lo)
+    }
+    if node.kind == ND_BINARY {
+        atom lhs: str = mirb_lower_expr(body, ctx, nodes, node.a)
+        atom rhs: str = mirb_lower_expr(body, ctx, nodes, node.b)
+        return mirb_emit_operand(body, ctx, "binary", temp, node.text, lhs, rhs, idx, node.lo)
+    }
+    if node.kind == ND_UNARY {
+        atom inner: str = mirb_lower_expr(body, ctx, nodes, node.a)
+        return mirb_emit_operand(body, ctx, "unary", temp, node.text, inner, "", idx, node.lo)
+    }
+    if node.kind == ND_CALL {
+        atom callee = nodes.get(node.a)
+        shadow receiver: str = ""
+        shadow callee_name: str = ""
+        if callee.kind == ND_FIELD {
+            callee_name = callee.text
+            receiver = mirb_lower_expr(body, ctx, nodes, callee.a)
+        } else { if callee.kind == ND_IDENT {
+            callee_name = callee.text
+        } else {
+            receiver = mirb_lower_expr(body, ctx, nodes, node.a)
+        } }
+        shadow args: Vec<str> = spawn Vec<str> {}
+        shadow arg: int = node.b
+        while arg >= 0 {
+            args.push(mirb_lower_expr(body, ctx, nodes, arg))
+            arg = nodes.get(arg).c
+        }
+        if callee_name == "cast" && args.len() == 2 {
+            return mirb_emit_operand(body, ctx, "cast", temp, args.get(1), args.get(0), "", idx, node.lo)
+        }
+        return mirb_emit_operand(body, ctx, "call", temp, callee_name, receiver, mirb_join_operands(args), idx, node.lo)
+    }
+    if node.kind == ND_SPAWN {
+        shadow parts: Vec<str> = spawn Vec<str> {}
+        shadow elem: int = node.a
+        while elem >= 0 {
+            atom enode = nodes.get(elem)
+            if enode.kind == ND_FIELD_DECL {
+                parts.push(mirb_lower_expr(body, ctx, nodes, enode.a))
+            } else {
+                parts.push(mirb_lower_expr(body, ctx, nodes, elem))
+            }
+            elem = enode.c
+        }
+        if node.text == "()" {
+            return mirb_emit_operand(body, ctx, "tuple", temp, node.text, "", mirb_join_operands(parts), idx, node.lo)
+        }
+        return mirb_emit_operand(body, ctx, "spawn", temp, node.text, "", mirb_join_operands(parts), idx, node.lo)
+    }
+    if node.kind == ND_CLOSURE {
+        // Captures are uses here; the body is a later region.
+        mirb_collect_place_reads(body, ctx, nodes, node.b)
+        return mirb_emit_operand(body, ctx, "closure", temp, node.aux, "", "", idx, node.lo)
+    }
+    if node.kind == ND_PROBE {
+        atom scrutinee: str = mirb_lower_expr(body, ctx, nodes, node.a)
+        return mirb_emit_operand(body, ctx, "probe", temp, "", scrutinee, "", idx, node.lo)
+    }
+    if node.kind == ND_FIELD {
+        // Associated access (Type::member) or a field of a
+        // computed value: lower the base, then the field.
+        atom base: str = mirb_lower_expr(body, ctx, nodes, node.a)
+        return mirb_emit_operand(body, ctx, "other", temp, node.text, base, "", idx, node.lo)
+    }
+    // No decomposition yet (f-string parts live inside the
+    // string token, vortex/yield shapes, ...): record the
+    // place reads inside, then define the temporary.
+    mirb_collect_place_reads(body, ctx, nodes, node.a)
+    mirb_collect_place_reads(body, ctx, nodes, node.b)
+    return mirb_emit_operand(body, ctx, "other", temp, ast_kind_name(node.kind), "", "", idx, node.lo)
+}
+
+// Lower every statement and terminator expression in the
+// CFG, block by block in evaluation order. Idempotent: a
+// body that already carries operands is left alone.
+pulse mir_lower_operands(nodes: ref Vec<Node>, body: mut_ref MirBody) -> int {
+    if body.operands.len() > 0 { return body.operands.len() }
+    shadow bi: int = 0
+    while bi < body.blocks.len() {
+        atom block = body.blocks.get(bi)
+        shadow op_start: int = body.operands.len()
+        shadow si: int = block.first
+        while si < block.first + block.count {
+            atom stmt = body.stmts.get(si)
+            if stmt.expr >= 0 && stmt.kind != "bind" && stmt.kind != "for_elem" {
+                shadow ctx: MirOperandCtx = spawn MirOperandCtx { owner: block.owner block: bi stmt: si }
+                mirb_lower_expr(body, ctx, nodes, stmt.expr)
+            }
+            si += 1
+        }
+        if block.cond >= 0 {
+            atom cond_node = nodes.get(block.cond)
+            if cond_node.kind != ND_DIVERGE && cond_node.kind != ND_FOR {
+                shadow ctx: MirOperandCtx = spawn MirOperandCtx { owner: block.owner block: bi stmt: -1 }
+                mirb_lower_expr(body, ctx, nodes, block.cond)
+            }
+        }
+        shadow rec = body.blocks.get(bi)
+        rec.op_first = op_start
+        rec.op_count = body.operands.len() - op_start
+        body.blocks.set(bi, rec)
+        bi += 1
+    }
+    return body.operands.len()
+}
