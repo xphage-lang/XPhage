@@ -188,19 +188,23 @@ pulse ty_parse_inner(tys: mut_ref Vec<Ty>, text: str, p: mut_ref TyParser, param
     if ch == "(" {
         p.pos += 1
         shadow elems: Vec<int> = spawn Vec<int> {}
+        shadow saw_comma: bool = false
         while true {
             ty_skip_space(text, p)
             if ty_peek(text, p) == ")" { break }
             elems.push(ty_parse_inner(tys, text, p, params))
             ty_skip_space(text, p)
             if ty_peek(text, p) == "," {
+                saw_comma = true
                 p.pos += 1
             } else {
                 break
             }
         }
         if ty_peek(text, p) == ")" { p.pos += 1 }
-        if elems.len() == 1 { return elems.get(0) }
+        // `(int)` is grouping; `(int,)` is the one-element
+        // tuple and `()` the unit tuple.
+        if elems.len() == 1 && !saw_comma { return elems.get(0) }
         atom idx: int = ty_new(tys, TY_TUPLE, "")
         shadow ty = tys.get(idx)
         shadow i: int = 0
