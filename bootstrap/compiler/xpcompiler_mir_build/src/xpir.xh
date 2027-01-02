@@ -1,22 +1,39 @@
 // xpcompiler_mir_build/xpir -- the --emit=ir XPIR text dump,
-// stage 0's format (xphage_middle dump_ir) for the core
-// surface: pulses over int/float/bool/char/str, locals,
-// assignment, arithmetic/comparison/logic, named calls,
-// beam, if/elif/else, while with break/continue, return,
-// and top-level scalar globals with a synthesised main.
-// Temp and label numbering share one module counter, as
-// stage 0's lowering does; alloca versions (__vN) have
-// their own. Anything outside this surface (forge/enum/
-// impl, generics, closures, containers, spawn, field/index,
-// probe, for, pipeline, tuple, cast, f-strings, sized or
-// extended numerics) fails loudly by name -- a partial dump
-// that silently differs from stage 0's would be worse than
-// none. Widening this surface is widening the match, never
-// approximating it.
+// stage 0's format (xphage_middle dump_ir) over the full
+// surface stage 0 emits: forge/enum/impl/nexus, generics
+// (specialisations demanded, sorted and appended as stage
+// 0's monomorphiser appends them), closures and pulse
+// values, containers, spawn/field/index, probe, for,
+// pipeline, tuple, cast, f-strings and sized numerics,
+// over own and ~link-ed declarations alike. Temp and label
+// numbering share one module counter, alloca versions
+// (__vN) have their own, exactly as stage 0's lowering
+// allocates them; section order (logic, then execution)
+// matches stage 0's section split. Anything that cannot
+// be matched (an uninferrable generic argument, an
+// ambient/async construct with no XPIR shape here) fails
+// loudly by name -- a partial dump that silently differs
+// from stage 0's would be worse than none.
+//
+// Expression lowering lives in xpir_expr.xh, statement
+// lowering in xpir_stmt.xh; this file owns the context,
+// type-text handling, declaration lookup, generic demand
+// and the module walk.
 
 forge XpirResult {
     text: str = ""
     error: str = ""
+    // Bounds-check elimination counts over the dump, for
+    // the layout report's proof line.
+    bce_eliminated: int = 0
+    bce_total: int = 0
+    // Demanded generic specialisations, for the layout
+    // report's forge/enum declaration list.
+    spec_names: Vec<str> = spawn Vec<str> {}
+    spec_kinds: Vec<str> = spawn Vec<str> {}
+    spec_nodes: Vec<int> = spawn Vec<int> {}
+    spec_substs: Vec<str> = spawn Vec<str> {}
+    spec_targets: Vec<str> = spawn Vec<str> {}
 }
 
 forge XpirCtx {
@@ -24,20 +41,70 @@ forge XpirCtx {
     error: str = ""
     counter: int = 0
     versions: int = 0
-    local_names: Vec<str>
-    local_slots: Vec<str>
-    local_tys: Vec<str>
-    global_names: Vec<str>
-    global_tys: Vec<str>
-    pulse_names: Vec<str>
-    pulse_ret_tys: Vec<str>
-    loop_cond: Vec<str>
-    loop_end: Vec<str>
+    closure_counter: int = 0
+    probe_binds: int = 1
+    propagate_counter: int = 0
+    db: DeclDb = spawn DeclDb {}
+    local_names: Vec<str> = spawn Vec<str> {}
+    local_slots: Vec<str> = spawn Vec<str> {}
+    local_tys: Vec<str> = spawn Vec<str> {}
+    global_names: Vec<str> = spawn Vec<str> {}
+    global_tys: Vec<str> = spawn Vec<str> {}
+    global_flux: Vec<bool> = spawn Vec<bool> {}
+    // Current generic substitution (a specialisation body)
+    // and receiver/return types, saved around nested work.
+    subst_names: Vec<str> = spawn Vec<str> {}
+    subst_vals: Vec<str> = spawn Vec<str> {}
+    self_ty: str = ""
+    ret_ty: str = ""
+    loop_continue: Vec<str> = spawn Vec<str> {}
+    loop_end: Vec<str> = spawn Vec<str> {}
+    loop_capsule_depths: Vec<int> = spawn Vec<int> {}
+    capsule_depth: int = 0
+    finally_blocks: Vec<int> = spawn Vec<int> {}
+    finally_loop_depths: Vec<int> = spawn Vec<int> {}
+    finally_capsule_depths: Vec<int> = spawn Vec<int> {}
+    finally_snapshots: Vec<str> = spawn Vec<str> {}
+    // Lifted closure/pulse-value bodies created while
+    // lowering the current function; stage 0 appends each
+    // to the module at creation, so they print after the
+    // enclosing function, in creation order.
+    lifted: Vec<str> = spawn Vec<str> {}
+    // Demanded generic specialisations, by mangled name.
+    spec_names: Vec<str> = spawn Vec<str> {}
+    spec_kinds: Vec<str> = spawn Vec<str> {}
+    spec_nodes: Vec<int> = spawn Vec<int> {}
+    spec_substs: Vec<str> = spawn Vec<str> {}
+    spec_targets: Vec<str> = spawn Vec<str> {}
+    // Pulse-value wrapper cache: target -> lifted name.
+    wrapper_targets: Vec<str> = spawn Vec<str> {}
+    wrapper_names: Vec<str> = spawn Vec<str> {}
+    // Per-function ref/mut_ref parameter flags ("010"),
+    // recorded for bounds-check elimination: the dump text
+    // alone loses the qualifier (every aggregate parameter
+    // prints as struct).
+    fn_ref_names: Vec<str> = spawn Vec<str> {}
+    fn_ref_flags: Vec<str> = spawn Vec<str> {}
+    // Locals bound from a `?` propagation without an
+    // annotation: stage 0's numeric annotation gives them
+    // no type, so a cast from one prints no from=.
+    propagate_bound: Vec<str> = spawn Vec<str> {}
 }
 
 pulse xpir_fail(ctx: mut_ref XpirCtx, what: str) -> int {
     if ctx.error == "" { ctx.error = what }
     return 0
+}
+
+pulse xpir_record_fn_refs(ctx: mut_ref XpirCtx, name: str, flags: str) -> int {
+    ctx.fn_ref_names.push(name)
+    ctx.fn_ref_flags.push(flags)
+    return ctx.fn_ref_names.len()
+}
+
+pulse xpir_ref_flag(ty: str) -> str {
+    if str_starts_with(ty, "ref ") || str_starts_with(ty, "mut_ref ") { return "1" }
+    return "0"
 }
 
 pulse xpir_line(ctx: mut_ref XpirCtx, text: str) -> int {
@@ -57,605 +124,1004 @@ pulse xpir_label(ctx: mut_ref XpirCtx, base: str) -> str {
     return f"{base}_{n}"
 }
 
-// Stage 0's IR type spellings for the core surface; ""
-// outside it.
-pulse xpir_ir_type(ty: str) -> str {
-    if ty == "int" { return "i64" }
-    if ty == "float" || ty == "double" || ty == "f64" { return "f64" }
-    if ty == "bool" { return "i1" }
-    if ty == "char" { return "struct" }
-    if ty == "str" { return "str" }
-    if ty == "void" || ty == "" { return "auto" }
-    return ""
+pulse xpir_is_ident_byte(b: int) -> bool {
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    if b >= 48 && b <= 57 { return true }
+    return b == 95
 }
 
-pulse xpir_is_core_type(ty: str) -> bool {
-    return ty == "int" || ty == "float" || ty == "double" || ty == "f64" || ty == "bool" || ty == "char" || ty == "str"
-}
-
-// The inferred local type of an initializer shape, for the
-// alloca comment; "" when the shape does not say (the
-// caller then fails loudly rather than guessing).
-pulse xpir_infer_ty(ctx: ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> str {
-    if idx < 0 { return "" }
-    atom node = nodes.get(idx)
-    if node.kind == ND_INT { return "int" }
-    if node.kind == ND_FLOAT { return "float" }
-    if node.kind == ND_STR { return "str" }
-    if node.kind == ND_BOOL { return "bool" }
-    if node.kind == ND_CHAR { return "char" }
-    if node.kind == ND_IDENT {
-        shadow i: int = ctx.local_names.len() - 1
-        while i >= 0 {
-            if ctx.local_names.get(i) == node.text { return ctx.local_tys.get(i) }
-            i -= 1
-        }
-        i = 0
-        while i < ctx.global_names.len() {
-            if ctx.global_names.get(i) == node.text { return ctx.global_tys.get(i) }
-            i += 1
-        }
-        return ""
-    }
-    if node.kind == ND_UNARY { return xpir_infer_ty(ctx, nodes, node.a) }
-    if node.kind == ND_BINARY {
-        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "&&" || node.text == "||" {
-            return "bool"
-        }
-        atom left: str = xpir_infer_ty(ctx, nodes, node.a)
-        if left != "" { return left }
-        return xpir_infer_ty(ctx, nodes, node.b)
-    }
-    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
-        shadow i: int = 0
-        while i < ctx.pulse_names.len() {
-            if ctx.pulse_names.get(i) == nodes.get(node.a).text {
-                return ctx.pulse_ret_tys.get(i)
+// Whole-word replacement in type text (stage 0's
+// substitute_type_string): T inside Vec<T> is replaced,
+// Team is not.
+pulse xpir_replace_word(text: str, word: str, repl: str) -> str {
+    if word == "" { return text }
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < text.len() {
+        shadow b: int = cast(text.byte_at(i), int)
+        if xpir_is_ident_byte(b) && (i == 0 || !xpir_is_ident_byte(cast(text.byte_at(i - 1), int))) {
+            shadow j: int = i
+            while j < text.len() && xpir_is_ident_byte(cast(text.byte_at(j), int)) { j += 1 }
+            atom found: str = text.slice(i, j)
+            if found == word {
+                out = f"{out}{repl}"
+            } else {
+                out = f"{out}{found}"
             }
+            i = j
+        } else {
+            out = f"{out}{text.slice(i, i + 1)}"
             i += 1
         }
     }
-    return ""
+    return out
+}
+
+// Canonical written type: stage 0 canonicalises i64/f64/
+// byte to int/float/u8 before lowering, and type text
+// prints with ", " between arguments.
+pulse xpir_norm_ty(text: str) -> str {
+    shadow t: str = str_trim(text)
+    t = xpir_replace_word(t, "i64", "int")
+    t = xpir_replace_word(t, "f64", "float")
+    t = xpir_replace_word(t, "byte", "u8")
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < t.len() {
+        shadow b: int = cast(t.byte_at(i), int)
+        out = f"{out}{t.slice(i, i + 1)}"
+        if b == 44 && i + 1 < t.len() && t.byte_at(i + 1) != 32u8 {
+            out = f"{out} "
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse xpir_strip_qual(text: str) -> str {
+    shadow t: str = str_trim(text)
+    if str_starts_with(t, "ref ") { return xpir_strip_qual(t.slice(4, t.len())) }
+    if str_starts_with(t, "mut_ref ") { return xpir_strip_qual(t.slice(8, t.len())) }
+    if str_starts_with(t, "own ") { return xpir_strip_qual(t.slice(4, t.len())) }
+    return t
+}
+
+// Apply the current substitution and Self to written type
+// text, then canonicalise.
+pulse xpir_ty(ctx: ref XpirCtx, text: str) -> str {
+    shadow t: str = text
+    shadow i: int = 0
+    while i < ctx.subst_names.len() {
+        t = xpir_replace_word(t, ctx.subst_names.get(i), ctx.subst_vals.get(i))
+        i += 1
+    }
+    if ctx.self_ty != "" {
+        t = xpir_replace_word(t, "Self", ctx.self_ty)
+    }
+    return xpir_norm_ty(t)
+}
+
+// Stage 0's mangle_name: base__arg__arg, every
+// non-alphanumeric byte of an argument an underscore.
+pulse xpir_mangle_arg(arg_in: str) -> str {
+    return xpir_norm_ty(arg_in)
+}
+
+pulse xpir_mangle(base: str, args: ref Vec<str>) -> str {
+    shadow out: str = base
+    shadow i: int = 0
+    while i < args.len() {
+        out = f"{out}__"
+        atom arg: str = xpir_mangle_arg(args.get(i))
+        shadow j: int = 0
+        while j < arg.len() {
+            shadow b: int = cast(arg.byte_at(j), int)
+            shadow alnum: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            if alnum {
+                out = f"{out}{arg.slice(j, j + 1)}"
+            } else {
+                out = f"{out}_"
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return out
+}
+
+// Split a generic type text into head and arguments;
+// arguments empty when the text is not generic-shaped.
+pulse xpir_type_args(text: str, args: mut_ref Vec<str>) -> str {
+    shadow t: str = xpir_strip_qual(xpir_norm_ty(text))
+    atom lt: int = str_find(t, "<")
+    if lt <= 0 || t.slice(t.len() - 1, t.len()) != ">" { return defs_type_head(t) }
+    shadow inner: Vec<str> = spawn Vec<str> {}
+    tc_split_payload(t.slice(lt + 1, t.len() - 1), inner)
+    shadow i: int = 0
+    while i < inner.len() {
+        args.push(xpir_norm_ty(inner.get(i)))
+        i += 1
+    }
+    return str_trim(t.slice(0, lt))
+}
+
+// The display name of a type in the dump: a generic user
+// type (or Option/Result) is its mangled specialisation,
+// containers keep their bracket form, a closure type its
+// pulse(...) spelling.
+pulse xpir_display_ty(ctx: ref XpirCtx, text: str) -> str {
+    shadow t: str = xpir_ty(ctx, text)
+    atom bare: str = xpir_strip_qual(t)
+    if str_starts_with(bare, "pulse(") || str_starts_with(bare, "(") {
+        return t
+    }
+    shadow args: Vec<str> = spawn Vec<str> {}
+    atom head: str = xpir_type_args(bare, args)
+    if args.len() == 0 { return t }
+    if head == "Vec" || head == "Map" || head == "Set" {
+        return t
+    }
+    shadow qual: str = ""
+    if t != bare { qual = t.slice(0, t.len() - bare.len()) }
+    return f"{qual}{xpir_mangle(head, args)}"
+}
+
+// Stage 0's map_type for the dump.
+pulse xpir_ir_type(ctx: ref XpirCtx, text: str) -> str {
+    atom raw: str = xpir_ty(ctx, text)
+    if str_starts_with(raw, "ref ") || str_starts_with(raw, "mut_ref ") || str_starts_with(raw, "own ") || str_starts_with(raw, "*") { return "struct" }
+    shadow t: str = xpir_strip_qual(raw)
+    if t == "" { return "auto" }
+    if t == "int" { return "i64" }
+    if t == "float" || t == "double" { return "f64" }
+    if t == "bool" { return "i1" }
+    if t == "str" { return "str" }
+    if t == "void" { return "void" }
+    if str_starts_with(t, "pulse(") { return "fn" }
+    return "struct"
+}
+
+pulse xpir_is_sized_ty(text: str) -> bool {
+    shadow t: str = xpir_strip_qual(xpir_norm_ty(text))
+    return t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" || t == "i8" || t == "i16" || t == "i32" || t == "isize" || t == "f32" || t == "char" || t == "decimal" || t == "bigint" || ty_is_simd_name(t)
+}
+
+// Demand a generic specialisation; recorded once, emitted
+// after the own items in sorted order. `subst` encodes
+// name=value pairs joined by ';'.
+pulse xpir_demand(ctx: mut_ref XpirCtx, kind: str, mangled: str, node: int, subst: str, target: str) -> int {
+    shadow i: int = 0
+    while i < ctx.spec_names.len() {
+        if ctx.spec_names.get(i) == mangled && ctx.spec_kinds.get(i) == kind { return 0 }
+        i += 1
+    }
+    ctx.spec_names.push(mangled)
+    ctx.spec_kinds.push(kind)
+    ctx.spec_nodes.push(node)
+    ctx.spec_substs.push(subst)
+    ctx.spec_targets.push(target)
+    return 1
+}
+
+pulse xpir_subst_encode(names: ref Vec<str>, vals: ref Vec<str>) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < names.len() && i < vals.len() {
+        if out != "" { out = f"{out};" }
+        out = f"{out}{names.get(i)}={vals.get(i)}"
+        i += 1
+    }
+    return out
+}
+
+pulse xpir_subst_decode(text: str, names: mut_ref Vec<str>, vals: mut_ref Vec<str>) -> int {
+    shadow start: int = 0
+    shadow i: int = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 59u8 {
+            if i > start {
+                atom pair: str = text.slice(start, i)
+                atom eq: int = str_find(pair, "=")
+                if eq > 0 {
+                    names.push(pair.slice(0, eq))
+                    vals.push(pair.slice(eq + 1, pair.len()))
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return names.len()
+}
+
+// Demand the specialisation a generic type text names, if
+// it is a user generic forge/enum (Option/Result have no
+// declaration to emit). Returns the display name.
+pulse xpir_demand_type(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, text: str) -> str {
+    atom display: str = xpir_display_ty(ctx, text)
+    atom bare: str = xpir_strip_qual(xpir_ty(ctx, text))
+    shadow args: Vec<str> = spawn Vec<str> {}
+    atom head: str = xpir_type_args(bare, args)
+    if args.len() == 0 { return display }
+    if head == "Vec" || head == "Map" || head == "Set" {
+        shadow i: int = 0
+        while i < args.len() {
+            xpir_demand_type(ctx, nodes, args.get(i))
+            i += 1
+        }
+        return display
+    }
+    shadow decl: int = defs_forge(ctx.db, head)
+    shadow kind: str = "forge"
+    if decl < 0 {
+        decl = defs_enum(ctx.db, head)
+        kind = "enum"
+    }
+    if decl >= 0 && nodes.get(decl).generics != "" {
+        shadow names: Vec<str> = spawn Vec<str> {}
+        shadow bounds: Vec<str> = spawn Vec<str> {}
+        generics_parse(nodes.get(decl).generics, names, bounds)
+        if names.len() == args.len() {
+            xpir_demand(ctx, kind, xpir_mangle(head, args), decl, xpir_subst_encode(names, args), "")
+        }
+    }
+    shadow i: int = 0
+    while i < args.len() {
+        xpir_demand_type(ctx, nodes, args.get(i))
+        i += 1
+    }
+    return display
+}
+
+// A local's slot and written type, innermost first.
+pulse xpir_local_index(ctx: ref XpirCtx, name: str) -> int {
+    shadow i: int = ctx.local_names.len() - 1
+    while i >= 0 {
+        if ctx.local_names.get(i) == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+pulse xpir_global_index(ctx: ref XpirCtx, name: str) -> int {
+    shadow i: int = 0
+    while i < ctx.global_names.len() {
+        if ctx.global_names.get(i) == name { return i }
+        i += 1
+    }
+    return -1
 }
 
 pulse xpir_lookup(ctx: ref XpirCtx, name: str) -> str {
-    shadow i: int = ctx.local_names.len() - 1
-    while i >= 0 {
-        if ctx.local_names.get(i) == name { return ctx.local_slots.get(i) }
-        i -= 1
-    }
-    i = 0
-    while i < ctx.global_names.len() {
-        if ctx.global_names.get(i) == name { return f"%{name}" }
-        i += 1
-    }
+    atom local: int = xpir_local_index(ctx, name)
+    if local >= 0 { return ctx.local_slots.get(local) }
+    if xpir_global_index(ctx, name) >= 0 { return f"%{name}" }
     return ""
 }
 
-// A string literal's XPIR operand: std::string("...", N)
-// with N the byte length of the unescaped value. Escapes
-// stage 0 keeps verbatim in the dump stay verbatim here;
-// the length counts each escape as one byte.
-pulse xpir_str_operand(text: str) -> str {
-    shadow inner: str = text
-    if inner.len() >= 2 && inner.byte_at(0) == 34u8 {
-        inner = inner.slice(1, inner.len() - 1)
-    }
-    shadow bytes: int = 0
-    shadow i: int = 0
-    while i < inner.len() {
-        if inner.byte_at(i) == 92u8 && i + 1 < inner.len() {
-            i += 1
-        }
-        bytes += 1
-        i += 1
-    }
-    return f"std::string(\"{inner}\", {bytes})"
-}
-
-pulse xpir_char_operand(text: str) -> str {
-    shadow inner: str = text
-    if inner.len() >= 2 && inner.byte_at(0) == 39u8 {
-        inner = inner.slice(1, inner.len() - 1)
-    }
-    if inner.len() >= 2 && inner.byte_at(0) == 92u8 {
-        atom esc: int = cast(inner.byte_at(1), int)
-        if esc == 110 { return "10@char" }
-        if esc == 116 { return "9@char" }
-        if esc == 114 { return "13@char" }
-        if esc == 48 { return "0@char" }
-        return f"{esc}@char"
-    }
-    if inner.len() > 0 {
-        // First UTF-8 scalar, as stage 0 stores it.
-        atom b0: int = cast(inner.byte_at(0), int)
-        if b0 < 128 { return f"{b0}@char" }
-        if b0 >= 240 && inner.len() >= 4 {
-            atom cp: int = (b0 - 240) * 262144 + (cast(inner.byte_at(1), int) - 128) * 4096 + (cast(inner.byte_at(2), int) - 128) * 64 + (cast(inner.byte_at(3), int) - 128)
-            return f"{cp}@char"
-        }
-        if b0 >= 224 && inner.len() >= 3 {
-            atom cp: int = (b0 - 224) * 4096 + (cast(inner.byte_at(1), int) - 128) * 64 + (cast(inner.byte_at(2), int) - 128)
-            return f"{cp}@char"
-        }
-        if inner.len() >= 2 {
-            atom cp: int = (b0 - 192) * 64 + (cast(inner.byte_at(1), int) - 128)
-            return f"{cp}@char"
-        }
-    }
-    return "0@char"
-}
-
-pulse xpir_binary_op(op: str) -> str {
-    if op == "+" { return "add" }
-    if op == "-" { return "sub" }
-    if op == "*" { return "mul" }
-    if op == "/" { return "div" }
-    if op == "%" { return "mod" }
-    if op == "==" { return "eq" }
-    if op == "!=" { return "ne" }
-    if op == "<" { return "lt" }
-    if op == ">" { return "gt" }
-    if op == "<=" { return "le" }
-    if op == ">=" { return "ge" }
-    // Stage 0's lowering names shift/bitwise `add` in the
-    // dump (the operator rides in the comment); matching
-    // the dump means keeping that spelling.
-    if op == "<<" || op == ">>" || op == "&" || op == "|" || op == "^" { return "add" }
-    return ""
-}
-
-// Lower an expression to its operand text, emitting any
-// instructions it needs. "" with ctx.error set outside the
-// core surface.
-pulse xpir_expr(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> str {
-    if idx < 0 {
-        xpir_fail(ctx, "missing expression")
-        return ""
-    }
-    atom node = nodes.get(idx)
-    if node.kind == ND_INT {
-        if node.aux != "" && node.aux != "int" {
-            xpir_fail(ctx, f"sized integer literal {node.text}")
-            return ""
-        }
-        return node.text
-    }
-    if node.kind == ND_FLOAT { return node.text }
-    if node.kind == ND_BOOL { return node.text }
-    if node.kind == ND_CHAR { return xpir_char_operand(node.text) }
-    if node.kind == ND_STR {
-        if str_contains(node.text, "{") {
-            xpir_fail(ctx, "f-string interpolation")
-            return ""
-        }
-        return xpir_str_operand(node.text)
-    }
-    if node.kind == ND_IDENT {
-        atom slot: str = xpir_lookup(ctx, node.text)
-        if slot == "" {
-            xpir_fail(ctx, f"name {node.text}")
-            return ""
-        }
-        return slot
-    }
-    if node.kind == ND_UNARY {
-        atom operand: str = xpir_expr(ctx, nodes, node.a)
-        if ctx.error != "" { return "" }
-        atom temp: str = xpir_temp(ctx)
-        if node.text == "-" {
-            xpir_line(ctx, f"  {temp} = sub 0 {operand} ; -")
-            return temp
-        }
-        if node.text == "!" {
-            xpir_line(ctx, f"  {temp} = not {operand} ; !")
-            return temp
-        }
-        if node.text == "~" {
-            xpir_line(ctx, f"  {temp} = not {operand} ; bitwise")
-            return temp
-        }
-        if node.text == "+" { return operand }
-        xpir_fail(ctx, f"unary operator {node.text}")
-        return ""
-    }
-    if node.kind == ND_BINARY {
-        if node.text == "&&" || node.text == "||" {
-            return xpir_logic(ctx, nodes, idx)
-        }
-        atom opcode: str = xpir_binary_op(node.text)
-        if opcode == "" {
-            xpir_fail(ctx, f"operator {node.text}")
-            return ""
-        }
-        atom left: str = xpir_expr(ctx, nodes, node.a)
-        if ctx.error != "" { return "" }
-        atom right: str = xpir_expr(ctx, nodes, node.b)
-        if ctx.error != "" { return "" }
-        atom temp: str = xpir_temp(ctx)
-        xpir_line(ctx, f"  {temp} = {opcode} {left} {right} ; {node.text}")
-        return temp
-    }
-    if node.kind == ND_CALL {
-        atom callee = nodes.get(node.a)
-        if callee.kind != ND_IDENT {
-            xpir_fail(ctx, "call through a non-pulse callee")
-            return ""
-        }
-        if callee.text == "cast" {
-            xpir_fail(ctx, "cast")
-            return ""
-        }
-        shadow args: str = ""
-        shadow arg: int = node.b
-        while arg >= 0 {
-            atom operand: str = xpir_expr(ctx, nodes, arg)
-            if ctx.error != "" { return "" }
-            if args != "" { args = f"{args} " }
-            args = f"{args}{operand}"
-            arg = nodes.get(arg).c
-        }
-        atom temp: str = xpir_temp(ctx)
-        if args == "" {
-            xpir_line(ctx, f"  {temp} = call ; {callee.text}")
-        } else {
-            xpir_line(ctx, f"  {temp} = call {args} ; {callee.text}")
-        }
-        return temp
-    }
-    xpir_fail(ctx, f"expression {ast_kind_name(node.kind)}")
-    return ""
-}
-
-// Short-circuit && / ||, stage 0's exact block shape.
-pulse xpir_logic(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> str {
-    atom node = nodes.get(idx)
-    atom left: str = xpir_expr(ctx, nodes, node.a)
-    if ctx.error != "" { return "" }
-    atom temp: str = xpir_temp(ctx)
-    // The comment is && even for ||, as stage 0 dumps it.
-    xpir_line(ctx, f"  {temp} = and {left} true ; &&")
-    if node.text == "&&" {
-        atom rhs_label: str = xpir_label(ctx, "and_rhs")
-        atom end_label: str = xpir_label(ctx, "and_end")
-        xpir_line(ctx, f"  brcond {temp} {rhs_label} {end_label}")
-        xpir_line(ctx, f"{rhs_label}:")
-        atom right: str = xpir_expr(ctx, nodes, node.b)
-        if ctx.error != "" { return "" }
-        xpir_line(ctx, f"  {temp} = and {right} true ; &&")
-        xpir_line(ctx, f"  br {end_label}")
-        xpir_line(ctx, f"{end_label}:")
-        return temp
-    }
-    // The rhs label takes the lower number, the end label
-    // the next, and the branch names end first.
-    atom rhs_label: str = xpir_label(ctx, "or_rhs")
-    atom end_label: str = xpir_label(ctx, "or_end")
-    xpir_line(ctx, f"  brcond {temp} {end_label} {rhs_label}")
-    xpir_line(ctx, f"{rhs_label}:")
-    atom right: str = xpir_expr(ctx, nodes, node.b)
-    if ctx.error != "" { return "" }
-    xpir_line(ctx, f"  {temp} = and {right} true ; &&")
-    xpir_line(ctx, f"  br {end_label}")
-    xpir_line(ctx, f"{end_label}:")
-    return temp
-}
-
-pulse xpir_block(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, block: int) -> int {
-    if block < 0 { return 0 }
-    shadow stmt: int = nodes.get(block).a
-    while stmt >= 0 {
-        xpir_stmt(ctx, nodes, stmt)
-        if ctx.error != "" { return 0 }
-        stmt = nodes.get(stmt).c
-    }
-    return 0
-}
-
-pulse xpir_stmt(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> int {
-    atom node = nodes.get(idx)
-    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
-        if node.value != 0 {
-            xpir_fail(ctx, f"flux binding {node.text}")
-            return 0
-        }
-        shadow ty: str = node.aux
-        if ty == "" { ty = xpir_infer_ty(ctx, nodes, node.a) }
-        if !xpir_is_core_type(ty) {
-            xpir_fail(ctx, f"binding {node.text} of type {ty}")
-            return 0
-        }
-        // The initializer lowers before the alloca, as
-        // stage 0 orders it.
-        shadow operand: str = ""
-        if node.a >= 0 {
-            operand = xpir_expr(ctx, nodes, node.a)
-            if ctx.error != "" { return 0 }
-        }
+// Declare a local slot: %name__vN, skipping a version
+// whose slot text is already in use, as stage 0 does.
+pulse xpir_declare_local(ctx: mut_ref XpirCtx, name: str, ty: str) -> str {
+    shadow slot: str = ""
+    shadow taken: bool = true
+    while taken {
         atom version: int = ctx.versions
         ctx.versions += 1
-        atom slot: str = f"%{node.text}__v{version}"
-        xpir_line(ctx, f"  {slot} = alloca ; {ty}")
-        if node.a >= 0 {
-            xpir_line(ctx, f"  store {operand} {slot} ; {node.text}")
+        slot = f"%{name}__v{version}"
+        taken = false
+        shadow i: int = 0
+        while i < ctx.local_slots.len() {
+            if ctx.local_slots.get(i) == slot { taken = true }
+            i += 1
         }
-        ctx.local_names.push(node.text)
-        ctx.local_slots.push(slot)
-        ctx.local_tys.push(ty)
-        return 0
     }
-    if node.kind == ND_ASSIGN {
-        atom target = nodes.get(node.a)
-        if target.kind != ND_IDENT {
-            xpir_fail(ctx, "assignment to a non-name target")
-            return 0
-        }
-        atom slot: str = xpir_lookup(ctx, target.text)
-        if slot == "" {
-            xpir_fail(ctx, f"name {target.text}")
-            return 0
-        }
-        if node.text == "=" {
-            atom operand: str = xpir_expr(ctx, nodes, node.b)
-            if ctx.error != "" { return 0 }
-            xpir_line(ctx, f"  store {operand} {slot}")
-            return 0
-        }
-        atom base_op: str = node.text.slice(0, node.text.len() - 1)
-        atom opcode: str = xpir_binary_op(base_op)
-        if opcode == "" {
-            xpir_fail(ctx, f"compound assignment {node.text}")
-            return 0
-        }
-        atom operand: str = xpir_expr(ctx, nodes, node.b)
-        if ctx.error != "" { return 0 }
-        atom temp: str = xpir_temp(ctx)
-        xpir_line(ctx, f"  {temp} = {opcode} {slot} {operand} ; {base_op}")
-        xpir_line(ctx, f"  store {temp} {slot}")
-        return 0
-    }
-    if node.kind == ND_EXPR_STMT {
-        if node.text == "beam" {
-            if node.a < 0 {
-                xpir_fail(ctx, "bare beam")
-                return 0
-            }
-            atom operand: str = xpir_expr(ctx, nodes, node.a)
-            if ctx.error != "" { return 0 }
-            xpir_line(ctx, f"  beam {operand}")
-            return 0
-        }
-        if node.text == "break" || node.text == "continue" {
-            if ctx.loop_cond.len() == 0 {
-                xpir_fail(ctx, f"{node.text} outside a loop")
-                return 0
-            }
-            if node.text == "break" {
-                xpir_line(ctx, f"  br {ctx.loop_end.get(ctx.loop_end.len() - 1)}")
-            } else {
-                xpir_line(ctx, f"  br {ctx.loop_cond.get(ctx.loop_cond.len() - 1)}")
-            }
-            return 0
-        }
-        if node.a >= 0 {
-            xpir_expr(ctx, nodes, node.a)
-        }
-        return 0
-    }
-    if node.kind == ND_RETURN {
-        if node.a < 0 {
-            return 0
-        }
-        atom operand: str = xpir_expr(ctx, nodes, node.a)
-        if ctx.error != "" { return 0 }
-        xpir_line(ctx, f"  ret {operand}")
-        return 0
-    }
-    if node.kind == ND_IF {
-        return xpir_if(ctx, nodes, idx, "")
-    }
-    if node.kind == ND_WHILE {
-        atom cond_label: str = xpir_label(ctx, "while_cond")
-        atom body_label: str = xpir_label(ctx, "while_body")
-        atom end_label: str = xpir_label(ctx, "while_end")
-        xpir_line(ctx, f"  br {cond_label}")
-        xpir_line(ctx, f"{cond_label}:")
-        atom cond: str = xpir_expr(ctx, nodes, node.a)
-        if ctx.error != "" { return 0 }
-        xpir_line(ctx, f"  brcond {cond} {body_label} {end_label}")
-        xpir_line(ctx, f"{body_label}:")
-        ctx.loop_cond.push(cond_label)
-        ctx.loop_end.push(end_label)
-        xpir_block(ctx, nodes, node.b)
-        shadow popped_cond: str = ctx.loop_cond.pop()
-        shadow popped_end: str = ctx.loop_end.pop()
-        if ctx.error != "" { return 0 }
-        xpir_line(ctx, f"  br {cond_label}")
-        xpir_line(ctx, f"{end_label}:")
-        return 0
-    }
-    if node.kind == ND_BLOCK {
-        return xpir_block(ctx, nodes, idx)
-    }
-    xpir_fail(ctx, f"statement {ast_kind_name(node.kind)}")
-    return 0
+    ctx.local_names.push(name)
+    ctx.local_slots.push(slot)
+    ctx.local_tys.push(ty)
+    return slot
 }
 
-// if/elif/else. An elif is a nested if in the else block
-// sharing the outer end label, with elif_then/elif_else
-// labels, as stage 0 lowers it.
-pulse xpir_if(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, shared_end: str) -> int {
-    atom node = nodes.get(idx)
-    atom cond: str = xpir_expr(ctx, nodes, node.a)
-    if ctx.error != "" { return 0 }
-    shadow then_label: str = ""
-    shadow else_label: str = ""
-    shadow end_label: str = shared_end
-    if shared_end == "" {
-        then_label = xpir_label(ctx, "then")
-        else_label = xpir_label(ctx, "else")
-        end_label = xpir_label(ctx, "end")
-    } else {
-        then_label = xpir_label(ctx, "elif_then")
-        else_label = xpir_label(ctx, "elif_else")
-    }
-    xpir_line(ctx, f"  brcond {cond} {then_label} {else_label}")
-    xpir_line(ctx, f"{then_label}:")
-    xpir_block(ctx, nodes, node.b)
-    if ctx.error != "" { return 0 }
-    xpir_line(ctx, f"  br {end_label}")
-    xpir_line(ctx, f"{else_label}:")
-    shadow else_block: int = -1
-    if node.b >= 0 { else_block = nodes.get(node.b).c }
-    if else_block >= 0 {
-        atom first: int = nodes.get(else_block).a
-        if first >= 0 && nodes.get(first).kind == ND_IF && nodes.get(first).c < 0 {
-            xpir_if(ctx, nodes, first, end_label)
-            if ctx.error != "" { return 0 }
-        } else {
-            xpir_block(ctx, nodes, else_block)
-            if ctx.error != "" { return 0 }
-            xpir_line(ctx, f"  br {end_label}")
-        }
-    } else {
-        xpir_line(ctx, f"  br {end_label}")
-    }
-    if shared_end == "" {
-        xpir_line(ctx, f"{end_label}:")
-    }
-    return 0
-}
-
-pulse xpir_pulse(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> int {
-    atom node = nodes.get(idx)
-    if node.generics != "" {
-        xpir_fail(ctx, f"generic pulse {node.text}")
-        return 0
-    }
-    if node.b < 0 {
-        xpir_fail(ctx, f"declared-only pulse {node.text}")
-        return 0
-    }
-    atom ret_ir: str = xpir_ir_type(node.aux)
-    if ret_ir == "" {
-        xpir_fail(ctx, f"return type {node.aux} of {node.text}")
-        return 0
-    }
-    shadow params: str = ""
-    shadow param: int = node.a
-    atom mark: int = ctx.local_names.len()
-    while param >= 0 {
-        atom param_node = nodes.get(param)
-        if param_node.text == "self" || param_node.a >= 0 {
-            xpir_fail(ctx, f"parameter {param_node.text} of {node.text}")
-            return 0
-        }
-        atom param_ir: str = xpir_ir_type(param_node.aux)
-        if param_ir == "" || param_node.aux == "" {
-            xpir_fail(ctx, f"parameter type {param_node.aux} of {node.text}")
-            return 0
-        }
-        if params != "" { params = f"{params}, " }
-        params = f"{params}{param_ir} %{param_node.text}"
-        ctx.local_names.push(param_node.text)
-        ctx.local_slots.push(f"%{param_node.text}")
-        ctx.local_tys.push(param_node.aux)
-        param = param_node.c
-    }
-    xpir_line(ctx, f"fn @{node.text}({params}) -> {ret_ir} " + "{")
-    xpir_line(ctx, "entry:")
-    xpir_block(ctx, nodes, node.b)
+pulse xpir_truncate_locals(ctx: mut_ref XpirCtx, mark: int) -> int {
     while ctx.local_names.len() > mark {
         shadow popped_name: str = ctx.local_names.pop()
         shadow popped_slot: str = ctx.local_slots.pop()
         shadow popped_ty: str = ctx.local_tys.pop()
     }
-    if ctx.error != "" { return 0 }
+    return ctx.local_names.len()
+}
+
+// The impl declaring a method on a receiver type text, or
+// -1. `assoc` selects associated functions (pulse-marked,
+// no self) against receiver methods. Nexus defaults are
+// found through the nexus impls naming the target.
+pulse xpir_find_method(ctx: ref XpirCtx, nodes: ref Vec<Node>, recv_ty: str, method: str, assoc: bool, out_impl: mut_ref Vec<int>) -> int {
+    atom bare: str = xpir_strip_qual(xpir_norm_ty(recv_ty))
+    shadow recv_args: Vec<str> = spawn Vec<str> {}
+    atom recv_head: str = xpir_type_args(bare, recv_args)
+    shadow i: int = 0
+    while i < ctx.db.impl_nodes.len() {
+        atom impl_node: int = ctx.db.impl_nodes.get(i)
+        atom target: str = ctx.db.impl_target.get(i)
+        shadow target_args: Vec<str> = spawn Vec<str> {}
+        atom target_head: str = xpir_type_args(target, target_args)
+        if target_head == recv_head || target == bare {
+            shadow child: int = nodes.get(impl_node).a
+            while child >= 0 {
+                atom method_node = nodes.get(child)
+                if method_node.text == method {
+                    atom is_assoc: bool = trait_method_is_assoc(nodes, child)
+                    if is_assoc == assoc {
+                        out_impl.push(impl_node)
+                        return child
+                    }
+                }
+                child = method_node.c
+            }
+            // A nexus default the impl does not override.
+            atom nexus_name: str = ctx.db.impl_nexus.get(i)
+            if nexus_name != "" && !assoc {
+                shadow nexus_args: Vec<str> = spawn Vec<str> {}
+                atom nexus_head: str = xpir_type_args(nexus_name, nexus_args)
+                atom nexus_node: int = defs_nexus(ctx.db, nexus_head)
+                if nexus_node >= 0 {
+                    atom found: int = defs_child(nodes, nexus_node, method)
+                    if found >= 0 && nodes.get(found).b >= 0 {
+                        out_impl.push(impl_node)
+                        return found
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Substitution for a method on a generic receiver: the
+// impl's parameters bound by the receiver's arguments,
+// plus Self.
+pulse xpir_method_subst(ctx: ref XpirCtx, nodes: ref Vec<Node>, impl_node: int, recv_ty: str, names: mut_ref Vec<str>, vals: mut_ref Vec<str>) -> int {
+    atom bare: str = xpir_strip_qual(xpir_norm_ty(recv_ty))
+    shadow recv_args: Vec<str> = spawn Vec<str> {}
+    xpir_type_args(bare, recv_args)
+    shadow impl_names: Vec<str> = spawn Vec<str> {}
+    shadow impl_bounds: Vec<str> = spawn Vec<str> {}
+    if impl_node >= 0 {
+        generics_parse(nodes.get(impl_node).generics, impl_names, impl_bounds)
+    }
+    shadow i: int = 0
+    while i < impl_names.len() && i < recv_args.len() {
+        names.push(impl_names.get(i))
+        vals.push(recv_args.get(i))
+        i += 1
+    }
+    names.push("Self")
+    vals.push(bare)
+    return names.len()
+}
+
+pulse xpir_apply_subst(text: str, names: ref Vec<str>, vals: ref Vec<str>) -> str {
+    shadow t: str = text
+    shadow i: int = 0
+    while i < names.len() && i < vals.len() {
+        t = xpir_replace_word(t, names.get(i), vals.get(i))
+        i += 1
+    }
+    return xpir_norm_ty(t)
+}
+
+
+// ── Module walk ──────────────────────────────────────────
+// Stage 0's order: section split (logic, then execution),
+// generic specialisations appended sorted by mangled name
+// with dependency order, lifted closures after their
+// enclosing function. Types print before globals before
+// functions whatever the source order, as dump_ir does.
+
+pulse xpir_pure_literal(nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 { return true }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT || node.kind == ND_FLOAT || node.kind == ND_BOOL || node.kind == ND_STR || node.kind == ND_CHAR { return true }
+    if node.kind == ND_UNARY { return xpir_pure_literal(nodes, node.a) }
+    return false
+}
+
+pulse xpir_literal_text(nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_UNARY {
+        return f"{node.text}{xpir_literal_text(nodes, node.a)}"
+    }
+    if node.kind == ND_BINARY {
+        return f"({xpir_literal_text(nodes, node.a)} {node.text} {xpir_literal_text(nodes, node.b)})"
+    }
+    if node.kind == ND_STR {
+        shadow inner: str = node.text
+        if inner.len() >= 2 && inner.byte_at(0) == 34u8 {
+            inner = inner.slice(1, inner.len() - 1)
+        }
+        return inner
+    }
+    return node.text
+}
+
+pulse xpir_global_ty(ctx: ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    if node.aux != "" { return xpir_ty(ctx, node.aux) }
+    if node.a >= 0 {
+        atom init = nodes.get(node.a)
+        if init.kind == ND_STR { return "str" }
+        if init.kind == ND_INT { return "int" }
+        if init.kind == ND_FLOAT { return "float" }
+        if init.kind == ND_BOOL { return "bool" }
+        if init.kind == ND_CHAR { return "char" }
+        if init.kind == ND_UNARY { return xpir_global_ty(ctx, nodes, node.a) }
+    }
+    return ""
+}
+
+pulse xpir_is_logic(ctx: ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> bool {
+    atom node = nodes.get(idx)
+    if node.kind == ND_FORGE || node.kind == ND_NEXUS || node.kind == ND_ENUM || node.kind == ND_USE || node.kind == ND_REALM { return true }
+    if node.kind == ND_ATOM && node.assoc == 1 { return true }
+    if node.kind == ND_ATOM {
+        if node.a < 0 || xpir_pure_literal(nodes, node.a) { return true }
+        return false
+    }
+    if node.kind == ND_PULSE {
+        return false
+    }
+    return false
+}
+
+pulse xpir_is_global(ctx: ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> bool {
+    atom node = nodes.get(idx)
+    if node.kind == ND_ATOM && node.assoc == 1 { return true }
+    if node.kind == ND_SHADOW && node.value % 2 == 1 { return true }
+    if node.kind == ND_SHADOW { return true }
+    if node.kind == ND_ATOM {
+        return node.a < 0 || xpir_pure_literal(nodes, node.a)
+    }
+    return false
+}
+
+pulse xpir_collect_globals(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, module: int, logic: bool) -> int {
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        if xpir_is_logic(ctx, nodes, item) == logic && xpir_is_global(ctx, nodes, item) {
+            atom node = nodes.get(item)
+            if xpir_global_index(ctx, node.text) < 0 {
+                ctx.global_names.push(node.text)
+                ctx.global_tys.push(xpir_global_ty(ctx, nodes, item))
+                ctx.global_flux.push(node.kind == ND_SHADOW && node.value % 2 == 1)
+            }
+        }
+        item = nodes.get(item).c
+    }
+    return ctx.global_names.len()
+}
+
+pulse xpir_emit_forge_decl(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, display_name: str, subst_names: ref Vec<str>, subst_vals: ref Vec<str>) -> int {
+    atom node = nodes.get(idx)
+    xpir_line(ctx, f"forge {display_name} " + "{")
+    shadow child: int = node.a
+    while child >= 0 {
+        atom field = nodes.get(child)
+        atom field_ty: str = xpir_apply_subst(xpir_norm_ty(field.aux), subst_names, subst_vals)
+        xpir_line(ctx, f"  field {xpir_ir_type(ctx, field_ty)} {field.text}")
+        child = field.c
+    }
     xpir_line(ctx, "}")
     xpir_line(ctx, "")
     return 0
 }
 
-// The whole module dump. `module_name` is the source file's
-// base name, as stage 0 heads the dump.
-pulse xpir_emit_module(nodes: ref Vec<Node>, module: int, module_name: str) -> XpirResult {
-    shadow result: XpirResult = spawn XpirResult {}
-    shadow ctx: XpirCtx = spawn XpirCtx {}
-    xpir_line(ctx, f"; XPhage IR Module: {module_name}")
-    xpir_line(ctx, "; Generated by xphage_middle v0.3.4")
+pulse xpir_emit_nexus_decl(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    xpir_line(ctx, f"nexus {node.text} " + "{")
+    shadow child: int = node.a
+    while child >= 0 {
+        xpir_line(ctx, f"  method {nodes.get(child).text}")
+        child = nodes.get(child).c
+    }
+    xpir_line(ctx, "}")
     xpir_line(ctx, "")
-    shadow has_main: bool = false
-    shadow top_stmts: Vec<int> = spawn Vec<int> {}
-    shadow walk: int = nodes.get(module).a
-    while walk >= 0 {
-        atom scan_node = nodes.get(walk)
-        if scan_node.kind == ND_PULSE {
-            ctx.pulse_names.push(scan_node.text)
-            ctx.pulse_ret_tys.push(scan_node.aux)
-        }
-        walk = scan_node.c
-    }
-    shadow item: int = nodes.get(module).a
-    while item >= 0 {
-        atom node = nodes.get(item)
-        if node.kind == ND_PULSE {
-            if node.text == "main" { has_main = true }
-        } else { if node.kind == ND_ATOM || node.kind == ND_SHADOW {
-            shadow ty: str = node.aux
-            if ty == "" { ty = xpir_infer_ty(ctx, nodes, node.a) }
-            if !xpir_is_core_type(ty) || node.a < 0 {
-                xpir_fail(ctx, f"global {node.text} of type {ty}")
-                result.error = ctx.error
-                return result
-            }
-            atom operand: str = xpir_expr(ctx, nodes, node.a)
-            if ctx.error != "" {
-                result.error = ctx.error
-                return result
-            }
-            xpir_line(ctx, f"@global {xpir_ir_type(ty)} @{node.text} = {operand}")
-            xpir_line(ctx, "")
-            ctx.global_names.push(node.text)
-            ctx.global_tys.push(ty)
-        } else { if node.kind == ND_USE {
-            // A use declaration emits nothing in the dump.
+    return 0
+}
+
+pulse xpir_param_text(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, sig_node: int, subst_names: ref Vec<str>, subst_vals: ref Vec<str>, self_ty: str) -> str {
+    shadow out: str = ""
+    if self_ty != "" {
+        shadow recv_args: Vec<str> = spawn Vec<str> {}
+        atom recv_head: str = xpir_type_args(self_ty, recv_args)
+        if defs_forge(ctx.db, recv_head) >= 0 || defs_enum(ctx.db, recv_head) >= 0 {
+            out = "ptr %self"
         } else {
-            top_stmts.push(item)
-        } } }
-        item = node.c
+            out = f"{xpir_ir_type(ctx, self_ty)} %__self"
+        }
     }
-    item = nodes.get(module).a
-    while item >= 0 {
-        atom node = nodes.get(item)
-        if node.kind == ND_PULSE {
-            xpir_pulse(ctx, nodes, item)
-            if ctx.error != "" {
-                result.error = ctx.error
-                return result
+    shadow param: int = nodes.get(sig_node).a
+    while param >= 0 {
+        atom param_node = nodes.get(param)
+        if param_node.text != "self" {
+            atom param_ty: str = xpir_apply_subst(xpir_norm_ty(param_node.aux), subst_names, subst_vals)
+            if out != "" { out = f"{out}, " }
+            out = f"{out}{xpir_ir_type(ctx, param_ty)} %{param_node.text}"
+        }
+        param = param_node.c
+    }
+    return out
+}
+
+pulse xpir_self_slot(ctx: ref XpirCtx, self_ty: str) -> str {
+    shadow recv_args: Vec<str> = spawn Vec<str> {}
+    atom recv_head: str = xpir_type_args(self_ty, recv_args)
+    if defs_forge(ctx.db, recv_head) >= 0 || defs_enum(ctx.db, recv_head) >= 0 { return "%self" }
+    return "%__self"
+}
+
+pulse xpir_bind_params(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, sig_node: int, subst_names: ref Vec<str>, subst_vals: ref Vec<str>, self_ty: str) -> int {
+    if self_ty != "" {
+        ctx.local_names.push("self")
+        ctx.local_slots.push(xpir_self_slot(ctx, self_ty))
+        ctx.local_tys.push(xpir_strip_qual(self_ty))
+    }
+    shadow param: int = nodes.get(sig_node).a
+    while param >= 0 {
+        atom param_node = nodes.get(param)
+        if param_node.text != "self" {
+            atom param_ty: str = xpir_apply_subst(xpir_norm_ty(param_node.aux), subst_names, subst_vals)
+            ctx.local_names.push(param_node.text)
+            ctx.local_slots.push(f"%{param_node.text}")
+            ctx.local_tys.push(xpir_strip_qual(param_ty))
+        }
+        param = param_node.c
+    }
+    return ctx.local_names.len()
+}
+
+// One function: header, entry block, body, lifted bodies
+// created inside it. A bodyless pulse prints header and
+// close only, as stage 0 dumps signature-only/extern.
+pulse xpir_emit_function(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, sig_node: int, name: str, subst_names: ref Vec<str>, subst_vals: ref Vec<str>, self_ty: str) -> int {
+    atom node = nodes.get(sig_node)
+    atom ret_ty: str = xpir_apply_subst(xpir_norm_ty(node.aux), subst_names, subst_vals)
+    atom params: str = xpir_param_text(ctx, nodes, sig_node, subst_names, subst_vals, self_ty)
+    shadow ref_flags: str = ""
+    if self_ty != "" { ref_flags = "0" }
+    shadow ref_param: int = node.a
+    while ref_param >= 0 {
+        atom ref_node = nodes.get(ref_param)
+        if ref_node.text != "self" {
+            ref_flags = f"{ref_flags}{xpir_ref_flag(xpir_apply_subst(xpir_norm_ty(ref_node.aux), subst_names, subst_vals))}"
+        }
+        ref_param = ref_node.c
+    }
+    xpir_record_fn_refs(ctx, name, ref_flags)
+    xpir_line(ctx, f"fn @{name}({params}) -> {xpir_ir_type(ctx, ret_ty)} " + "{")
+    if node.b < 0 {
+        xpir_line(ctx, "}")
+        xpir_line(ctx, "")
+        return 0
+    }
+    xpir_line(ctx, "entry:")
+    shadow saved_names: Vec<str> = ctx.local_names
+    shadow saved_slots: Vec<str> = ctx.local_slots
+    shadow saved_tys: Vec<str> = ctx.local_tys
+    shadow saved_subst_names: Vec<str> = ctx.subst_names
+    shadow saved_subst_vals: Vec<str> = ctx.subst_vals
+    atom saved_self: str = ctx.self_ty
+    atom saved_ret: str = ctx.ret_ty
+    shadow saved_continue: Vec<str> = ctx.loop_continue
+    shadow saved_end: Vec<str> = ctx.loop_end
+    shadow saved_loop_depths: Vec<int> = ctx.loop_capsule_depths
+    atom saved_capsule_depth: int = ctx.capsule_depth
+    shadow saved_finally: Vec<int> = ctx.finally_blocks
+    shadow saved_finally_loops: Vec<int> = ctx.finally_loop_depths
+    shadow saved_finally_capsules: Vec<int> = ctx.finally_capsule_depths
+    shadow saved_finally_snapshots: Vec<str> = ctx.finally_snapshots
+    ctx.local_names = spawn Vec<str> {}
+    ctx.local_slots = spawn Vec<str> {}
+    ctx.local_tys = spawn Vec<str> {}
+    ctx.subst_names = subst_names
+    ctx.subst_vals = subst_vals
+    ctx.self_ty = self_ty
+    ctx.ret_ty = ret_ty
+    ctx.loop_continue = spawn Vec<str> {}
+    ctx.loop_end = spawn Vec<str> {}
+    ctx.loop_capsule_depths = spawn Vec<int> {}
+    ctx.capsule_depth = 0
+    ctx.finally_blocks = spawn Vec<int> {}
+    ctx.finally_loop_depths = spawn Vec<int> {}
+    ctx.finally_capsule_depths = spawn Vec<int> {}
+    ctx.finally_snapshots = spawn Vec<str> {}
+    xpir_bind_params(ctx, nodes, sig_node, subst_names, subst_vals, self_ty)
+    shadow lifted_before: int = ctx.lifted.len()
+    xpir_block(ctx, nodes, node.b)
+    if xpir_ir_type(ctx, ret_ty) == "void" {
+        xpir_line(ctx, "  ret void")
+    }
+    ctx.local_names = saved_names
+    ctx.local_slots = saved_slots
+    ctx.local_tys = saved_tys
+    ctx.subst_names = saved_subst_names
+    ctx.subst_vals = saved_subst_vals
+    ctx.self_ty = saved_self
+    ctx.ret_ty = saved_ret
+    ctx.loop_continue = saved_continue
+    ctx.loop_end = saved_end
+    ctx.loop_capsule_depths = saved_loop_depths
+    ctx.capsule_depth = saved_capsule_depth
+    ctx.finally_blocks = saved_finally
+    ctx.finally_loop_depths = saved_finally_loops
+    ctx.finally_capsule_depths = saved_finally_capsules
+    ctx.finally_snapshots = saved_finally_snapshots
+    xpir_line(ctx, "}")
+    xpir_line(ctx, "")
+    shadow i: int = lifted_before
+    while i < ctx.lifted.len() {
+        ctx.out = f"{ctx.out}{ctx.lifted.get(i)}"
+        i += 1
+    }
+    return 0
+}
+
+pulse xpir_emit_impl(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, impl_idx: int) -> int {
+    atom impl_node = nodes.get(impl_idx)
+    shadow child: int = impl_node.a
+    while child >= 0 {
+        atom method = nodes.get(child)
+        if method.generics == "" {
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow vals: Vec<str> = spawn Vec<str> {}
+            names.push("Self")
+            vals.push(impl_node.aux)
+            if trait_method_is_assoc(nodes, child) {
+                xpir_emit_function(ctx, nodes, child, f"{xpir_display_ty(ctx, impl_node.aux)}__{method.text}", names, vals, "")
+            } else { if xpir_self_slot(ctx, impl_node.aux) == "%__self" {
+                xpir_emit_function(ctx, nodes, child, f"{impl_node.aux}__{method.text}", names, vals, impl_node.aux)
+            } else {
+                xpir_emit_function(ctx, nodes, child, f"{impl_node.aux}::{method.text}", names, vals, impl_node.aux)
+            } }
+            if ctx.error != "" { return 0 }
+        }
+        child = method.c
+    }
+    // Nexus defaults the impl does not override.
+    if impl_node.text != "" {
+        shadow nexus_args: Vec<str> = spawn Vec<str> {}
+        atom nexus_head: str = xpir_type_args(impl_node.text, nexus_args)
+        atom nexus_node: int = defs_nexus(ctx.db, nexus_head)
+        if nexus_node >= 0 {
+            shadow nexus_names: Vec<str> = spawn Vec<str> {}
+            shadow nexus_bounds: Vec<str> = spawn Vec<str> {}
+            generics_parse(nodes.get(nexus_node).generics, nexus_names, nexus_bounds)
+            shadow member: int = nodes.get(nexus_node).a
+            while member >= 0 {
+                atom member_node = nodes.get(member)
+                if member_node.b >= 0 && defs_child(nodes, impl_idx, member_node.text) < 0 {
+                    shadow names: Vec<str> = spawn Vec<str> {}
+                    shadow vals: Vec<str> = spawn Vec<str> {}
+                    shadow i: int = 0
+                    while i < nexus_names.len() && i < nexus_args.len() {
+                        names.push(nexus_names.get(i))
+                        vals.push(nexus_args.get(i))
+                        i += 1
+                    }
+                    names.push("Self")
+                    vals.push(impl_node.aux)
+                    shadow member_name: str = f"{impl_node.aux}::{member_node.text}"
+                    if xpir_self_slot(ctx, impl_node.aux) == "%__self" { member_name = f"{impl_node.aux}__{member_node.text}" }
+                    xpir_emit_function(ctx, nodes, member, member_name, names, vals, impl_node.aux)
+                    if ctx.error != "" { return 0 }
+                }
+                member = member_node.c
             }
         }
-        item = node.c
     }
-    if !has_main && top_stmts.len() > 0 {
-        xpir_line(ctx, "fn @main() -> i64 " + "{")
-        xpir_line(ctx, "entry:")
-        shadow i: int = 0
-        while i < top_stmts.len() {
-            xpir_stmt(ctx, nodes, top_stmts.get(i))
-            if ctx.error != "" {
-                result.error = ctx.error
-                return result
+    return 0
+}
+
+pulse xpir_spec_index(ctx: ref XpirCtx, name: str, kind: str) -> int {
+    shadow i: int = 0
+    while i < ctx.spec_names.len() {
+        if ctx.spec_names.get(i) == name && ctx.spec_kinds.get(i) == kind { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Sorted specialisation indices of one kind group, with
+// dependency order: a specialisation whose body names
+// another comes after it (stage 0's topological sort).
+
+pulse xpir_spec_depends(ctx: ref XpirCtx, bodies: ref Vec<str>, earlier: int, later: int) -> bool {
+    if earlier >= bodies.len() { return false }
+    atom body: str = bodies.get(earlier)
+    if str_contains(body, ctx.spec_names.get(later)) { return true }
+    shadow mangled_body: str = ""
+    shadow bi: int = 0
+    while bi < body.len() {
+        atom bb: int = cast(body.byte_at(bi), int)
+        if bb == 60 { mangled_body = f"{mangled_body}__" } else { if bb == 62 { mangled_body = f"{mangled_body}_" } else { if bb == 44 { mangled_body = f"{mangled_body}__" } else { if bb != 32 { mangled_body = f"{mangled_body}{body.slice(bi, bi + 1)}" } } } }
+        bi += 1
+    }
+    return str_contains(mangled_body, ctx.spec_names.get(later))
+}
+
+pulse xpir_spec_visit(ctx: ref XpirCtx, order: ref Vec<int>, bodies: ref Vec<str>, spec: int, visited: mut_ref Vec<int>, result_order: mut_ref Vec<int>, depth: int) -> int {
+    shadow i: int = 0
+    while i < visited.len() {
+        if visited.get(i) == spec { return 0 }
+        i += 1
+    }
+    visited.push(spec)
+    if depth < 64 {
+        i = 0
+        while i < order.len() {
+            atom other: int = order.get(i)
+            if other != spec && xpir_spec_depends(ctx, bodies, spec, other) {
+                xpir_spec_visit(ctx, order, bodies, other, visited, result_order, depth + 1)
             }
             i += 1
         }
-        xpir_line(ctx, "  ret 0")
-        xpir_line(ctx, "}")
-        xpir_line(ctx, "")
     }
-    if has_main && top_stmts.len() > 0 {
-        result.error = "top-level statements beside pulse main"
-        return result
+    result_order.push(spec)
+    return 0
+}
+
+pulse xpir_sorted_specs(ctx: ref XpirCtx, kinds: ref Vec<str>, bodies: ref Vec<str>) -> Vec<int> {
+    shadow order: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < ctx.spec_names.len() {
+        shadow wanted: bool = false
+        shadow k: int = 0
+        while k < kinds.len() {
+            if ctx.spec_kinds.get(i) == kinds.get(k) { wanted = true }
+            k += 1
+        }
+        if wanted {
+            shadow at: int = order.len()
+            shadow j: int = 0
+            while j < order.len() {
+                if ctx.spec_names.get(i) < ctx.spec_names.get(order.get(j)) {
+                    at = j
+                    j = order.len()
+                } else {
+                    j += 1
+                }
+            }
+            order.push(i)
+            shadow m: int = order.len() - 1
+            while m > at {
+                order.set(m, order.get(m - 1))
+                m -= 1
+            }
+            order.set(at, i)
+        }
+        i += 1
     }
-    result.text = ctx.out
-    return result
+    // Dependency order by DFS over the sorted list: a
+    // specialisation is emitted after every specialisation
+    // its substitution names (stage 0's topological sort).
+    shadow visited: Vec<int> = spawn Vec<int> {}
+    shadow result_order: Vec<int> = spawn Vec<int> {}
+    shadow oi: int = 0
+    while oi < order.len() {
+        xpir_spec_visit(ctx, order, bodies, order.get(oi), visited, result_order, 0)
+        oi += 1
+    }
+    return result_order
+}
+
+pulse xpir_emit_module(nodes: mut_ref Vec<Node>, module: int, module_name: str, linked_names: ref Vec<str>) -> XpirResult {
+    shadow ctx: XpirCtx = spawn XpirCtx {}
+    defs_collect(nodes, module, ctx.db)
+    xpir_collect_globals(ctx, nodes, module, true)
+    xpir_collect_globals(ctx, nodes, module, false)
+    // Demand collection is iterative: emitting into scratch
+    // buffers discovers the specialisations the module
+    // needs, then the real emission runs with the full set
+    // known, so generic forge declarations print in the
+    // logic section before their first use. Temp numbering
+    // is identical between passes because emission is
+    // deterministic; only the demanded set grows.
+    shadow pass: int = 0
+    shadow last_spec_count: int = -1
+    shadow final_text: str = ""
+    shadow final_fn_names: Vec<str> = spawn Vec<str> {}
+    shadow final_fn_flags: Vec<str> = spawn Vec<str> {}
+    while pass < 8 && ctx.spec_names.len() != last_spec_count {
+        last_spec_count = ctx.spec_names.len()
+        shadow run: XpirCtx = ctx
+        run.out = ""
+        run.error = ""
+        run.counter = 0
+        run.versions = 0
+        run.closure_counter = 0
+        run.probe_binds = 1
+        run.propagate_counter = 0
+        run.local_names = spawn Vec<str> {}
+        run.local_slots = spawn Vec<str> {}
+        run.local_tys = spawn Vec<str> {}
+        run.lifted = spawn Vec<str> {}
+        run.wrapper_targets = spawn Vec<str> {}
+        run.wrapper_names = spawn Vec<str> {}
+        run.fn_ref_names = spawn Vec<str> {}
+        run.fn_ref_flags = spawn Vec<str> {}
+        xpir_emit_module_once(run, nodes, module, module_name, linked_names)
+        ctx.spec_names = run.spec_names
+        ctx.spec_kinds = run.spec_kinds
+        ctx.spec_nodes = run.spec_nodes
+        ctx.spec_substs = run.spec_substs
+        ctx.spec_targets = run.spec_targets
+        final_text = run.out
+        final_fn_names = run.fn_ref_names
+        final_fn_flags = run.fn_ref_flags
+        if run.error != "" {
+            return spawn XpirResult { text: "" error: run.error }
+        }
+        pass += 1
+    }
+    shadow counts: Vec<int> = spawn Vec<int> {}
+    counts.push(0)
+    counts.push(0)
+    shadow bce_text: str = xpir_bce_rewrite(final_text, final_fn_names, final_fn_flags, counts)
+    return spawn XpirResult { text: bce_text error: "" bce_eliminated: counts.get(0) bce_total: counts.get(1) spec_names: ctx.spec_names spec_kinds: ctx.spec_kinds spec_nodes: ctx.spec_nodes spec_substs: ctx.spec_substs spec_targets: ctx.spec_targets }
+}
+
+pulse xpir_emit_module_once(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, module: int, module_name: str, linked_names: ref Vec<str>) -> int {
+    xpir_line(ctx, f"; XPhage IR Module: {module_name}")
+    xpir_line(ctx, "; Generated by xphage_middle v0.3.4")
+    xpir_line(ctx, "")
+    shadow i: int = 0
+    while i < linked_names.len() {
+        xpir_line(ctx, f"@import \"{linked_names.get(i)}\"")
+        i += 1
+    }
+    if linked_names.len() > 0 { xpir_line(ctx, "") }
+    // Type declarations: logic order, then demanded generic
+    // forge specialisations in sorted order.
+    shadow item: int = nodes.get(module).a
+    while item >= 0 && ctx.error == "" {
+        atom node = nodes.get(item)
+        if xpir_is_logic(ctx, nodes, item) {
+            if node.kind == ND_FORGE && node.generics == "" {
+                shadow none: Vec<str> = spawn Vec<str> {}
+                xpir_emit_forge_decl(ctx, nodes, item, node.text, none, none)
+            }
+            if node.kind == ND_NEXUS {
+                xpir_emit_nexus_decl(ctx, nodes, item)
+            }
+        }
+        item = node.c
+    }
+    shadow forge_kinds: Vec<str> = spawn Vec<str> {}
+    forge_kinds.push("forge")
+    shadow no_bodies: Vec<str> = spawn Vec<str> {}
+    shadow forge_order: Vec<int> = xpir_sorted_specs(ctx, forge_kinds, ctx.spec_substs)
+    i = 0
+    while i < forge_order.len() {
+        atom spec: int = forge_order.get(i)
+        shadow names: Vec<str> = spawn Vec<str> {}
+        shadow vals: Vec<str> = spawn Vec<str> {}
+        xpir_subst_decode(ctx.spec_substs.get(spec), names, vals)
+        xpir_emit_forge_decl(ctx, nodes, ctx.spec_nodes.get(spec), ctx.spec_names.get(spec), names, vals)
+        i += 1
+    }
+    // Globals in section order.
+    shadow emitted_global: bool = false
+    shadow logic_pass: int = 0
+    while logic_pass < 2 {
+        item = nodes.get(module).a
+        while item >= 0 {
+            atom node = nodes.get(item)
+            if xpir_is_logic(ctx, nodes, item) == (logic_pass == 0) && xpir_is_global(ctx, nodes, item) {
+                atom ty: str = xpir_global_ty(ctx, nodes, item)
+                shadow prefix: str = "@global "
+                if node.kind == ND_ATOM && node.assoc == 1 { prefix = "@const " }
+                shadow flux_mark: str = ""
+                if node.kind == ND_SHADOW && node.value % 2 == 1 { flux_mark = "flux " }
+                shadow init_text: str = ""
+                if node.a >= 0 && xpir_pure_literal(nodes, node.a) {
+                    init_text = f" = {xpir_literal_text(nodes, node.a)}"
+                }
+                xpir_line(ctx, f"{prefix}{flux_mark}{xpir_ir_type(ctx, ty)} @{node.text}{init_text}")
+                emitted_global = true
+            }
+            item = node.c
+        }
+        logic_pass += 1
+    }
+    if emitted_global { xpir_line(ctx, "") }
+    // Functions: execution items in order. Top-level
+    // statements collect into an implicit main whose text
+    // sits at the first statement's position, while pulses
+    // declared between statements lower in between (their
+    // temps allocate in execution order, as stage 0's do).
+    shadow has_main: bool = false
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && node.text == "main" && node.b >= 0 { has_main = true }
+        item = node.c
+    }
+    shadow pre_main: str = ""
+    shadow main_body: str = ""
+    shadow main_lifted: str = ""
+    shadow post_main: str = ""
+    shadow in_main_region: bool = false
+    shadow main_started: bool = false
+    logic_pass = 0
+    while logic_pass < 2 && ctx.error == "" {
+        item = nodes.get(module).a
+        while item >= 0 && ctx.error == "" {
+            atom node = nodes.get(item)
+            if xpir_is_logic(ctx, nodes, item) == (logic_pass == 0) {
+                if node.kind == ND_PULSE && node.generics == "" {
+                    shadow none: Vec<str> = spawn Vec<str> {}
+                    xpir_emit_function(ctx, nodes, item, node.text, none, none, "")
+                } else { if node.kind == ND_IMPL && node.generics == "" {
+                    xpir_emit_impl(ctx, nodes, item)
+                } else { if logic_pass == 1 && !xpir_is_global(ctx, nodes, item) && node.kind != ND_FORGE && node.kind != ND_NEXUS && node.kind != ND_ENUM && node.kind != ND_USE && node.kind != ND_IMPL && node.kind != ND_PULSE {
+                    if has_main {
+                        xpir_fail(ctx, "top-level statements beside an explicit pulse main")
+                    } else {
+                        if !main_started {
+                            main_started = true
+                            in_main_region = true
+                            pre_main = ctx.out
+                            ctx.out = ""
+                            main_body = "fn @main() -> i64 {\nentry:\n"
+                            xpir_record_fn_refs(ctx, "main", "")
+                            ctx.ret_ty = "int"
+                        }
+                        post_main = ctx.out
+                        ctx.out = main_body
+                        shadow lifted_before: int = ctx.lifted.len()
+                        if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+                            xpir_binding(ctx, nodes, item)
+                        } else {
+                            xpir_stmt(ctx, nodes, item)
+                        }
+                        main_body = ctx.out
+                        shadow li: int = lifted_before
+                        while li < ctx.lifted.len() {
+                            main_lifted = f"{main_lifted}{ctx.lifted.get(li)}"
+                            li += 1
+                        }
+                        ctx.out = post_main
+                    }
+                } } }
+            }
+            item = node.c
+        }
+        logic_pass += 1
+    }
+    if ctx.error != "" { return 0 }
+    if main_started {
+        post_main = ctx.out
+        ctx.out = f"{pre_main}{main_body}  ret 0\n" + "}\n\n" + f"{main_lifted}{post_main}"
+    }
+    // Demanded pulse/method/assoc specialisations.
+    shadow fn_kinds: Vec<str> = spawn Vec<str> {}
+    fn_kinds.push("pulse")
+    fn_kinds.push("method")
+    fn_kinds.push("assoc")
+    shadow fn_order: Vec<int> = xpir_sorted_specs(ctx, fn_kinds, ctx.spec_substs)
+    i = 0
+    while i < fn_order.len() && ctx.error == "" {
+        atom spec: int = fn_order.get(i)
+        shadow names: Vec<str> = spawn Vec<str> {}
+        shadow vals: Vec<str> = spawn Vec<str> {}
+        xpir_subst_decode(ctx.spec_substs.get(spec), names, vals)
+        shadow self_ty: str = ""
+        if ctx.spec_kinds.get(spec) == "method" {
+            self_ty = ctx.spec_targets.get(spec)
+        }
+        xpir_emit_function(ctx, nodes, ctx.spec_nodes.get(spec), ctx.spec_names.get(spec), names, vals, self_ty)
+        i += 1
+    }
+    return 0
 }
