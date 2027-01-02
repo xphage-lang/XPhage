@@ -117,6 +117,8 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/enum.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/container.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/container_method.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/closure.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/try.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/expr.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/bytes.xh \
@@ -127,6 +129,8 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/enum.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/container.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/container_method.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/closure.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/try.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/expr.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
@@ -251,11 +255,14 @@ this same source to a stage-2 binary with byte-identical
 generated C++. The LLVM (`--backend=llvm`) and Lysogen
 (`--backend=lysogen`, own x86_64 ELF emitter) backends
 cover the scalar/char/str subset plus forge/enum values
-with probe/diverge and Vec/Map/Set containers (full
-method sets, indexing, for-in, copy semantics, stage-0
-panic messages), gated byte-identical against stage 0;
-closures, vortex/catch, `?` and extern heap values fail
-loudly by name there until ported.
+with probe/diverge, Vec/Map/Set containers (full method
+sets, indexing, for-in, copy semantics, stage-0 panic
+messages), closures (snapshot captures in a shared
+environment, named pulses as values, empty-closure
+panic) and the `?` propagate operator, gated
+byte-identical against stage 0; vortex/catch/finally
+and extern pulses/heap values fail loudly by name there
+until ported.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 
