@@ -255,6 +255,10 @@ pulse lys_scan_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
             atom sig: int = lys_sig_index(ctx, nodes.get(node.a).text)
             if sig >= 0 { ctx.sig_reach.set(sig, 1) }
+        } elif node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).assoc == 1 {
+            atom qualified: str = lys_assoc_name(nodes, node.a)
+            atom qsig: int = lys_sig_index(ctx, qualified)
+            if qualified != "" && qsig >= 0 { ctx.sig_reach.set(qsig, 1) }
         } else {
             lys_scan_expr(ctx, nodes, node.a)
         }
@@ -441,6 +445,10 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         return 0
     }
     if node.kind == ND_RETURN {
+        if ctx.in_finally > 0 {
+            lys_fail(ctx, "return escaping a finally block (XP2079)")
+            return 0
+        }
         if node.a >= 0 {
             atom value_ty: str = lys_expr_exp(ctx, nodes, node.a, ctx.ret_ty)
             if ctx.error != "" { return 0 }
@@ -452,6 +460,36 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
             if ctx.ret_ty != "void" {
                 lys_default_value(ctx, nodes, ctx.ret_ty)
                 if ctx.error != "" { return 0 }
+            }
+        }
+        if ctx.vor_finally.len() > 0 {
+            // The return value is computed before finally
+            // runs and parks in a slot across the finally
+            // blocks, so mutating the returned variable
+            // inside finally does not change a scalar
+            // result. A bare heap/str name is the
+            // exception stage 0 shows: its transpiler
+            // return aliases the variable (shared
+            // container storage, NRVO for str), so a
+            // finally mutation or reassignment of that
+            // name is visible in the result -- reload it
+            // after the finally blocks to match.
+            atom save_slot: int = ctx.next_slot
+            ctx.next_slot += 1
+            if ctx.ret_ty == "float" {
+                lys_movsd_store_rbp(ctx, 0, lys_slot_disp(save_slot))
+            } else {
+                lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(save_slot))
+            }
+            lys_exit_finallys(ctx, nodes, 1)
+            if ctx.error != "" { return 0 }
+            if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && (lys_is_heap(ctx, ctx.ret_ty) || ctx.ret_ty == "str") {
+                lys_load_var(ctx, nodes.get(node.a).text)
+                if ctx.error != "" { return 0 }
+            } elif ctx.ret_ty == "float" {
+                lys_movsd_load_rbp(ctx, 0, lys_slot_disp(save_slot))
+            } else {
+                lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(save_slot))
             }
         }
         lys_jmp(ctx, ctx.ret_label)
@@ -573,11 +611,13 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
                 lys_fail(ctx, f"{node.text} outside a loop")
                 return 0
             }
-            if node.text == "break" {
-                lys_jmp(ctx, ctx.loop_break.get(ctx.loop_break.len() - 1))
-            } else {
-                lys_jmp(ctx, ctx.loop_cont.get(ctx.loop_cont.len() - 1))
+            shadow target: int = ctx.loop_break.get(ctx.loop_break.len() - 1)
+            if node.text == "continue" {
+                target = ctx.loop_cont.get(ctx.loop_cont.len() - 1)
             }
+            lys_exit_finallys(ctx, nodes, 0)
+            if ctx.error != "" { return 0 }
+            lys_jmp(ctx, target)
             return 0
         }
         if node.text == "" {
@@ -593,6 +633,10 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
     }
     if node.kind == ND_PROBE {
         lys_probe(ctx, nodes, idx)
+        return 0
+    }
+    if node.kind == ND_VORTEX {
+        lys_vortex_stmt(ctx, nodes, idx)
         return 0
     }
     if node.kind == ND_UNSAFE || node.kind == ND_CAPSULE {
@@ -622,6 +666,7 @@ pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int
     ctx.ret_ty = ret_ty
     ctx.ret_label = lys_new_label(ctx)
     lys_scope_truncate(ctx, 0)
+    lys_vortex_reset(ctx)
     // Store incoming parameters to their slots: integer
     // class from rdi/rsi/rdx/rcx/r8/r9, float class from
     // xmm0-xmm7, stack parameters from [rbp+16+8k].
@@ -709,6 +754,7 @@ pulse lys_emit_init(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, top_items: ref Ve
     ctx.ret_ty = "int"
     ctx.ret_label = lys_new_label(ctx)
     lys_scope_truncate(ctx, 0)
+    lys_vortex_reset(ctx)
     // Heap globals default-construct before any
     // initialiser or top-level statement runs, as stage
     // 0's C++ globals do.
@@ -835,6 +881,15 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
         } } }
         item = node.c
     }
+    // Handler-stack globals first (vortex.xh): top frame
+    // and in-flight message, both null at startup.
+    ctx.vor_top_off = ctx.data.len()
+    shadow vk: int = 0
+    while vk < 16 {
+        ctx.data.push(0)
+        vk += 1
+    }
+    ctx.vor_msg_off = ctx.vor_top_off + 8
     // Globals: one .data slot each, constant initialisers
     // placed in .data/.rodata now, the rest marked for the
     // init pulse.
@@ -1044,6 +1099,10 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     ctx.fn_fmt_char = lys_register_fn(ctx, "__xp_lysogen_fmt_char", 0)
     ctx.fn_panic = lys_register_fn(ctx, "__xp_lysogen_panic_div0", 0)
     ctx.fn_panic_msg = lys_register_fn(ctx, "__xp_lysogen_panic_msg", 0)
+    ctx.fn_vortex_push = lys_register_fn(ctx, "__xp_lysogen_vortex_push", 0)
+    ctx.fn_vortex_pop = lys_register_fn(ctx, "__xp_lysogen_vortex_pop", 0)
+    ctx.fn_vortex_setjmp = lys_register_fn(ctx, "__xp_lysogen_vortex_setjmp", 0)
+    ctx.fn_vortex_throw = lys_register_fn(ctx, "__xp_lysogen_vortex_throw", 0)
     // The init pulse exists only when there is work for it:
     // a non-constant global initialiser, or top-level
     // statements beside no explicit main.
@@ -1122,6 +1181,9 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     if ctx.error == "" && ctx.need_panic_msg == 1 {
         lys_emit_panic_msg_helper(ctx)
     }
+    if ctx.error == "" && ctx.need_vortex == 1 {
+        lys_emit_vortex_helpers(ctx)
+    }
     if ctx.error != "" {
         result.error = ctx.error
         return result
@@ -1191,6 +1253,7 @@ pulse lys_emit_helpers(ctx: mut_ref LysCtx, nodes: ref Vec<Node>) -> int {
         lys_scope_truncate(ctx, 0)
         ctx.loop_break.clear()
         ctx.loop_cont.clear()
+        lys_vortex_reset(ctx)
         if kind == "copy" {
             lys_mov_rr(ctx, LYS_RAX, LYS_RDI)
             lys_copy_value_body(ctx, nodes, ty)
