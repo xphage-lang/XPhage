@@ -141,7 +141,7 @@ pulse p_binary_prec(op: str) -> int {
 
 pulse p_parse_unary(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
     atom tok = p_peek(p, toks)
-    if tok.text == "-" || tok.text == "!" || tok.text == "~" {
+    if tok.text == "-" || tok.text == "!" || tok.text == "~" || tok.text == "&" {
         p_bump(p, toks)
         atom operand: int = p_parse_unary(p, toks, nodes, diags)
         atom node: int = ast_new(nodes, ND_UNARY, tok.text, tok.lo, tok.hi)
@@ -267,6 +267,16 @@ pulse p_parse_primary(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
     if tok.kind == TK_FLOAT { return ast_new(nodes, ND_FLOAT, tok.text, tok.lo, tok.hi) }
     if tok.kind == TK_STR { return ast_new(nodes, ND_STR, tok.text, tok.lo, tok.hi) }
     if tok.kind == TK_CHAR { return ast_new(nodes, ND_CHAR, tok.text, tok.lo, tok.hi) }
+    if tok.text == "proc" || tok.text == "glob" || tok.text == "ether" {
+        atom ambient_node: int = ast_new(nodes, ND_AMBIENT, tok.text, tok.lo, tok.hi)
+        ast_set_a(nodes, ambient_node, p_parse_expr(p, toks, nodes, diags, 1))
+        return ambient_node
+    }
+    if tok.text == "env" && p_at(p, toks, ".") {
+        p_bump(p, toks)
+        atom var_tok = p_bump(p, toks)
+        return ast_new(nodes, ND_AMBIENT, "env", tok.lo, var_tok.hi)
+    }
     if tok.text == "true" || tok.text == "false" {
         return ast_new(nodes, ND_BOOL, tok.text, tok.lo, tok.hi)
     }
@@ -589,6 +599,34 @@ pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
     }
     if tok.text == "vortex" {
         return p_parse_vortex(p, toks, nodes, diags)
+    }
+    if tok.text == "unsafe" {
+        p_bump(p, toks)
+        atom unsafe_node: int = ast_new(nodes, ND_UNSAFE, "", tok.lo, tok.hi)
+        if p_at(p, toks, "{") {
+            ast_set_a(nodes, unsafe_node, p_parse_block(p, toks, nodes, diags))
+        }
+        return unsafe_node
+    }
+    if tok.text == "bypass" {
+        p_bump(p, toks)
+        atom bypass_node: int = ast_new(nodes, ND_AMBIENT, "bypass", tok.lo, tok.hi)
+        ast_set_a(nodes, bypass_node, p_parse_expr(p, toks, nodes, diags, 1))
+        p_eat(p, toks, ";")
+        return bypass_node
+    }
+    if tok.text == "capsule" {
+        p_bump(p, toks)
+        shadow cap_name: str = ""
+        if !p_at(p, toks, "{") {
+            atom name_tok = p_bump(p, toks)
+            cap_name = name_tok.text
+        }
+        atom cap_node: int = ast_new(nodes, ND_CAPSULE, cap_name, tok.lo, tok.hi)
+        if p_at(p, toks, "{") {
+            ast_set_a(nodes, cap_node, p_parse_block(p, toks, nodes, diags))
+        }
+        return cap_node
     }
     if tok.text == "finally" {
         p_bump(p, toks)
