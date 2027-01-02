@@ -78,15 +78,15 @@ pulse lys_const_eval(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> Lys
         atom lit: LysIntLit = lys_parse_int_literal(node.text)
         if lit.ok == 0 { return result }
         result.ok = 1
-        result.ty = "int"
-        result.value = lit.value
+        result.ty = lit.ty
+        result.value = lys_wrap_value(lit.value, lit.ty)
         return result
     }
     if node.kind == ND_FLOAT {
         atom bits: LysFloatBits = lys_parse_float_literal(node.text)
         if bits.ok == 0 { return result }
         result.ok = 1
-        result.ty = "float"
+        result.ty = bits.ty
         result.hi = bits.hi
         result.lo = bits.lo
         return result
@@ -115,23 +115,23 @@ pulse lys_const_eval(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> Lys
         }
         atom inner: LysConst = lys_const_eval(ctx, nodes, node.a)
         if inner.ok == 0 { return result }
-        if node.text == "-" && inner.ty == "int" {
+        if node.text == "-" && lys_is_int_like(inner.ty) {
             result.ok = 1
-            result.ty = "int"
-            result.value = 0 - inner.value
+            result.ty = inner.ty
+            result.value = lys_wrap_value(0 - inner.value, inner.ty)
             return result
         }
-        if node.text == "-" && inner.ty == "float" {
+        if node.text == "-" && (inner.ty == "float" || inner.ty == "f32") {
             result.ok = 1
-            result.ty = "float"
+            result.ty = inner.ty
             result.hi = inner.hi ^ 2147483648
             result.lo = inner.lo
             return result
         }
-        if node.text == "~" && inner.ty == "int" {
+        if node.text == "~" && lys_is_int_like(inner.ty) {
             result.ok = 1
-            result.ty = "int"
-            result.value = ~inner.value
+            result.ty = inner.ty
+            result.value = lys_wrap_value(~inner.value, inner.ty)
             return result
         }
         if node.text == "!" && (inner.ty == "bool" || inner.ty == "int") {
@@ -429,7 +429,7 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
             ctx.loc_ty.push(ty)
             ctx.loc_slot.push(slot)
             ctx.loc_ref.push(0)
-            if ty == "float" {
+            if ty == "float" || ty == "f32" {
                 lys_movsd_store_rbp(ctx, 0, lys_slot_disp(slot))
             } else {
                 lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
@@ -476,7 +476,7 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
             // after the finally blocks to match.
             atom save_slot: int = ctx.next_slot
             ctx.next_slot += 1
-            if ctx.ret_ty == "float" {
+            if ctx.ret_ty == "float" || ctx.ret_ty == "f32" {
                 lys_movsd_store_rbp(ctx, 0, lys_slot_disp(save_slot))
             } else {
                 lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(save_slot))
@@ -486,7 +486,7 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
             if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && (lys_is_heap(ctx, ctx.ret_ty) || ctx.ret_ty == "str") {
                 lys_load_var(ctx, nodes.get(node.a).text)
                 if ctx.error != "" { return 0 }
-            } elif ctx.ret_ty == "float" {
+            } elif ctx.ret_ty == "float" || ctx.ret_ty == "f32" {
                 lys_movsd_load_rbp(ctx, 0, lys_slot_disp(save_slot))
             } else {
                 lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(save_slot))
@@ -553,7 +553,7 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         ctx.next_slot += 1
         atom lo_ty: str = lys_expr(ctx, nodes, range.a)
         if ctx.error != "" { return 0 }
-        if lo_ty == "float" || lo_ty == "str" {
+        if lo_ty == "float" || lo_ty == "f32" || lo_ty == "str" {
             lys_fail(ctx, f"for-range over {lo_ty}")
             return 0
         }
@@ -572,7 +572,7 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         // stage 0's generated loop reads it.
         atom hi_ty: str = lys_expr(ctx, nodes, range.b)
         if ctx.error != "" { return 0 }
-        if hi_ty == "float" || hi_ty == "str" {
+        if hi_ty == "float" || hi_ty == "f32" || hi_ty == "str" {
             lys_fail(ctx, f"for-range over {hi_ty}")
             return 0
         }
@@ -695,7 +695,7 @@ pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int
             is_ref = 1
         }
         ctx.loc_ref.push(is_ref)
-        if pty == "float" {
+        if pty == "float" || pty == "f32" {
             if float_count < 8 {
                 lys_movsd_store_rbp(ctx, float_count, lys_slot_disp(slot))
                 float_count += 1
@@ -800,6 +800,10 @@ pulse lys_emit_wrapper(ctx: mut_ref LysCtx, main_sig: int) -> int {
     lys_begin_fn(ctx, ctx.fn_wrap)
     lys_push_reg(ctx, LYS_RBP)
     lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    if ctx.need_args_init == 1 {
+        // edi/rsi still hold argc/argv from the C runtime.
+        lys_call_extern(ctx, "xprt_args_init")
+    }
     if ctx.fn_init >= 0 {
         lys_call_fn(ctx, ctx.fn_init)
     }
@@ -929,7 +933,7 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
                 if konst.ok == 1 && konst.ty == ty {
                     placed = 1
                     atom off: int = ctx.glob_off.get(ctx.glob_off.len() - 1)
-                    if ty == "int" || ty == "bool" {
+                    if lys_is_int_like(ty) || lys_is_ptr_ty(ty) {
                         shadow bytes: Vec<int> = spawn Vec<int> {}
                         lys_b64(bytes, konst.value)
                         shadow b: int = 0
@@ -937,7 +941,7 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
                             ctx.data.set(off + b, bytes.get(b))
                             b += 1
                         }
-                    } else { if ty == "float" {
+                    } else { if ty == "float" || ty == "f32" {
                         shadow bytes: Vec<int> = spawn Vec<int> {}
                         lys_b32(bytes, konst.lo)
                         lys_b32(bytes, konst.hi)
@@ -1103,6 +1107,26 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     ctx.fn_vortex_pop = lys_register_fn(ctx, "__xp_lysogen_vortex_pop", 0)
     ctx.fn_vortex_setjmp = lys_register_fn(ctx, "__xp_lysogen_vortex_setjmp", 0)
     ctx.fn_vortex_throw = lys_register_fn(ctx, "__xp_lysogen_vortex_throw", 0)
+    ctx.fn_fmt_uint = lys_register_fn(ctx, "__xp_lysogen_fmt_uint", 0)
+    ctx.fn_str_dup = lys_register_fn(ctx, "__xp_lysogen_str_dup", 0)
+    ctx.fn_str_oob = lys_register_fn(ctx, "__xp_lysogen_str_oob", 0)
+    ctx.fn_str_byte_at = lys_register_fn(ctx, "__xp_lysogen_str_byte_at", 0)
+    ctx.fn_str_char_at = lys_register_fn(ctx, "__xp_lysogen_str_char_at", 0)
+    ctx.fn_str_char_len_at = lys_register_fn(ctx, "__xp_lysogen_str_char_len_at", 0)
+    ctx.fn_str_slice = lys_register_fn(ctx, "__xp_lysogen_str_slice", 0)
+    ctx.fn_task_trampoline = lys_register_fn(ctx, "__xp_lysogen_task_trampoline", 0)
+    ctx.fn_task_box = lys_register_fn(ctx, "__xp_lysogen_task_box", 0)
+    ctx.fn_str_cmp = lys_register_fn(ctx, "__xp_lysogen_str_cmp", 0)
+    ctx.fn_beam_str = lys_register_fn(ctx, "__xp_lysogen_beam_str", 0)
+    // A reached xprt_* extern pulls xprt_args_init into
+    // the wrapper, exactly as the XIL backend injects it.
+    i = 0
+    while i < ctx.sig_name.len() {
+        if ctx.sig_reach.get(i) == 1 && ctx.sig_extern.get(i) == 1 && lys_has_prefix(lys_extern_symbol(ctx.sig_name.get(i)), "xprt_") {
+            ctx.need_args_init = 1
+        }
+        i += 1
+    }
     // The init pulse exists only when there is work for it:
     // a non-constant global initialiser, or top-level
     // statements beside no explicit main.
@@ -1183,6 +1207,41 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     }
     if ctx.error == "" && ctx.need_vortex == 1 {
         lys_emit_vortex_helpers(ctx)
+    }
+    if ctx.error == "" && ctx.need_fmt_uint == 1 {
+        lys_emit_fmt_uint_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_str_dup == 1 {
+        // The dup helper throws through the vortex handler
+        // on a null return, so the throw helper must exist.
+        if ctx.need_vortex == 0 {
+            lys_emit_vortex_helpers(ctx)
+        }
+        lys_emit_str_dup_helper(ctx)
+    }
+    if ctx.error == "" && (ctx.need_str_byte_at == 1 || ctx.need_str_char_at == 1 || ctx.need_str_char_len_at == 1 || ctx.need_str_slice == 1) {
+        lys_emit_str_oob_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_str_byte_at == 1 {
+        lys_emit_str_byte_at_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_str_char_at == 1 {
+        lys_emit_str_char_at_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_str_char_len_at == 1 {
+        lys_emit_str_char_len_at_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_str_slice == 1 {
+        lys_emit_str_slice_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_task_box == 1 {
+        lys_emit_task_box_helpers(ctx)
+    }
+    if ctx.error == "" && ctx.need_str_cmp == 1 {
+        lys_emit_str_cmp_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_beam_str == 1 {
+        lys_emit_beam_str_helper(ctx)
     }
     if ctx.error != "" {
         result.error = ctx.error
