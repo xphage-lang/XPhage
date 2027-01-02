@@ -4,7 +4,7 @@ A language extension (the book defines only `int`, `float`, `bool`, `str`).
 Implemented by the lexer (literals), `compiler/xphage_sema/src/numeric_types.cpp`
 (typing, diagnostics, annotations) and all three backends. The extended types
 (`decimal`, `bigint`, SIMD lanes) are implemented by the transpiler backend
-today; the IR backends reject them by name (see below).
+and by xpcompiler's XIL, LLVM and Lysogen backends (see below).
 
 ## Types
 `i8 i16 i32 i64 isize` · `u8 u16 u32 u64 usize` · `f32 f64`, with the aliases
@@ -137,11 +137,14 @@ identical semantics.
 * **Backend support:** the transpiler backend implements these types
   (generated-code preamble in
   `compiler/xphage_codegen_transpiler/include/extended_numeric_preamble.hpp`).
-  The XIL, LLVM and Lysogen backends have no representation yet and
-  reject a program using them with a named error instead of
-  miscompiling. xpcompiler's XIL backend implements them
-  with the same semantics (generated-code preamble in
-  `bootstrap/compiler/xpcompiler_codegen_xil/src/numeric*.xh`).
+  xpcompiler's XIL backend implements them with the same semantics
+  (generated-code preamble in
+  `bootstrap/compiler/xpcompiler_codegen_xil/src/numeric*.xh`), and its
+  LLVM and Lysogen backends implement them as heap objects over the
+  xprt numeric runtime (`xprt/xprt_numeric.c`, linked by the build
+  driver when the emitted code references it, loudly when it is
+  referenced but not found) with the same semantics, panic messages
+  and exit code.
 
 ## Not included
 Unicode tables (`is_alphabetic`, case mapping), numeric *methods* on the
