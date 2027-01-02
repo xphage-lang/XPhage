@@ -4,17 +4,17 @@
 
 ~link "string"
 
-pulse lint_collect_uses(nodes: ref Vec<Node>, idx: int, uses: mut_ref Vec<str>) -> int {
+pulse lint_collect_uses(nodes: ref Vec<Node>, idx: int, uses: mut_ref Set<str>) -> int {
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
-    if node.kind == ND_IDENT { uses.push(node.text) }
+    if node.kind == ND_IDENT { uses.add(node.text) }
     if node.kind == ND_STR {
         // f-string interpolation reads names: f"{x} {y.field}".
         shadow i: int = 0
         while i < node.text.len() {
             if node.text.byte_at(i) == 123u8 {
                 atom ident: str = str_take_ident(node.text, i + 1)
-                if ident != "" { uses.push(ident) }
+                if ident != "" { uses.add(ident) }
                 i += 1 + ident.len()
             } else {
                 i += 1
@@ -27,16 +27,11 @@ pulse lint_collect_uses(nodes: ref Vec<Node>, idx: int, uses: mut_ref Vec<str>) 
     return 1
 }
 
-pulse lint_check_bindings(nodes: ref Vec<Node>, idx: int, uses: ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+pulse lint_check_bindings(nodes: ref Vec<Node>, idx: int, uses: ref Set<str>, diags: mut_ref Vec<Diag>) -> int {
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
     if node.kind == ND_ATOM || node.kind == ND_SHADOW {
-        shadow found: bool = false
-        shadow i: int = 0
-        while i < uses.len() {
-            if uses.get(i) == node.text { found = true }
-            i += 1
-        }
+        atom found: bool = uses.has(node.text)
         if !found {
             diag_emit(diags, "XP4001", f"unused binding `{node.text}`", node.lo, node.hi)
         }
@@ -48,7 +43,7 @@ pulse lint_check_bindings(nodes: ref Vec<Node>, idx: int, uses: ref Vec<str>, di
 }
 
 pulse lint_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
-    shadow uses: Vec<str> = spawn Vec<str> {}
+    shadow uses: Set<str> = spawn Set<str> {}
     atom before: int = diags.len()
     if module >= 0 {
         lint_collect_uses(nodes, module, uses)
