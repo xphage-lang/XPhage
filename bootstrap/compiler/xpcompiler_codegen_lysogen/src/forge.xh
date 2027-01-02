@@ -404,6 +404,11 @@ pulse lys_store_slot_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, s
 // zero, forge default-constructed field by field, enum
 // at its first variant (enum.xh). Returns the type.
 pulse lys_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> str {
+    if lys_is_closure_type(ty) {
+        atom canon: str = lys_validate_type(ctx, ty, "", 0)
+        if canon == "" { return "" }
+        return lys_closure_default(ctx, canon)
+    }
     if lys_is_container(ty) {
         atom canon: str = lys_validate_type(ctx, ty, "", 0)
         if canon == "" { return "" }
@@ -430,7 +435,7 @@ pulse lys_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> s
         if fnode.a >= 0 {
             // Field defaults live in the module arena.
             shadow module_arena: Vec<Node> = ctx.module_nodes
-            atom value_ty: str = lys_expr(ctx, module_arena, fnode.a)
+            atom value_ty: str = lys_expr_exp(ctx, module_arena, fnode.a, field_ty)
             if ctx.error != "" { return "" }
             lys_convert(ctx, value_ty, field_ty)
             if ctx.error != "" { return "" }
@@ -471,6 +476,12 @@ pulse lys_helper_name(kind: str, ty: str) -> str {
         elif ch == "<" { out = f"{out}_L" }
         elif ch == ">" { out = f"{out}_G" }
         elif ch == "," { out = f"{out}_C" }
+        elif ch == "(" { out = f"{out}_P" }
+        elif ch == ")" { out = f"{out}_Q" }
+        elif ch == " " { out = f"{out}_S" }
+        elif ch == "-" { out = f"{out}_M" }
+        elif ch == ":" { out = f"{out}_D" }
+        elif ch == "." { out = f"{out}_E" }
         else { out = f"{out}{ch}" }
         i += 1
     }
@@ -508,6 +519,9 @@ pulse lys_copy_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int 
 // field/payload deep-copied through the nested types'
 // own helpers. The source ptr is in rax on entry.
 pulse lys_copy_value_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
+    if lys_is_closure_type(ty) {
+        return lys_closure_copy_body(ctx, ty)
+    }
     if lys_is_container(ty) {
         return lys_cont_copy(ctx, nodes, ty)
     }
@@ -540,6 +554,9 @@ pulse lys_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: s
 
 pulse lys_assign_contents_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
     if ctx.error != "" { return 0 }
+    if lys_is_closure_type(ty) {
+        return lys_closure_assign_body(ctx, ty)
+    }
     if lys_is_container(ty) {
         return lys_cont_assign_contents(ctx, nodes, ty)
     }
@@ -702,6 +719,13 @@ pulse lys_agg_compare_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, 
 // stage 0's operators do, by swapping the stack words
 // and/or negating.
 pulse lys_heap_compare_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, ty: str) -> int {
+    if lys_is_closure_type(ty) {
+        // Stage 0 XP2064: closures have no equality or
+        // ordering. A forge/enum/container holding one
+        // reaches here through its own compare helper.
+        lys_fail(ctx, f"comparison of closure type {ty}")
+        return 0
+    }
     if lys_is_container(ty) {
         return lys_container_compare(ctx, nodes, op, ty)
     }
@@ -758,7 +782,7 @@ pulse lys_spawn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
             return ""
         }
         atom field_ty: str = lys_forge_field_type(ctx, node.text, fnode.text)
-        atom value_ty: str = lys_expr(ctx, nodes, fnode.a)
+        atom value_ty: str = lys_expr_exp(ctx, nodes, fnode.a, field_ty)
         if ctx.error != "" { return "" }
         lys_convert(ctx, value_ty, field_ty)
         if ctx.error != "" { return "" }
