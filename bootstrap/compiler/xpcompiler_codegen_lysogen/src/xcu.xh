@@ -19,8 +19,22 @@
 // to the architecture-neutral XCU numbering, and an
 // unmapped type is a loud error, never a silent drop.
 
-// ELF relocation type -> XCU type, 0 = unmapped.
-pulse lys_xcu_reloc_type(elf_type: int) -> int {
+// ELF relocation type -> XCU type, 0 = unmapped. The
+// emitter records the target's ELF numbering: x86_64
+// (ABS64/PC32/PLT32/GOTPCREL) or AArch64 (ABS64,
+// ADR_PG_HI21, ADD_LO12, CALL26, LDST64_LO12, GOT_PAGE,
+// GOT_LO12), mapped to the neutral XCU types here.
+pulse lys_xcu_reloc_type(ctx: ref LysCtx, elf_type: int) -> int {
+    if ctx.arch == 1 {
+        if elf_type == 257 { return 3 }
+        if elf_type == 275 { return 8 }
+        if elf_type == 277 { return 9 }
+        if elf_type == 283 { return 7 }
+        if elf_type == 286 { return 10 }
+        if elf_type == 311 { return 12 }
+        if elf_type == 312 { return 13 }
+        return 0
+    }
     if elf_type == 1 { return 3 }
     if elf_type == 2 { return 1 }
     if elf_type == 4 { return 2 }
@@ -106,7 +120,7 @@ pulse lys_write_xcu(ctx: mut_ref LysCtx) -> Vec<int> {
     shadow rel_add: Vec<int> = spawn Vec<int> {}
     i = 0
     while i < ctx.rel_off.len() {
-        atom mapped: int = lys_xcu_reloc_type(ctx.rel_type.get(i))
+        atom mapped: int = lys_xcu_reloc_type(ctx, ctx.rel_type.get(i))
         if mapped == 0 {
             lys_fail(ctx, f"internal: unmapped relocation type {ctx.rel_type.get(i)}")
             return empty
@@ -120,7 +134,7 @@ pulse lys_write_xcu(ctx: mut_ref LysCtx) -> Vec<int> {
     }
     i = 0
     while i < ctx.drel_off.len() {
-        atom mapped: int = lys_xcu_reloc_type(ctx.drel_type.get(i))
+        atom mapped: int = lys_xcu_reloc_type(ctx, ctx.drel_type.get(i))
         if mapped == 0 {
             lys_fail(ctx, f"internal: unmapped relocation type {ctx.drel_type.get(i)}")
             return empty
@@ -187,7 +201,11 @@ pulse lys_write_xcu(ctx: mut_ref LysCtx) -> Vec<int> {
     out.push(85)
     out.push(0)
     lys_b16(out, 1)
-    lys_b16(out, 1)
+    if ctx.arch == 1 {
+        lys_b16(out, 2)
+    } else {
+        lys_b16(out, 1)
+    }
     lys_b32(out, 0)
     lys_b32(out, 4)
     lys_b32(out, sym_name.len())
