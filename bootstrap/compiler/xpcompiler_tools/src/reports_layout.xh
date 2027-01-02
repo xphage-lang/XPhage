@@ -1,0 +1,593 @@
+// xpcompiler_tools/reports_layout -- layout report over
+// the merged program, mirroring stage 0
+// interface_pgo.cpp build_layout_report: every forge/enum
+// its IR carries (own, stdlib and demanded generic
+// specialisations), member-access counts over the
+// monomorphised program, Vec<Forge> SoA candidates, the
+// stable FFI contract for forges crossing an extern, and
+// the bounds-check proof counts from the XPIR dump.
+
+forge RepLayoutType {
+    name: str = ""
+    is_enum: bool = false
+    field_names: Vec<str> = spawn Vec<str> {}
+    field_tys: Vec<str> = spawn Vec<str> {}
+    max_payload: int = 0
+    flat: bool = true
+}
+
+forge RepLayoutState {
+    access_names: Vec<str> = spawn Vec<str> {}
+    access_counts: Vec<int> = spawn Vec<int> {}
+    vec_elems: Vec<str> = spawn Vec<str> {}
+    extern_types: Vec<str> = spawn Vec<str> {}
+    subst_names: Vec<str> = spawn Vec<str> {}
+    subst_vals: Vec<str> = spawn Vec<str> {}
+}
+
+pulse rep_layout_is_scalar(ty: str) -> bool {
+    if str_starts_with(ty, "*") { return true }
+    return ty == "int" || ty == "float" || ty == "bool" || ty == "char" || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "isize" || ty == "usize" || ty == "f32" || ty == "f64"
+}
+
+// The type name stage 0's IR preserves for a field/payload:
+// the written type for aggregates and qualified types, the
+// IR scalar spelling otherwise (i64/f64/byte canonicalised
+// before lowering, so int/float/u8 here).
+pulse rep_layout_type_name(ctx: ref XpirCtx, ty_in: str) -> str {
+    atom ty: str = xpir_norm_ty(ty_in)
+    if ty == "" { return "auto" }
+    if rep_qualifier(ty) != "" { return ty }
+    atom bare: str = rep_strip_qualifiers(ty)
+    if bare == "int" || bare == "float" || bare == "bool" || bare == "str" {
+        return bare
+    }
+    if bare == "void" { return "auto" }
+    return xpir_display_ty(ctx, ty)
+}
+
+pulse rep_layout_add_forge(ctx: ref XpirCtx, nodes: ref Vec<Node>, idx: int, display_name: str, subst_names: ref Vec<str>, subst_vals: ref Vec<str>, out: mut_ref Vec<RepLayoutType>) -> int {
+    shadow i: int = 0
+    while i < out.len() {
+        if !out.get(i).is_enum && out.get(i).name == display_name {
+            return out.len()
+        }
+        i += 1
+    }
+    shadow entry: RepLayoutType = spawn RepLayoutType {}
+    entry.name = display_name
+    shadow child: int = nodes.get(idx).a
+    while child >= 0 {
+        atom field = nodes.get(child)
+        if field.kind == ND_FIELD_DECL {
+            atom field_ty: str = xpir_apply_subst(xpir_norm_ty(field.aux), subst_names, subst_vals)
+            atom shown: str = rep_layout_type_name(ctx, field_ty)
+            entry.field_names.push(field.text)
+            entry.field_tys.push(shown)
+            if !rep_layout_is_scalar(shown) { entry.flat = false }
+        }
+        child = field.c
+    }
+    out.push(entry)
+    return out.len()
+}
+
+pulse rep_layout_add_enum(ctx: ref XpirCtx, nodes: ref Vec<Node>, idx: int, display_name: str, subst_names: ref Vec<str>, subst_vals: ref Vec<str>, out: mut_ref Vec<RepLayoutType>) -> int {
+    shadow i: int = 0
+    while i < out.len() {
+        if out.get(i).is_enum && out.get(i).name == display_name {
+            return out.len()
+        }
+        i += 1
+    }
+    shadow entry: RepLayoutType = spawn RepLayoutType {}
+    entry.name = display_name
+    entry.is_enum = true
+    shadow child: int = nodes.get(idx).a
+    while child >= 0 {
+        atom variant = nodes.get(child)
+        if variant.kind == ND_VARIANT && variant.aux != "" {
+            shadow payloads: Vec<str> = spawn Vec<str> {}
+            tc_split_payload(variant.aux, payloads)
+            if payloads.len() > entry.max_payload {
+                entry.max_payload = payloads.len()
+            }
+            shadow pi: int = 0
+            while pi < payloads.len() {
+                atom payload_ty: str = xpir_apply_subst(xpir_norm_ty(payloads.get(pi)), subst_names, subst_vals)
+                if !rep_layout_is_scalar(rep_layout_type_name(ctx, payload_ty)) {
+                    entry.flat = false
+                }
+                pi += 1
+            }
+        }
+        child = variant.c
+    }
+    out.push(entry)
+    return out.len()
+}
+
+// Demand the layout specialisation a generic type text
+// names (forge/enum, recursing into arguments), mirroring
+// the monomorphiser's type demand. Specs collect in
+// `spec_ctx` so the sorted/dependency order matches XPIR.
+pulse rep_layout_demand_type(spec_ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, text: str) -> int {
+    atom bare: str = rep_strip_qualifiers(xpir_norm_ty(text))
+    shadow args: Vec<str> = spawn Vec<str> {}
+    atom head: str = xpir_type_args(bare, args)
+    if args.len() == 0 { return 0 }
+    if head != "Vec" && head != "Map" && head != "Set" {
+        shadow decl: int = defs_forge(spec_ctx.db, head)
+        shadow kind: str = "forge"
+        if decl < 0 {
+            decl = defs_enum(spec_ctx.db, head)
+            kind = "enum"
+        }
+        if decl >= 0 && nodes.get(decl).generics != "" {
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow bounds: Vec<str> = spawn Vec<str> {}
+            generics_parse(nodes.get(decl).generics, names, bounds)
+            if names.len() == args.len() {
+                xpir_demand(spec_ctx, kind, xpir_mangle(head, args), decl, xpir_subst_encode(names, args), "")
+            }
+        }
+    }
+    shadow i: int = 0
+    while i < args.len() {
+        rep_layout_demand_type(spec_ctx, nodes, args.get(i))
+        i += 1
+    }
+    return 0
+}
+
+pulse rep_layout_scan_text(spec_ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, text_in: str, state: mut_ref RepLayoutState, in_extern: bool) -> int {
+    // Inside a demanded specialisation body the written
+    // generic parameter names stand for the substitution
+    // values, exactly as stage 0's monomorphised copy.
+    atom text: str = xpir_apply_subst(text_in, state.subst_names, state.subst_vals)
+    if text == "" { return 0 }
+    shadow pos: int = 0
+    while pos < text.len() {
+        atom found: int = str_find(text.slice(pos, text.len()), "Vec<")
+        if found < 0 { break }
+        atom start: int = pos + found + 4
+        shadow end: int = start
+        while end < text.len() && text.byte_at(end) != 44u8 && text.byte_at(end) != 62u8 {
+            end += 1
+        }
+        if end < text.len() {
+            atom elem: str = text.slice(start, end)
+            if !bce_contains(state.vec_elems, elem) {
+                state.vec_elems.push(elem)
+            }
+        }
+        pos = pos + found + 4
+    }
+    if in_extern && !bce_contains(state.extern_types, text) {
+        state.extern_types.push(text)
+    }
+    rep_layout_demand_type(spec_ctx, nodes, text)
+    return 0
+}
+
+pulse rep_layout_access_add(state: mut_ref RepLayoutState, name: str) -> int {
+    if name == "" { return 0 }
+    shadow i: int = 0
+    while i < state.access_names.len() {
+        if state.access_names.get(i) == name {
+            state.access_counts.set(i, state.access_counts.get(i) + 1)
+            return state.access_counts.get(i)
+        }
+        i += 1
+    }
+    state.access_names.push(name)
+    state.access_counts.push(1)
+    return 1
+}
+
+pulse rep_layout_access_count(state: ref RepLayoutState, name: str) -> int {
+    shadow i: int = 0
+    while i < state.access_names.len() {
+        if state.access_names.get(i) == name {
+            return state.access_counts.get(i)
+        }
+        i += 1
+    }
+    return 0
+}
+
+// Field accesses inside an f-string interpolation:
+// stage 0's AST carries the interpolated expressions, so
+// `{t.title}` counts as a member use of `title`.
+pulse rep_layout_fstring_accesses(text: str, state: mut_ref RepLayoutState) -> int {
+    shadow i: int = 0
+    while i < text.len() {
+        if text.byte_at(i) == 123u8 {
+            shadow depth: int = 1
+            shadow j: int = i + 1
+            shadow inner: str = ""
+            while j < text.len() && depth > 0 {
+                atom b: int = cast(text.byte_at(j), int)
+                if b == 123 { depth += 1 }
+                if b == 125 { depth -= 1 }
+                if depth > 0 { inner = f"{inner}{text.slice(j, j + 1)}" }
+                j += 1
+            }
+            shadow k: int = 0
+            while k < inner.len() {
+                if inner.byte_at(k) == 46u8 {
+                    atom ident: str = str_take_ident(inner, k + 1)
+                    if ident != "" {
+                        rep_layout_access_add(state, ident)
+                        k += 1 + ident.len()
+                    } else {
+                        k += 1
+                    }
+                } else {
+                    k += 1
+                }
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    return 0
+}
+
+// One walk over a subtree: member uses, Vec<...> element
+// texts, extern type texts and generic type demand, as
+// stage 0's layout walk over the monomorphised program.
+// Statement/item/argument lists link through `c`; the walk
+// follows each node's real children only.
+pulse rep_layout_walk(spec_ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, in_extern: bool, state: mut_ref RepLayoutState) -> int {
+    if idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    // A generic template is not part of stage 0's
+    // monomorphised program; only its demanded
+    // specialisations are, recounted below with the
+    // substitution set. Walking the template itself would
+    // demand bogus Option__T-style types from its written
+    // return/parameter types.
+    if (node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM) && node.generics != "" && state.subst_names.len() == 0 {
+        return 0
+    }
+    shadow ext: bool = in_extern || ast_is_extern_pulse(node)
+    if node.kind == ND_FIELD && node.text != "" {
+        rep_layout_access_add(state, node.text)
+    }
+    if node.kind == ND_STR && str_starts_with(node.text, "f\"") {
+        rep_layout_fstring_accesses(node.text, state)
+    }
+    rep_layout_scan_text(spec_ctx, nodes, node.text, state, ext)
+    rep_layout_scan_text(spec_ctx, nodes, node.aux, state, ext)
+    if node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_IMPL {
+        rep_layout_scan_text(spec_ctx, nodes, node.generics, state, ext)
+    }
+    if node.kind == ND_BLOCK || node.kind == ND_IMPL || node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS {
+        shadow child: int = node.a
+        while child >= 0 {
+            rep_layout_walk(spec_ctx, nodes, child, ext, state)
+            child = nodes.get(child).c
+        }
+        if node.kind == ND_IMPL {
+            rep_layout_scan_text(spec_ctx, nodes, node.aux, state, ext)
+        }
+        return 0
+    }
+    if node.kind == ND_PULSE || node.kind == ND_CLOSURE {
+        shadow param: int = node.a
+        while param >= 0 {
+            rep_layout_walk(spec_ctx, nodes, param, ext, state)
+            param = nodes.get(param).c
+        }
+        rep_layout_walk(spec_ctx, nodes, node.b, ext, state)
+        return 0
+    }
+    if node.kind == ND_IF {
+        rep_layout_walk(spec_ctx, nodes, node.a, ext, state)
+        rep_layout_walk(spec_ctx, nodes, node.b, ext, state)
+        if node.aux == "else" && node.b >= 0 && nodes.get(node.b).c >= 0 {
+            rep_layout_walk(spec_ctx, nodes, nodes.get(node.b).c, ext, state)
+        }
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        rep_layout_walk(spec_ctx, nodes, node.a, ext, state)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            rep_layout_walk(spec_ctx, nodes, arm, ext, state)
+            arm = nodes.get(arm).c
+        }
+        return 0
+    }
+    if node.kind == ND_VORTEX {
+        rep_layout_walk(spec_ctx, nodes, node.a, ext, state)
+        shadow part: int = node.b
+        while part >= 0 {
+            rep_layout_walk(spec_ctx, nodes, part, ext, state)
+            part = nodes.get(part).c
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        rep_layout_walk(spec_ctx, nodes, node.a, ext, state)
+        shadow arg: int = node.b
+        while arg >= 0 {
+            rep_layout_walk(spec_ctx, nodes, arg, ext, state)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 {
+            rep_layout_walk(spec_ctx, nodes, field, ext, state)
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    rep_layout_walk(spec_ctx, nodes, node.a, ext, state)
+    rep_layout_walk(spec_ctx, nodes, node.b, ext, state)
+    return 0
+}
+
+// C layout size/align for an FFI-representable type, -1
+// when it cannot cross an extern boundary. Align returns
+// through the one-element out vec.
+pulse rep_layout_c_size(ty: str, forges: ref Vec<RepLayoutType>, align_out: mut_ref Vec<int>, depth: int) -> int {
+    if depth > 32 { return -1 }
+    if ty == "i8" || ty == "u8" || ty == "bool" || ty == "char" {
+        align_out.set(0, 1)
+        return 1
+    }
+    if ty == "i16" || ty == "u16" {
+        align_out.set(0, 2)
+        return 2
+    }
+    if ty == "i32" || ty == "u32" || ty == "f32" {
+        align_out.set(0, 4)
+        return 4
+    }
+    if ty == "int" || ty == "float" || ty == "i64" || ty == "u64" || ty == "isize" || ty == "usize" || ty == "f64" || str_starts_with(ty, "*") {
+        align_out.set(0, 8)
+        return 8
+    }
+    shadow i: int = 0
+    while i < forges.len() {
+        atom entry = forges.get(i)
+        if !entry.is_enum && entry.name == ty {
+            shadow off: int = 0
+            shadow max_align: int = 1
+            shadow fi: int = 0
+            while fi < entry.field_tys.len() {
+                shadow field_align: Vec<int> = spawn Vec<int> {}
+                field_align.push(8)
+                atom field_size: int = rep_layout_c_size(entry.field_tys.get(fi), forges, field_align, depth + 1)
+                if field_size < 0 { return -1 }
+                atom fa: int = field_align.get(0)
+                off = (off + fa - 1) / fa * fa + field_size
+                if fa > max_align { max_align = fa }
+                fi += 1
+            }
+            align_out.set(0, max_align)
+            return (off + max_align - 1) / max_align * max_align
+        }
+        i += 1
+    }
+    return -1
+}
+
+pulse report_layout_merged(nodes: mut_ref Vec<Node>, module: int, dumped: XpirResult) -> str {
+    shadow spec_ctx: XpirCtx = spawn XpirCtx {}
+    defs_collect(nodes, module, spec_ctx.db)
+    spec_ctx.spec_names = dumped.spec_names
+    spec_ctx.spec_kinds = dumped.spec_kinds
+    spec_ctx.spec_nodes = dumped.spec_nodes
+    spec_ctx.spec_substs = dumped.spec_substs
+    spec_ctx.spec_targets = dumped.spec_targets
+    shadow state: RepLayoutState = spawn RepLayoutState {}
+    // Walk the merged program; generic templates are not
+    // walked as themselves (stage 0 walks the monomorphised
+    // program, where each demanded specialisation's body
+    // appears once) -- their bodies are recounted per spec
+    // below. Nexus default bodies count once per impl.
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.generics == "" {
+            rep_layout_walk(spec_ctx, nodes, item, false, state)
+        } else {
+            // Generic template: not walked or scanned as
+            // itself (see rep_layout_walk); demanded
+            // specialisations are recounted below.
+            if node.kind == ND_IMPL && node.generics == "" {
+                shadow child: int = node.a
+                while child >= 0 {
+                    if nodes.get(child).generics == "" {
+                        rep_layout_walk(spec_ctx, nodes, child, false, state)
+                    }
+                    child = nodes.get(child).c
+                }
+            }
+        }
+        if node.kind == ND_IMPL && node.text != "" && node.generics == "" {
+            shadow nexus_args: Vec<str> = spawn Vec<str> {}
+            atom nexus_head: str = xpir_type_args(node.text, nexus_args)
+            atom nexus_node: int = defs_nexus(spec_ctx.db, nexus_head)
+            if nexus_node >= 0 {
+                shadow member: int = nodes.get(nexus_node).a
+                while member >= 0 {
+                    atom member_node = nodes.get(member)
+                    if member_node.b >= 0 && member_node.generics == "" && defs_child(nodes, item, member_node.text) < 0 {
+                        rep_layout_walk(spec_ctx, nodes, member, false, state)
+                    }
+                    member = member_node.c
+                }
+            }
+        }
+        item = node.c
+    }
+    // Recount each demanded pulse/method/assoc
+    // specialisation body once, and demand types named in
+    // specialisation substitutions, until the spec set is
+    // stable (a spec body can demand further specs).
+    shadow counted_specs: Vec<str> = spawn Vec<str> {}
+    shadow pass: int = 0
+    shadow last_count: int = -1
+    while pass < 8 && spec_ctx.spec_names.len() != last_count {
+        last_count = spec_ctx.spec_names.len()
+        shadow i: int = 0
+        while i < spec_ctx.spec_names.len() {
+            shadow kind: str = spec_ctx.spec_kinds.get(i)
+            atom key: str = f"{kind}:{spec_ctx.spec_names.get(i)}"
+            if !bce_contains(counted_specs, key) {
+                counted_specs.push(key)
+                shadow names: Vec<str> = spawn Vec<str> {}
+                shadow vals: Vec<str> = spawn Vec<str> {}
+                xpir_subst_decode(spec_ctx.spec_substs.get(i), names, vals)
+                shadow vi: int = 0
+                while vi < vals.len() {
+                    rep_layout_demand_type(spec_ctx, nodes, vals.get(vi))
+                    vi += 1
+                }
+                if kind == "pulse" || kind == "method" || kind == "assoc" {
+                    state.subst_names = names
+                    state.subst_vals = vals
+                    rep_layout_walk(spec_ctx, nodes, spec_ctx.spec_nodes.get(i), false, state)
+                    shadow none_names: Vec<str> = spawn Vec<str> {}
+                    shadow none_vals: Vec<str> = spawn Vec<str> {}
+                    state.subst_names = none_names
+                    state.subst_vals = none_vals
+                }
+            }
+            i += 1
+        }
+        pass += 1
+    }
+    shadow forges: Vec<RepLayoutType> = spawn Vec<RepLayoutType> {}
+    shadow enums: Vec<RepLayoutType> = spawn Vec<RepLayoutType> {}
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_FORGE && node.generics == "" {
+            shadow none: Vec<str> = spawn Vec<str> {}
+            rep_layout_add_forge(spec_ctx, nodes, item, node.text, none, none, forges)
+        }
+        if node.kind == ND_ENUM && node.generics == "" {
+            shadow none: Vec<str> = spawn Vec<str> {}
+            rep_layout_add_enum(spec_ctx, nodes, item, node.text, none, none, enums)
+        }
+        item = node.c
+    }
+    shadow forge_kinds: Vec<str> = spawn Vec<str> {}
+    forge_kinds.push("forge")
+    atom forge_order: Vec<int> = xpir_sorted_specs(spec_ctx, forge_kinds, spec_ctx.spec_substs)
+    shadow i: int = 0
+    while i < forge_order.len() {
+        atom spec: int = forge_order.get(i)
+        shadow names: Vec<str> = spawn Vec<str> {}
+        shadow vals: Vec<str> = spawn Vec<str> {}
+        xpir_subst_decode(spec_ctx.spec_substs.get(spec), names, vals)
+        rep_layout_add_forge(spec_ctx, nodes, spec_ctx.spec_nodes.get(spec), spec_ctx.spec_names.get(spec), names, vals, forges)
+        i += 1
+    }
+    shadow enum_kinds: Vec<str> = spawn Vec<str> {}
+    enum_kinds.push("enum")
+    atom enum_order: Vec<int> = xpir_sorted_specs(spec_ctx, enum_kinds, spec_ctx.spec_substs)
+    i = 0
+    while i < enum_order.len() {
+        atom spec: int = enum_order.get(i)
+        shadow names: Vec<str> = spawn Vec<str> {}
+        shadow vals: Vec<str> = spawn Vec<str> {}
+        xpir_subst_decode(spec_ctx.spec_substs.get(spec), names, vals)
+        rep_layout_add_enum(spec_ctx, nodes, spec_ctx.spec_nodes.get(spec), spec_ctx.spec_names.get(spec), names, vals, enums)
+        i += 1
+    }
+    shadow out: str = "XPhage layout report\n"
+    out = f"{out}  native layout: one 8-byte word per field/payload, declaration order on every backend (never reordered)\n"
+    shadow any: bool = false
+    i = 0
+    while i < forges.len() {
+        any = true
+        atom entry = forges.get(i)
+        shadow words: int = entry.field_names.len()
+        if words == 0 { words = 1 }
+        atom bytes: int = words * 8
+        atom lines: int = (bytes + 63) / 64
+        out = f"{out}  forge {entry.name}: {bytes} bytes ({words} words, {lines} cache line"
+        if lines != 1 { out = f"{out}s" }
+        out = f"{out})"
+        if entry.flat { out = f"{out}, flat scalar block (memcpy clone/free)" }
+        out = f"{out}\n"
+        shadow hot: Vec<str> = spawn Vec<str> {}
+        shadow cold: Vec<str> = spawn Vec<str> {}
+        shadow fi: int = 0
+        while fi < entry.field_names.len() {
+            atom uses: int = rep_layout_access_count(state, entry.field_names.get(fi))
+            out = f"{out}    +{fi * 8} {entry.field_names.get(fi)}: {entry.field_tys.get(fi)}  accesses={uses}\n"
+            if uses > 0 { hot.push(entry.field_names.get(fi)) } else { cold.push(entry.field_names.get(fi)) }
+            fi += 1
+        }
+        if bytes > 64 && cold.len() > 0 && hot.len() > 0 {
+            out = f"{out}    hot/cold split candidate: hot " + "{" + str_join(hot, ", ") + "} cold {" + str_join(cold, ", ") + "} — cold fields drag cache lines on every sweep\n"
+        }
+        if bce_contains(state.vec_elems, entry.name) && entry.field_names.len() >= 3 {
+            shadow cols: Vec<str> = spawn Vec<str> {}
+            fi = 0
+            while fi < entry.field_names.len() {
+                cols.push(f"Vec<{entry.field_tys.get(fi)}> {entry.field_names.get(fi)}")
+                fi += 1
+            }
+            out = f"{out}    SoA candidate: Vec<{entry.name}> is array-of-structs; column layout " + "{" + str_join(cols, ", ") + "} streams one field per cache line (unit-stride, SIMD-friendly)\n"
+        }
+        shadow crosses: bool = false
+        shadow ei: int = 0
+        while ei < state.extern_types.len() {
+            if str_contains(state.extern_types.get(ei), entry.name) {
+                crosses = true
+            }
+            ei += 1
+        }
+        if crosses {
+            shadow align_out: Vec<int> = spawn Vec<int> {}
+            align_out.push(8)
+            atom size: int = rep_layout_c_size(entry.name, forges, align_out, 0)
+            if size >= 0 {
+                out = f"{out}    FFI layout contract (stable): C struct, {size} bytes, align {align_out.get(0)}, fields:"
+                shadow off: int = 0
+                fi = 0
+                while fi < entry.field_names.len() {
+                    shadow field_align: Vec<int> = spawn Vec<int> {}
+                    field_align.push(8)
+                    atom field_size: int = rep_layout_c_size(entry.field_tys.get(fi), forges, field_align, 0)
+                    atom fa: int = field_align.get(0)
+                    off = (off + fa - 1) / fa * fa
+                    out = f"{out} {entry.field_names.get(fi)}@{off}"
+                    off += field_size
+                    fi += 1
+                }
+                out = f"{out}\n"
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < enums.len() {
+        any = true
+        atom entry = enums.get(i)
+        shadow words: int = 1 + entry.max_payload
+        out = f"{out}  enum {entry.name}: {words * 8} bytes (tag + {entry.max_payload} payload words)"
+        if entry.flat { out = f"{out}, flat scalar block (memcpy clone/free)" }
+        out = f"{out}\n"
+        i += 1
+    }
+    if !any { out = f"{out}  no forge/enum declarations\n" }
+    out = f"{out}  runtime layout:\n"
+    out = f"{out}    Vec<T>: small-vector inline storage — header + first 8 elements in one allocation, element stream 16-byte aligned (SIMD-friendly); growth moves to its own block, clone is one allocation\n"
+    out = f"{out}    str: header + inline buffer in one allocation (capacity >= 16), copies are independent buffers\n"
+    out = f"{out}    World<T>: struct-of-arrays slot table (slots/generations/free_list columns; hot generation column split from cold free list)\n"
+    out = f"{out}  proof-based check elimination: {dumped.bce_eliminated} of {dumped.bce_total} Vec index bounds checks proven redundant and removed (the rest keep their panic contract)\n"
+    out = f"{out}  FFI/serialization contract: declaration order is the layout; the compiler does not reorder fields, so extern C structs and stored formats stay stable\n"
+    return out
+}
