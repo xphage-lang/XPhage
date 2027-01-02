@@ -454,7 +454,7 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    (79 codes, byte-identical to stage 0), `--libs`,
    `--version`/`-vV` and `--help` match stage 0's spelling
    and output shape; unknown options fail loudly.
-   `--backend=xil|llvm|lysogen`, `--emit=cpp|ast|llvm|obj`
+   `--backend=xil|llvm|lysogen`, `--emit=cpp|ast|llvm|obj|xcu`
    and `--message-format=json|human` match stage 0
    (`--emit=ir` fails loudly by name; `--dump-mir` is the
    MIR dump). `--target=<triple>` follows stage 0 per
@@ -471,13 +471,50 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    32-bit triple fails loudly -- the IR model is
    64-bit-pointer today -- and wasm64-wasi needs the
    wasi SDK plus a wasm xprt archive, stage 0's exact
-   archive error otherwise). `link -o <out> <objs...>`
-   links host x86_64 ELF with the system cc
-   (`--needed=`/`--interp=`/`--entry=`/`-l`/`-L` honoured,
-   stage 0's usage/platform/cannot-read errors and
-   `[ok] <out> (lysogen link)` line); XCU inputs,
-   non-host `--platform=` values and AArch64 objects
-   fail loudly until the Lysogen own linker is ported.
+   archive error otherwise). `--emit=xcu` writes a
+   stage-0-format XCU object and `--emit=obj` an ELF64
+   object, the extension appended to `-o` exactly as
+   stage 0 appends it. `link -o <out> <objs...>` is the
+   own Lysogen linker (`xpcompiler_linker`): XCU, ELF64
+   relocatable and `ar` archive inputs (archive members
+   pull only for currently-undefined symbols, rescanned
+   to fixpoint), strong/weak/common resolution with
+   stage 0's duplicate-symbol error, PLT/GOT/copy/TLS
+   (local-exec and initial-exec) relocations, ABS64
+   dynamic relocations, init/fini/preinit arrays in
+   priority order, synthesized `_start` and walkers,
+   AArch64 outline-atomic helper synthesis, and
+   `--platform=`/`--needed=`/`--interp=`/`--entry=`/
+   `-l`/`-L` with stage 0's semantics (default needed
+   sonames and interpreters per platform, `--needed=`
+   replacing the defaults, OpenBSD sonames discovered
+   in the `-L` sysroot dirs and never invented).
+   Platforms: Linux glibc/musl for x86_64 and AArch64
+   inputs, Android/FreeBSD/NetBSD/OpenBSD for AArch64
+   inputs (x86_64 there fails loudly naming the system
+   linker driver, as stage 0). A Linux
+   `build --backend=lysogen` writes `<out>.xcu` and
+   links it with the xprt archive through the own
+   linker -- no system cc; system-driver platforms keep
+   the ELF object + `$CC` path. XCU objects cross-link
+   both ways (xpcompiler XCU linked by stage 0 and
+   stage-0 XCU linked by xpcompiler, byte-identical
+   program output on the gate). Deliberate divergences
+   where stage 0 is wrong: the ELF reader maps
+   `R_X86_64_GOTPCREL`/`GOTPCRELX`/`REX_GOTPCRELX` to
+   the GOT relocation (stage 0 maps type 9 to the TLSIE
+   type and rejects `R_X86_64_GOTTPOFF`, so its link of
+   a GOT-using object segfaults), init/fini array
+   sections are collected once (stage 0 collects them
+   again as data, so a C constructor object segfaults),
+   the walker branch displacements land on the loop
+   head, `DT_INIT`/`DT_INIT_ARRAY`/`DT_FINI`/
+   `DT_FINI_ARRAY` are emitted on Linux too (current
+   glibc ignores the `__libc_start_main` walker
+   arguments and runs the arrays from the tags), and
+   corrupt XCU (bad arch/kind, out-of-range section,
+   symbol or relocation indices) fails with a named
+   error where stage 0 could read out of bounds.
    `--allocation-report`, `--unsafe-report` and
    `--layout-report` print stage 0's headings and line
    shapes from a real AST walk (byte-identical on the
@@ -524,9 +561,11 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
 3. **Backends**: `xpcompiler_codegen_llvm` emits LLVM IR
    text (`--emit=llvm`, `build --backend=llvm` via clang)
    and `xpcompiler_codegen_lysogen` is an own x86_64
-   machine-code emitter writing ELF64 relocatable objects
-   directly (`--emit=obj`, `build --backend=lysogen`
-   linked with the system cc) -- no assembler, LLVM or C++
+   machine-code emitter writing ELF64 and XCU
+   relocatable objects directly (`--emit=obj`,
+   `--emit=xcu`; a Linux `build --backend=lysogen`
+   links the XCU object with the own linker) -- no
+   assembler, LLVM or C++
    intermediate in the Lysogen path. Both cover the scalar
    subset (int/float/bool/char/str, pulses, globals,
    if/while/for-range, calls, beam, f-strings, generic
@@ -784,11 +823,11 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    `INT_MIN / -1` wraps here (stage 0 traps), and
    binary/construction operands evaluate left before
    right here (stage 0 inherits C++'s unspecified order).
-   Still to port: the Lysogen
-   XCU format and own linker (`--emit=xcu` fails
-   loudly) and the AArch64 Lysogen emitter
-   (`--backend=lysogen --target=aarch64-...` fails
-   loudly; LLVM AArch64 works through clang).
+   Still to port: the AArch64 Lysogen emitter
+   (`--backend=lysogen --target=aarch64-...` and
+   `--emit=xcu --target=aarch64-...` fail loudly; the
+   linker already links AArch64 XCU/ELF inputs, and
+   LLVM AArch64 works through clang).
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
    The quadratics that blocked self-emission are fixed
    (trail-based inference snapshot/rollback, sparse
@@ -805,7 +844,10 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
 Building xpcompiler exercises the stdlib like a real compiler.
 Gaps are fixed in the stdlib, not worked around here:
 `str_line_at`/`str_col_at`/`str_line_text`, `hash_combine`/
-`int_hash`, `vec_truncate_to`/`vec_fill_to`, and identifier
+`int_hash`, `vec_truncate_to`/`vec_fill_to`, identifier
 scanning (`str_take_ident`/`str_ident_end`/
 `str_is_ident_start_byte`/`str_is_ident_byte`) for the `~link`
-loader.
+loader, and `str_from_bytes` (pairwise-merged exact-bytes
+construction; byte-at-a-time append made `io_read` of a
+multi-megabyte binary file take minutes, so `io`'s result
+reconstruction uses it too).
