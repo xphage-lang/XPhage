@@ -479,6 +479,9 @@ pulse p_parse_else_tail(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref 
     if p_at(p, toks, "elif") {
         atom elif_tok = p_bump(p, toks)
         atom nested: int = ast_new(nodes, ND_IF, "", elif_tok.lo, elif_tok.hi)
+        shadow elif_mark = nodes.get(nested)
+        elif_mark.assoc = 1
+        nodes.set(nested, elif_mark)
         ast_set_a(nodes, nested, p_parse_expr(p, toks, nodes, diags, 1))
         if p_at(p, toks, "{") {
             ast_set_b(nodes, nested, p_parse_block(p, toks, nodes, diags))
@@ -625,6 +628,14 @@ pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
             shadow fdecl = nodes.get(node)
             fdecl.value = 1
             nodes.set(node, fdecl)
+        }
+        if tok.text == "const" {
+            // assoc=1 marks a const binding (ND_ATOM otherwise):
+            // type checking rejects a closure stored in one
+            // (XP2063) and the XPIR dump prints @const.
+            shadow cdecl = nodes.get(node)
+            cdecl.assoc = 1
+            nodes.set(node, cdecl)
         }
         if p_eat(p, toks, ":") {
             shadow decl = nodes.get(node)
