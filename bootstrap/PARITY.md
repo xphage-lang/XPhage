@@ -460,9 +460,16 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    backend, no LLVM dependency -- then LLVM): the XIL
    backend's coverage in the other stage-0 backends, gate
    per construct against stage 0.
-4. **Stage 2**: xpcompiler compiles xpcompiler; the stage-2
-   binary passes the same front-end tests and checks the same
-   corpus. Only then does it replace the C++ compiler.
+4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
+   The quadratics that blocked self-emission are fixed
+   (trail-based inference snapshot/rollback, sparse
+   worklist liveness and move-path dataflow, set-based
+   lint/reach name tables, indexed MIR locals, small-arena
+   f-string interpolation parsing, C++ keyword escaping).
+   Stage 1 (built by xpcompiler) builds stage 2 with
+   byte-identical generated C++; replacing the C++
+   compiler as the shipped stage 0 is a release decision,
+   not taken here.
 
 ## Stdlib feedback loop
 
