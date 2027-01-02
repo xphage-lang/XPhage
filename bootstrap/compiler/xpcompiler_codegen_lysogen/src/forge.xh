@@ -33,8 +33,9 @@
 // declaration order before spawn's named fields overwrite
 // in source order. A by-value cycle has no finite layout
 // and fails loudly with the cycle named; recursion
-// through Vec/Map/Set or a closure type names that
-// unsupported field/payload type instead.
+// through Vec/Map/Set needs no complete type and
+// validates (container.xh), while a closure field/payload
+// names that unsupported type instead.
 
 // ---- memory operands ---------------------------------------
 // mov dst, [base+disp] / mov [base+disp], src /
@@ -194,18 +195,12 @@ pulse lys_split_types(text: str) -> Vec<str> {
 }
 
 // Canonical type of a declared type text in this backend
-// (scalar, char, or a forge/enum name), "" when
-// unsupported. Using an aggregate validates it.
+// (scalar, char, a forge/enum name, or a Vec/Map/Set
+// container type), "" when unsupported. Using an
+// aggregate validates it; recursion through a container
+// validates, as it needs no complete type.
 pulse lys_canon_ty(ctx: mut_ref LysCtx, ty: str) -> str {
-    atom scalar: str = lys_norm_ty_quiet(ty)
-    if scalar != "" { return scalar }
-    atom bare: str = lys_bare_type(ty)
-    if lys_is_aggregate(ctx, bare) {
-        lys_validate_decl(ctx, bare, "")
-        if ctx.error != "" { return "" }
-        return bare
-    }
-    return ""
+    return lys_validate_type(ctx, ty, "", 0)
 }
 
 pulse lys_forge_field_type(ctx: mut_ref LysCtx, forge_name: str, field: str) -> str {
@@ -297,16 +292,12 @@ pulse lys_validate_decl(ctx: mut_ref LysCtx, name: str, path: str) -> int {
                 lys_fail(ctx, f"forge field {name}.{fnode.text} without a type")
                 return 0
             }
-            atom canon: str = lys_norm_ty_quiet(raw)
+            atom canon: str = lys_validate_type(ctx, raw, next_path, 0)
             if canon == "" || canon == "void" {
-                atom bare: str = lys_bare_type(raw)
-                if lys_is_aggregate(ctx, bare) {
-                    lys_validate_decl(ctx, bare, next_path)
-                    if ctx.error != "" { return 0 }
-                } else {
+                if ctx.error == "" {
                     lys_fail(ctx, f"type {raw} (field {name}.{fnode.text})")
-                    return 0
                 }
+                return 0
             }
             field = fnode.c
         }
@@ -326,16 +317,12 @@ pulse lys_validate_decl(ctx: mut_ref LysCtx, name: str, path: str) -> int {
             shadow pi: int = 0
             while pi < payload.len() {
                 atom raw: str = payload.get(pi)
-                atom canon: str = lys_norm_ty_quiet(raw)
+                atom canon: str = lys_validate_type(ctx, raw, next_path, 0)
                 if canon == "" || canon == "void" {
-                    atom bare: str = lys_bare_type(raw)
-                    if lys_is_aggregate(ctx, bare) {
-                        lys_validate_decl(ctx, bare, next_path)
-                        if ctx.error != "" { return 0 }
-                    } else {
+                    if ctx.error == "" {
                         lys_fail(ctx, f"type {raw} (payload of {name}.{vnode.text})")
-                        return 0
                     }
+                    return 0
                 }
                 pi += 1
             }
@@ -375,7 +362,7 @@ pulse lys_load_member(ctx: mut_ref LysCtx, ty: str, index: int) -> int {
 // (peeked, not popped), deep-copying an aggregate value
 // first. The base survives on the stack across the copy.
 pulse lys_store_member_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, index: int) -> int {
-    if lys_is_aggregate(ctx, ty) {
+    if lys_is_heap(ctx, ty) {
         lys_copy_value(ctx, nodes, ty)
         if ctx.error != "" { return 0 }
     }
@@ -391,7 +378,7 @@ pulse lys_store_member_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str,
 // Store the value in rax/xmm0 into a local slot / global,
 // deep-copying an aggregate value first.
 pulse lys_store_slot_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, slot_disp: int, glob_off: int) -> int {
-    if lys_is_aggregate(ctx, ty) {
+    if lys_is_heap(ctx, ty) {
         lys_copy_value(ctx, nodes, ty)
         if ctx.error != "" { return 0 }
     }
@@ -417,6 +404,12 @@ pulse lys_store_slot_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, s
 // zero, forge default-constructed field by field, enum
 // at its first variant (enum.xh). Returns the type.
 pulse lys_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> str {
+    if lys_is_container(ty) {
+        atom canon: str = lys_validate_type(ctx, ty, "", 0)
+        if canon == "" { return "" }
+        lys_cont_new(ctx)
+        return canon
+    }
     if !lys_is_aggregate(ctx, ty) {
         lys_load_default(ctx, ty)
         return ty
@@ -448,7 +441,7 @@ pulse lys_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> s
             // stands; store without copying again by
             // parking the base check in the member store:
             // aggregate defaults arrive already copied.
-            if lys_is_aggregate(ctx, field_ty) {
+            if lys_is_heap(ctx, field_ty) {
                 lys_load_rsp(ctx, LYS_RCX, 0)
                 lys_store_mem(ctx, LYS_RAX, LYS_RCX, index * 8)
                 index += 1
@@ -465,9 +458,59 @@ pulse lys_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> s
     return ty
 }
 
-// Deep-copy the aggregate ptr in rax; copied ptr in rax.
+// The symbol of a type's copy/assign/compare helper: the
+// type text escaped injectively (underscore doubles,
+// angle brackets and commas become letter codes), so
+// Vec<int> and a forge named Vec_int_ cannot collide.
+pulse lys_helper_name(kind: str, ty: str) -> str {
+    shadow out: str = f"__xp_lysogen_{kind}_"
+    shadow i: int = 0
+    while i < ty.len() {
+        atom ch: str = ty.slice(i, i + 1)
+        if ch == "_" { out = f"{out}__" }
+        elif ch == "<" { out = f"{out}_L" }
+        elif ch == ">" { out = f"{out}_G" }
+        elif ch == "," { out = f"{out}_C" }
+        else { out = f"{out}{ch}" }
+        i += 1
+    }
+    return out
+}
+
+// The function-table index of a requested helper,
+// registering it on first request (emit.xh emits the
+// queue after the pulses).
+pulse lys_request_helper(ctx: mut_ref LysCtx, key: str, kind: str, ty: str) -> int {
+    shadow i: int = 0
+    while i < ctx.helper_keys.len() {
+        if ctx.helper_keys.get(i) == key {
+            return ctx.helper_fns.get(i)
+        }
+        i += 1
+    }
+    atom fn_index: int = lys_register_fn(ctx, lys_helper_name(kind, ty), 0)
+    ctx.helper_keys.push(key)
+    ctx.helper_fns.push(fn_index)
+    return fn_index
+}
+
+// Deep-copy the heap ptr in rax; copied ptr in rax.
 pulse lys_copy_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
-    if !lys_is_aggregate(ctx, ty) { return 0 }
+    if !lys_is_heap(ctx, ty) { return 0 }
+    atom fn_index: int = lys_request_helper(ctx, f"copy|{ty}", "copy", ty)
+    lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+    lys_call_helper(ctx, fn_index)
+    return 0
+}
+
+// The body of a type's copy helper (emit.xh generates
+// it): a fresh container/aggregate with every element/
+// field/payload deep-copied through the nested types'
+// own helpers. The source ptr is in rax on entry.
+pulse lys_copy_value_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
+    if lys_is_container(ty) {
+        return lys_cont_copy(ctx, nodes, ty)
+    }
     lys_validate_decl(ctx, ty, "")
     if ctx.error != "" { return 0 }
     lys_push_rax(ctx)
@@ -477,7 +520,7 @@ pulse lys_copy_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int 
         lys_alloc(ctx, lys_forge_field_count(ctx, ty))
     }
     lys_push_rax(ctx)
-    lys_assign_contents_stack(ctx, nodes, ty)
+    lys_assign_contents_body(ctx, nodes, ty)
     if ctx.error != "" { return 0 }
     lys_pop_into(ctx, LYS_RAX)
     lys_drop_stack(ctx, 8)
@@ -488,6 +531,18 @@ pulse lys_copy_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int 
 // [rsp+8] on entry; stack balanced, result unspecified.
 pulse lys_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
     if ctx.error != "" { return 0 }
+    atom fn_index: int = lys_request_helper(ctx, f"assign|{ty}", "assign", ty)
+    lys_load_rsp(ctx, LYS_RDI, 0)
+    lys_load_rsp(ctx, LYS_RSI, 8)
+    lys_call_helper(ctx, fn_index)
+    return 0
+}
+
+pulse lys_assign_contents_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
+    if ctx.error != "" { return 0 }
+    if lys_is_container(ty) {
+        return lys_cont_assign_contents(ctx, nodes, ty)
+    }
     if lys_is_enum(ctx, ty) {
         return lys_enum_assign_contents_stack(ctx, nodes, ty)
     }
@@ -499,7 +554,7 @@ pulse lys_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: s
         atom field_ty: str = lys_forge_field_type(ctx, ty, fnode.text)
         lys_load_rsp(ctx, LYS_RAX, 8)
         lys_load_member(ctx, field_ty, index)
-        if lys_is_aggregate(ctx, field_ty) {
+        if lys_is_heap(ctx, field_ty) {
             lys_copy_value(ctx, nodes, field_ty)
             if ctx.error != "" { return 0 }
         }
@@ -523,8 +578,26 @@ pulse lys_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: s
 // other operators exactly as stage 0 defines them.
 
 pulse lys_compare_values_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, ty: str) -> int {
-    if lys_is_aggregate(ctx, ty) {
-        return lys_agg_compare_stack(ctx, nodes, op, ty)
+    if lys_is_heap(ctx, ty) {
+        shadow helper_op: str = op
+        shadow negate: int = 0
+        if op == "!=" {
+            helper_op = "=="
+            negate = 1
+        }
+        shadow kind: str = "cmpeq"
+        if helper_op == "<" { kind = "cmplt" }
+        elif helper_op == ">" { kind = "cmpgt" }
+        elif helper_op == "<=" { kind = "cmple" }
+        elif helper_op == ">=" { kind = "cmpge" }
+        atom fn_index: int = lys_request_helper(ctx, f"cmp|{helper_op}|{ty}", kind, ty)
+        lys_load_rsp(ctx, LYS_RDI, 8)
+        lys_load_rsp(ctx, LYS_RSI, 0)
+        lys_call_helper(ctx, fn_index)
+        if negate == 1 {
+            lys_normalise_bool(ctx, 1)
+        }
+        return 0
     }
     lys_load_rsp(ctx, LYS_RAX, 8)
     lys_load_rsp(ctx, LYS_RCX, 0)
@@ -621,6 +694,35 @@ pulse lys_agg_compare_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, 
     return 0
 }
 
+// The body of a type's compare helper for one operator,
+// operands on the stack (rhs [rsp], lhs [rsp+8]):
+// containers compare in container.xh (every operator
+// directly, Map/Set ordering is a three-way compare);
+// aggregates derive >, <=, >= from == and < exactly as
+// stage 0's operators do, by swapping the stack words
+// and/or negating.
+pulse lys_heap_compare_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, ty: str) -> int {
+    if lys_is_container(ty) {
+        return lys_container_compare(ctx, nodes, op, ty)
+    }
+    if op == ">" || op == "<=" {
+        lys_load_rsp(ctx, LYS_RAX, 0)
+        lys_load_rsp(ctx, LYS_RCX, 8)
+        lys_store_rsp(ctx, LYS_RCX, 0)
+        lys_store_rsp(ctx, LYS_RAX, 8)
+    }
+    shadow base_op: str = "=="
+    if op == "<" || op == ">" || op == "<=" || op == ">=" {
+        base_op = "<"
+    }
+    lys_agg_compare_stack(ctx, nodes, base_op, ty)
+    if ctx.error != "" { return 0 }
+    if op == "<=" || op == ">=" {
+        lys_normalise_bool(ctx, 1)
+    }
+    return 0
+}
+
 // ---- spawn and field access --------------------------------
 
 pulse lys_spawn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
@@ -632,6 +734,9 @@ pulse lys_spawn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
     if node.text == "[]" {
         lys_fail(ctx, "list literal spawn")
         return ""
+    }
+    if lys_is_container(node.text) {
+        return lys_cont_spawn(ctx, nodes, idx)
     }
     if !lys_is_forge(ctx, node.text) {
         lys_fail(ctx, f"spawn {node.text}")
