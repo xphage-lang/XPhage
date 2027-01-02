@@ -26,6 +26,12 @@ forge BorrowCtx {
     quals: Vec<str> = spawn Vec<str> {}
     types: Vec<str> = spawn Vec<str> {}
     moved: Vec<bool> = spawn Vec<bool> {}
+    // Move/invalidation sites for the XP3001/XP3008
+    // secondary span and help line (-1 = unknown).
+    moved_lo: Vec<int> = spawn Vec<int> {}
+    invalidated_lo: Vec<int> = spawn Vec<int> {}
+    moved_places_lo: Vec<int> = spawn Vec<int> {}
+    source: str = ""
     decl_loop: Vec<int> = spawn Vec<int> {}
     origins: Vec<str> = spawn Vec<str> {}
     invalidated: Vec<bool> = spawn Vec<bool> {}
@@ -52,6 +58,8 @@ pulse bc_push(ctx: mut_ref BorrowCtx, name: str, qual: str, type_text: str, orig
     ctx.quals.push(qual)
     ctx.types.push(type_text)
     ctx.moved.push(false)
+    ctx.moved_lo.push(-1)
+    ctx.invalidated_lo.push(-1)
     ctx.decl_loop.push(ctx.loop_depth)
     ctx.origins.push(origin)
     ctx.invalidated.push(false)
@@ -64,6 +72,8 @@ pulse bc_truncate(ctx: mut_ref BorrowCtx, mark: int) -> int {
         ctx.quals.pop()
         ctx.types.pop()
         ctx.moved.pop()
+        ctx.moved_lo.pop()
+        ctx.invalidated_lo.pop()
         ctx.decl_loop.pop()
         ctx.origins.pop()
         ctx.invalidated.pop()
@@ -111,17 +121,68 @@ pulse bc_check_use(ctx: ref BorrowCtx, place: str, lo: int, hi: int, diags: mut_
     atom idx: int = bc_lookup(ctx, root)
     if idx < 0 { return 0 }
     if ctx.invalidated.get(idx) {
-        diag_emit(diags, "XP3008", f"use of borrow `{root}` after the value it borrows from was moved: the borrow is invalidated", lo, hi)
+        shadow origin: str = ctx.origins.get(idx)
+        if origin == "" { origin = "a value" }
+        diag_push(diags, spawn Diag {
+            code: "XP3008"
+            message: f"use of borrow `{root}` after its origin was moved"
+            lo: lo
+            hi: hi
+            underline: root.len()
+            help: f"`{root}` borrows `{origin}`, which was moved, so the borrow no longer points at live storage; bind a copy before the move, or re-borrow after it"
+            sec_lo: ctx.invalidated_lo.get(idx)
+            sec_hi: ctx.invalidated_lo.get(idx)
+            sec_label: "origin moved here"
+        })
         return 1
     }
     if ctx.moved.get(idx) {
-        diag_emit(diags, "XP3001", f"use of moved value `{root}`", lo, hi)
+        atom moved_at: int = ctx.moved_lo.get(idx)
+        shadow line: int = 0
+        if moved_at >= 0 { line = span_line_col(ctx.source, moved_at).line }
+        shadow ty: str = own_strip_qualifier(ctx.types.get(idx))
+        shadow help: str = f"`{root}` was moved into an `own` sink earlier (line {line}), so this pulse no longer owns it; bind a copy before the move, or assign a fresh value to `{root}` first"
+        if place == root && ty != "" {
+            help = f"`{root}` was moved into an `own` sink earlier (line {line}), so this pulse no longer owns it; pass `ref {ty}` if the callee only reads it, bind a copy before the move, or assign a fresh value to `{root}` first"
+        }
+        diag_push(diags, spawn Diag {
+            code: "XP3001"
+            message: f"use of moved value `{root}`"
+            lo: lo
+            hi: hi
+            underline: place.len()
+            help: help
+            sec_lo: moved_at
+            sec_hi: moved_at
+            sec_label: f"`{root}` moved here"
+        })
         return 1
     }
     shadow i: int = 0
     while i < ctx.moved_places.len() {
         if own_places_overlap(ctx.moved_places.get(i), place) {
-            diag_emit(diags, "XP3001", f"use of moved value `{place}`", lo, hi)
+            atom moved_place: str = ctx.moved_places.get(i)
+            shadow moved_at: int = -1
+            if i < ctx.moved_places_lo.len() { moved_at = ctx.moved_places_lo.get(i) }
+            shadow line: int = 0
+            if moved_at >= 0 { line = span_line_col(ctx.source, moved_at).line }
+            shadow message: str = f"use of moved value `{place}`"
+            shadow help: str = f"`{moved_place}` was moved into an `own` sink earlier (line {line}), so this pulse no longer owns it; bind a copy before the move, or assign a fresh value to `{moved_place}` first"
+            if place == root {
+                message = f"use of partially moved value `{root}`"
+                help = f"`{moved_place}` was moved out of `{root}` earlier (line {line}), so the whole value is incomplete; use the remaining fields directly, or assign a fresh value to `{moved_place}` first"
+            }
+            diag_push(diags, spawn Diag {
+                code: "XP3001"
+                message: message
+                lo: lo
+                hi: hi
+                underline: place.len()
+                help: help
+                sec_lo: moved_at
+                sec_hi: moved_at
+                sec_label: f"`{moved_place}` moved here"
+            })
             return 1
         }
         i += 1
@@ -158,26 +219,30 @@ pulse bc_move(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, sink: str,
     if own_is_scalar(ctx.types.get(binding)) { return 0 }
     atom qual: str = ctx.quals.get(binding)
     if qual == "ref" || qual == "mut_ref" {
-        diag_emit(diags, "XP3006", f"cannot move borrowed value `{root}` into an `own` {sink}: this pulse only borrows it, so it cannot give ownership away", node.lo, node.hi)
+        atom inner: str = own_strip_qualifier(ctx.types.get(binding))
+        diag_emit_help(diags, "XP3006", f"cannot move borrowed value `{place}` into an `own` {sink}: this pulse only borrows it, so it cannot give ownership away", node.lo, node.hi, place.len(), f"pass `ref {inner}` if the callee only reads it, or bind a copy first (`shadow copy = {place}`) and move the copy")
         return 1
     }
     if bc_check_use(ctx, place, node.lo, node.hi, diags) > 0 { return 1 }
-    if ctx.decl_loop.get(binding) < ctx.loop_depth {
-        diag_emit(diags, "XP3004", f"move of `{root}` inside a loop: it is declared outside the loop, so the next iteration would use a moved value", node.lo, node.hi)
-    }
     if bc_iterated(ctx, place) {
-        diag_emit(diags, "XP3008", f"cannot move `{root}` while iterating it: changing a container during iteration invalidates the iteration", node.lo, node.hi)
-    }
+        diag_emit_help(diags, "XP3008", f"cannot move `{place}` while iterating `{place}`: changing a container during iteration invalidates the iteration", node.lo, node.hi, place.len(), f"collect the changes and apply them after the loop, iterate a snapshot copy (`shadow snapshot = {place}`), or build a new container")
+    } else { if ctx.decl_loop.get(binding) < ctx.loop_depth {
+        atom inner: str = own_strip_qualifier(ctx.types.get(binding))
+        diag_emit_help(diags, "XP3004", f"move of `{place}` inside a loop: it is declared outside the loop, so the next iteration would use a moved value", node.lo, node.hi, place.len(), f"pass `ref {inner}` if the callee only reads it, bind a copy inside the loop body, or assign a fresh value to `{root}` before the move")
+    } }
     if place == root {
         ctx.moved.set(binding, true)
+        ctx.moved_lo.set(binding, node.lo)
     } else {
         ctx.moved_places.push(place)
+        ctx.moved_places_lo.push(node.lo)
     }
     // Borrows of the moved value are invalidated (XP3008 on use).
     shadow i: int = 0
     while i < ctx.names.len() {
         if i != binding && ctx.origins.get(i) == root {
             ctx.invalidated.set(i, true)
+            ctx.invalidated_lo.set(i, node.lo)
         }
         i += 1
     }
@@ -185,7 +250,7 @@ pulse bc_move(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, sink: str,
 }
 
 // Borrow a place as `ref` or `mut_ref`.
-pulse bc_borrow(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, qual: str, diags: mut_ref Vec<Diag>) -> int {
+pulse bc_borrow(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, qual: str, sink: str, diags: mut_ref Vec<Diag>) -> int {
     atom place: str = own_place_of(nodes, idx)
     if place == "" {
         bc_walk_expr(ctx, nodes, idx, diags)
@@ -197,13 +262,16 @@ pulse bc_borrow(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, qual: st
     atom root: str = own_place_root(place)
     atom binding: int = bc_lookup(ctx, root)
     if binding >= 0 && qual == "mut_ref" && ctx.quals.get(binding) == "ref" {
-        diag_emit(diags, "XP3003", f"cannot borrow `{root}` as `mut_ref`, as it is a read-only `ref`", node.lo, node.hi)
+        atom inner: str = own_strip_qualifier(ctx.types.get(binding))
+        diag_emit_help(diags, "XP3003", f"cannot use read-only `ref` value `{place}` as `mut_ref {inner}` in this {sink}: a `ref` borrow cannot be upgraded to a mutable borrow", node.lo, node.hi, place.len(), f"declare the source `mut_ref {inner}` if mutation is intended, or bind a copy (`shadow copy = {place}`) and mutate that")
     }
     if qual == "mut_ref" && str_contains(place, "[]") {
-        diag_emit(diags, "XP3003", f"cannot borrow element `{place}` as `mut_ref`: an element read is a copy, so writes through it would be lost", node.lo, node.hi)
+        shadow inner: str = ""
+        if binding >= 0 { inner = own_strip_qualifier(ctx.types.get(binding)) }
+        diag_emit_help(diags, "XP3003", f"cannot pass index element `{place}` as `mut_ref {inner}`: an element read is a copy, so writes through the `mut_ref` would be lost", node.lo, node.hi, place.len(), f"bind the element first (`shadow item = {place}`), mutate it, and store it back with `.set(...)`, or pass the whole container as `mut_ref`")
     }
     if qual == "mut_ref" && bc_iterated(ctx, place) {
-        diag_emit(diags, "XP3008", f"cannot mutate `{root}` while iterating it: changing a container during iteration invalidates the iteration", node.lo, node.hi)
+        diag_emit_help(diags, "XP3008", f"cannot mutate `{place}` while iterating `{place}`: changing a container during iteration invalidates the iteration", node.lo, node.hi, place.len(), f"collect the changes and apply them after the loop, iterate a snapshot copy (`shadow snapshot = {place}`), or build a new container")
     }
     return 1
 }
@@ -227,7 +295,7 @@ pulse bc_sink(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, qual: str,
                 }
             }
         }
-        return bc_borrow(ctx, nodes, idx, qual, diags)
+        return bc_borrow(ctx, nodes, idx, qual, sink, diags)
     }
     bc_walk_expr(ctx, nodes, idx, diags)
     return 0
@@ -268,7 +336,7 @@ pulse bc_walk_binding(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, di
     atom qual: str = own_qualifier(node.aux)
     shadow type_text: str = own_strip_qualifier(node.aux)
     if own_type_stores_borrow(node.aux) {
-        diag_emit(diags, "XP3007", f"binding type `{node.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", node.lo, node.hi)
+        diag_emit_help(diags, "XP3007", f"binding type `{node.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", node.lo, node.hi, node.aux.len(), f"store the owned value instead (`{own_strip_qualifier(node.aux)}`, which copies under XPhage value semantics), or keep the borrow at a pulse boundary: a `ref` parameter, a `ref` return, or a local `ref` binding")
     }
     shadow origin: str = ""
     if node.a >= 0 {
@@ -296,21 +364,22 @@ pulse bc_walk_assign(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, dia
     atom binding: int = bc_lookup(ctx, root)
     if binding >= 0 && ctx.quals.get(binding) == "ref" {
         if place == root {
-            diag_emit(diags, "XP3003", f"cannot assign to `{root}`, as it is a read-only `ref` parameter", target.lo, target.hi)
+            atom inner: str = own_strip_qualifier(ctx.types.get(binding))
+            diag_emit_help(diags, "XP3003", f"cannot assign to `{root}`, as it is a read-only `ref` parameter", target.lo, target.hi, root.len(), f"declare the parameter `mut_ref {inner}` if this pulse should change the caller's value, or bind a local copy with `shadow`")
         } else {
-            diag_emit(diags, "XP3003", f"cannot assign through `{root}`, as it is a read-only `ref`", target.lo, target.hi)
+            diag_emit_help(diags, "XP3003", f"cannot assign through `{root}`, as it is a read-only `ref`", target.lo, target.hi, root.len(), "declare the parameter `mut_ref` if this pulse should change the caller's value, or bind a local copy with `shadow`")
         }
     }
     if node.text != "=" {
         bc_check_use(ctx, place, target.lo, target.hi, diags)
         if bc_iterated(ctx, place) {
-            diag_emit(diags, "XP3008", f"cannot mutate `{root}` while iterating `{root}`: changing a container during iteration invalidates the iteration", target.lo, target.hi)
+            diag_emit_help(diags, "XP3008", f"cannot mutate `{place}` while iterating `{place}`: changing a container during iteration invalidates the iteration", target.lo, target.hi, place.len(), f"collect the changes and apply them after the loop, iterate a snapshot copy (`shadow snapshot = {place}`), or build a new container")
         }
         bc_walk_expr(ctx, nodes, node.b, diags)
         return 1
     }
     if bc_iterated(ctx, place) {
-        diag_emit(diags, "XP3008", f"cannot assign to `{root}` while iterating `{root}`: changing a container during iteration invalidates the iteration", target.lo, target.hi)
+        diag_emit_help(diags, "XP3008", f"cannot assign to `{place}` while iterating `{place}`: changing a container during iteration invalidates the iteration", target.lo, target.hi, place.len(), f"collect the changes and apply them after the loop, iterate a snapshot copy (`shadow snapshot = {place}`), or build a new container")
     }
     if binding >= 0 && place == root && ctx.quals.get(binding) != "ref" {
         bc_sink(ctx, nodes, node.b, ctx.quals.get(binding), "binding", diags)
@@ -319,14 +388,17 @@ pulse bc_walk_assign(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, dia
     }
     // Assignment re-initialises the place: it is usable again.
     shadow kept: Vec<str> = spawn Vec<str> {}
+    shadow kept_lo: Vec<int> = spawn Vec<int> {}
     shadow i: int = 0
     while i < ctx.moved_places.len() {
         if !own_places_overlap(ctx.moved_places.get(i), place) {
             kept.push(ctx.moved_places.get(i))
+            if i < ctx.moved_places_lo.len() { kept_lo.push(ctx.moved_places_lo.get(i)) } else { kept_lo.push(-1) }
         }
         i += 1
     }
     ctx.moved_places = kept
+    ctx.moved_places_lo = kept_lo
     if binding >= 0 && place == root {
         ctx.moved.set(binding, false)
         ctx.invalidated.set(binding, false)
@@ -341,7 +413,7 @@ pulse bc_walk_pulse(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diag
     while param >= 0 {
         atom pnode = nodes.get(param)
         if own_type_stores_borrow(pnode.aux) {
-            diag_emit(diags, "XP3007", f"parameter type `{pnode.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", pnode.lo, pnode.hi)
+            diag_emit_help(diags, "XP3007", f"parameter type `{pnode.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", pnode.lo, pnode.hi, pnode.aux.len(), f"store the owned value instead (`{own_strip_qualifier(pnode.aux)}`, which copies under XPhage value semantics), or keep the borrow at a pulse boundary: a `ref` parameter, a `ref` return, or a local `ref` binding")
         }
         shadow qual: str = own_qualifier(pnode.aux)
         if pnode.text == "self" { qual = "mut_ref" }
@@ -516,7 +588,7 @@ pulse bc_check_decl(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diag
             atom fnode = nodes.get(field)
             atom qual: str = own_qualifier(fnode.aux)
             if qual == "ref" || qual == "mut_ref" || own_type_stores_borrow(fnode.aux) {
-                diag_emit(diags, "XP3007", f"field type `{fnode.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", fnode.lo, fnode.hi)
+                diag_emit_help(diags, "XP3007", f"field type `{fnode.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", fnode.lo, fnode.hi, fnode.aux.len(), f"store the owned value instead (`{own_strip_qualifier(fnode.aux)}`, which copies under XPhage value semantics), or keep the borrow at a pulse boundary: a `ref` parameter, a `ref` return, or a local `ref` binding")
             }
             field = fnode.c
         }
@@ -526,7 +598,7 @@ pulse bc_check_decl(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diag
         while variant >= 0 {
             atom vnode = nodes.get(variant)
             if str_starts_with(vnode.aux, "ref ") || str_starts_with(vnode.aux, "mut_ref ") || own_type_stores_borrow(vnode.aux) {
-                diag_emit(diags, "XP3007", f"variant payload type `{vnode.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", vnode.lo, vnode.hi)
+                diag_emit_help(diags, "XP3007", f"variant payload type `{vnode.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", vnode.lo, vnode.hi, vnode.aux.len(), f"store the owned value instead (`{own_strip_qualifier(vnode.aux)}`, which copies under XPhage value semantics), or keep the borrow at a pulse boundary: a `ref` parameter, a `ref` return, or a local `ref` binding")
             }
             variant = vnode.c
         }
@@ -534,8 +606,9 @@ pulse bc_check_decl(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diag
     return 1
 }
 
-pulse borrowck_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+pulse borrowck_module(nodes: ref Vec<Node>, module: int, source: str, diags: mut_ref Vec<Diag>) -> int {
     shadow ctx: BorrowCtx = spawn BorrowCtx {}
+    ctx.source = source
     atom before: int = diags.len()
     if module < 0 { return 0 }
     // Collect top-level pulse signatures first, so a call sees
@@ -573,7 +646,7 @@ pulse borrowck_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag
         } else { if node.kind == ND_ATOM || node.kind == ND_SHADOW {
             atom qual: str = own_qualifier(node.aux)
             if qual == "ref" || qual == "mut_ref" {
-                diag_emit(diags, "XP3007", f"global type `{node.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", node.lo, node.hi)
+                diag_emit_help(diags, "XP3007", f"global type `{node.aux}` stores a borrow: `ref`/`mut_ref` cannot be stored", node.lo, node.hi, node.aux.len(), f"store the owned value instead (`{own_strip_qualifier(node.aux)}`, which copies under XPhage value semantics), or keep the borrow at a pulse boundary: a `ref` parameter, a `ref` return, or a local `ref` binding")
             }
             bc_walk_binding(ctx, nodes, item, diags)
         } else { if node.kind != ND_IDENT {
