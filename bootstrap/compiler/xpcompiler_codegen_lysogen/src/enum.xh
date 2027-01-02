@@ -135,14 +135,12 @@ pulse lys_enum_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, enum_nam
     lys_alloc(ctx, lys_enum_slots(ctx, enum_name) + 1)
     lys_push_rax(ctx)
     lys_load_rsp(ctx, LYS_RCX, 0)
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_zero_reg(ctx, LYS_RAX)
     lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
     shadow i: int = 0
     while i < lys_enum_slots(ctx, enum_name) {
         lys_load_rsp(ctx, LYS_RCX, 0)
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_zero_reg(ctx, LYS_RAX)
         lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
         i += 1
     }
@@ -207,8 +205,7 @@ pulse lys_enum_construct(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, enum_name: s
     i = 0
     while i < lys_enum_slots(ctx, enum_name) {
         lys_load_rsp(ctx, LYS_RCX, 0)
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_zero_reg(ctx, LYS_RAX)
         lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
         i += 1
     }
@@ -293,8 +290,7 @@ pulse lys_enum_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, 
     shadow i: int = 0
     while i < lys_enum_slots(ctx, enum_name) {
         lys_load_rsp(ctx, LYS_RCX, 8)
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_zero_reg(ctx, LYS_RAX)
         lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
         i += 1
     }
@@ -305,9 +301,7 @@ pulse lys_enum_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, 
         atom payload: Vec<str> = lys_variant_payload(ctx, enum_name, variant)
         if payload.len() > 0 {
             lys_load_rsp(ctx, LYS_RAX, 0)
-            lys_e(ctx, 72)
-            lys_e(ctx, 61)
-            lys_e32(ctx, v)
+            lys_cmp_rax_imm32(ctx, v)
             atom copy_label: int = lys_new_label(ctx)
             atom next_label: int = lys_new_label(ctx)
             lys_jcc(ctx, 4, copy_label)
@@ -346,8 +340,7 @@ pulse lys_enum_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, 
 pulse lys_enum_compare_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, enum_name: str) -> int {
     atom result_slot: int = ctx.next_slot
     ctx.next_slot += 1
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_zero_reg(ctx, LYS_RAX)
     lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
     atom merge_label: int = lys_new_label(ctx)
     lys_load_rsp(ctx, LYS_RAX, 8)
@@ -381,9 +374,7 @@ pulse lys_enum_compare_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str,
         atom payload: Vec<str> = lys_variant_payload(ctx, enum_name, variant)
         lys_load_rsp(ctx, LYS_RAX, 8)
         lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
-        lys_e(ctx, 72)
-        lys_e(ctx, 61)
-        lys_e32(ctx, v)
+        lys_cmp_rax_imm32(ctx, v)
         atom arm_label: int = lys_new_label(ctx)
         atom next_label: int = lys_new_label(ctx)
         lys_jcc(ctx, 4, arm_label)
@@ -416,8 +407,7 @@ pulse lys_enum_compare_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str,
                 lys_jcc(ctx, 5, cont_label)
                 lys_bind_label(ctx, decide_label)
                 if op == "==" {
-                    lys_e(ctx, 49)
-                    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+                    lys_zero_reg(ctx, LYS_RAX)
                     lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
                 } else {
                     lys_load_rsp(ctx, LYS_RAX, 8)
@@ -481,8 +471,7 @@ pulse lys_pattern_literal(ctx: mut_ref LysCtx, pattern: str) -> str {
         return "bool"
     }
     if pattern == "false" {
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_zero_reg(ctx, LYS_RAX)
         return "bool"
     }
     if pattern.len() >= 2 && pattern.byte_at(0) == 34u8 {
@@ -513,23 +502,16 @@ pulse lys_pattern_literal(ctx: mut_ref LysCtx, pattern: str) -> str {
             }
             if bits.ty == "f32" {
                 lys_mov32(ctx, LYS_RAX, bits.hi)
-                lys_e(ctx, 102)
-                lys_e(ctx, 15)
-                lys_e(ctx, 110)
-                lys_modrm(ctx, 3, 0, LYS_RAX)
+                lys_movd_xmm0_eax(ctx)
             } else {
                 lys_movsd_load_section(ctx, 0, ".rodata", lys_pool_float(ctx, bits.hi, bits.lo))
             }
             if negative == 1 {
                 lys_movq_rax_xmm0(ctx)
-                lys_e(ctx, 72)
-                lys_e(ctx, 15)
-                lys_e(ctx, 186)
-                lys_modrm(ctx, 3, 7, LYS_RAX)
                 if bits.ty == "f32" {
-                    lys_e(ctx, 31)
+                    lys_btc_rax(ctx, 31)
                 } else {
-                    lys_e(ctx, 63)
+                    lys_btc_rax(ctx, 63)
                 }
                 lys_movq_xmm0_rax(ctx)
             }
@@ -606,9 +588,7 @@ pulse lys_probe(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
             }
             lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
             lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
-            lys_e(ctx, 72)
-            lys_e(ctx, 61)
-            lys_e32(ctx, variant_index)
+            lys_cmp_rax_imm32(ctx, variant_index)
             lys_setcc_rax(ctx, 4)
         } elif lys_is_extended(scrutinee_ty) && !lys_is_simd(scrutinee_ty) {
             shadow body: str = pattern
