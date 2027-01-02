@@ -1,0 +1,491 @@
+// xpcompiler_tools/pgo -- profile-guided optimisation,
+// stage 0's --pgo-generate / --pgo-use surface
+// (compiler/xphage_interface interface_pgo.cpp).
+//
+// Training build: the program source is instrumented before
+// the pipeline runs -- one xprt_pgo_hit_id(id) at each pulse
+// entry, probe arm, Vec spawn and Vec push site, with main
+// arming the counters (xprt_pgo_init + one xprt_pgo_register
+// per site) exactly as stage 0 injects them into the AST.
+// Site keys and the profile file format are stage 0's
+// ("hit pulse|<name>|<file>|<line> <count>", format v2), so
+// a profile written by either compiler guides the other.
+// The instrumented source is what every backend then
+// compiles; the xprt runtime writes the profile at exit.
+//
+// Guided build: the profile is parsed with stage 0's exact
+// errors, top-level pulses are laid out hot-first in the
+// slots they already occupy (main stays), and a Vec with a
+// single spawn site whose measured average length exceeds
+// 8 is presized with reserve(), stage 0's threshold and
+// summary wording. Probe-arm reordering is not reproduced
+// (see bootstrap/PARITY.md); arm hits are still recorded.
+
+forge PgoSite {
+    offset: int = 0
+    key: str = ""
+    text: str = ""
+}
+
+forge PgoProfile {
+    keys: Vec<str>
+    counts: Vec<int>
+    alloc_keys: Vec<str>
+    alloc_counts: Vec<int>
+    error: str = ""
+}
+
+pulse pgo_sanitize(s: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < s.len() {
+        atom c: int = cast(s.byte_at(i), int)
+        if c == 124 || c == 32 || c == 9 || c == 10 {
+            out = f"{out}_"
+        } else {
+            out = f"{out}{s.slice(i, i + 1)}"
+        }
+        i += 1
+    }
+    if out == "" { return "-" }
+    return out
+}
+
+pulse pgo_escape(s: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < s.len() {
+        atom c: int = cast(s.byte_at(i), int)
+        if c == 34 || c == 92 {
+            out = f"{out}\\{s.slice(i, i + 1)}"
+        } else {
+            out = f"{out}{s.slice(i, i + 1)}"
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse pgo_site_id(sites: mut_ref Vec<PgoSite>, keys: mut_ref Vec<str>, key: str) -> int {
+    shadow i: int = 0
+    while i < keys.len() {
+        if keys.get(i) == key { return i }
+        i += 1
+    }
+    keys.push(key)
+    return keys.len() - 1
+}
+
+pulse pgo_add_site(sites: mut_ref Vec<PgoSite>, keys: mut_ref Vec<str>, offset: int, key: str) -> int {
+    atom id: int = pgo_site_id(sites, keys, key)
+    sites.push(spawn PgoSite { offset: offset key: key text: f" xprt_pgo_hit_id({id}) " })
+    return id
+}
+
+// Walk collecting instrumentation sites. `pulse_name` is
+// the enclosing pulse ("" at top level).
+pulse pgo_collect(nodes: ref Vec<Node>, idx: int, source: str, path: str, pulse_name: str, sites: mut_ref Vec<PgoSite>, keys: mut_ref Vec<str>, main_offset: mut_ref Vec<int>) -> int {
+    if idx < 0 || idx >= nodes.len() { return sites.len() }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE && node.b >= 0 && !ast_is_extern_pulse(node) {
+        atom body = nodes.get(node.b)
+        if body.kind == ND_BLOCK {
+            atom lc = span_line_col(source, node.lo)
+            pgo_add_site(sites, keys, body.lo + 1, f"pulse|{pgo_sanitize(node.text)}|{pgo_sanitize(path)}|{lc.line}")
+            if node.text == "main" && main_offset.len() == 0 {
+                main_offset.push(body.lo + 1)
+            }
+            pgo_collect(nodes, body.a, source, path, node.text, sites, keys, main_offset)
+            pgo_collect(nodes, node.c, source, path, pulse_name, sites, keys, main_offset)
+            return sites.len()
+        }
+    }
+    if node.kind == ND_DIVERGE && node.a >= 0 && pulse_name != "" {
+        atom body = nodes.get(node.a)
+        if body.kind == ND_BLOCK {
+            atom lc = span_line_col(source, node.lo)
+            pgo_add_site(sites, keys, body.lo + 1, f"arm|{pgo_sanitize(path)}|{lc.line}|{pgo_sanitize(node.text)}")
+        }
+    }
+    if (node.kind == ND_ATOM || node.kind == ND_SHADOW) && pulse_name != "" && node.a >= 0 {
+        atom init = nodes.get(node.a)
+        if init.kind == ND_SPAWN && str_starts_with(init.text, "Vec<") {
+            atom lc = span_line_col(source, node.lo)
+            // Stage 0 records the spawn hit after the decl;
+            // inserting before it counts the same executions
+            // and keeps the insertion a pure splice.
+            pgo_add_site(sites, keys, node.lo, f"vecspawn|{pgo_sanitize(pulse_name)}|{pgo_sanitize(node.text)}|{pgo_sanitize(path)}|{lc.line}")
+        }
+    }
+    if node.kind == ND_EXPR_STMT && pulse_name != "" && node.a >= 0 {
+        atom call = nodes.get(node.a)
+        if call.kind == ND_CALL && call.a >= 0 {
+            atom callee = nodes.get(call.a)
+            if callee.kind == ND_FIELD && callee.text == "push" && callee.a >= 0 {
+                atom recv = nodes.get(callee.a)
+                if recv.kind == ND_IDENT {
+                    pgo_add_site(sites, keys, node.lo, f"vecpush|{pgo_sanitize(pulse_name)}|{pgo_sanitize(recv.text)}")
+                }
+            }
+        }
+    }
+    pgo_collect(nodes, node.a, source, path, pulse_name, sites, keys, main_offset)
+    pgo_collect(nodes, node.b, source, path, pulse_name, sites, keys, main_offset)
+    pgo_collect(nodes, node.c, source, path, pulse_name, sites, keys, main_offset)
+    return sites.len()
+}
+
+// Instrument `source` for a training build writing
+// `profile`. "" when there is no pulse main() to arm the
+// counters (the driver prints stage 0's error).
+pulse pgo_instrument(source: str, path: str, profile: str) -> str {
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex(source, toks, diags)
+    atom module: int = parse_module(toks, nodes, diags)
+    shadow sites: Vec<PgoSite> = spawn Vec<PgoSite> {}
+    shadow keys: Vec<str> = spawn Vec<str> {}
+    shadow main_offset: Vec<int> = spawn Vec<int> {}
+    pgo_collect(nodes, nodes.get(module).a, source, path, "", sites, keys, main_offset)
+    if main_offset.len() == 0 { return "" }
+    // Main's prologue: init, then register every site.
+    shadow prologue: str = f" xprt_pgo_init(\"{pgo_escape(profile)}\") "
+    shadow ki: int = 0
+    while ki < keys.len() {
+        prologue = f"{prologue}xprt_pgo_register({ki}, \"{pgo_escape(keys.get(ki))}\") "
+        ki += 1
+    }
+    sites.push(spawn PgoSite { offset: main_offset.get(0) key: "" text: prologue })
+    // Apply insertions back to front so offsets stay valid;
+    // at one offset the prologue (pushed last) lands first.
+    shadow i: int = 1
+    while i < sites.len() {
+        shadow j: int = i
+        while j > 0 && (sites.get(j).offset < sites.get(j - 1).offset || (sites.get(j).offset == sites.get(j - 1).offset && sites.get(j).key == "" && sites.get(j - 1).key != "")) {
+            atom tmp = sites.get(j)
+            sites.set(j, sites.get(j - 1))
+            sites.set(j - 1, tmp)
+            j -= 1
+        }
+        i += 1
+    }
+    shadow out: str = source
+    shadow si: int = sites.len() - 1
+    while si >= 0 {
+        atom site = sites.get(si)
+        out = out.slice(0, site.offset) + site.text + out.slice(site.offset, out.len())
+        si -= 1
+    }
+    shadow decls: str = "extern \"C\" {\n    pulse xprt_pgo_init(s: str)\n    pulse xprt_pgo_register(id: int, s: str)\n    pulse xprt_pgo_hit_id(id: int)\n}\n"
+    return f"{decls}{out}"
+}
+
+// Parse a profile with stage 0's loader rules and errors.
+// `text` is "" when the file could not be opened.
+pulse pgo_parse_profile(text: str, path: str) -> PgoProfile {
+    shadow prof: PgoProfile = spawn PgoProfile {}
+    if text == "" {
+        prof.error = f"--pgo-use: cannot open profile '{path}' (build a training binary with --pgo-generate={path} and run it first)"
+        return prof
+    }
+    atom lines: Vec<str> = str_split_lines(text)
+    shadow i: int = 0
+    while i < lines.len() {
+        atom line: str = lines.get(i)
+        if line != "" && !str_starts_with(line, "#") {
+            atom sp: int = str_find_last(line, " ")
+            if sp > 0 {
+                atom count: int = str_to_int(line.slice(sp + 1, line.len()))
+                atom head: str = line.slice(0, sp)
+                if str_starts_with(head, "hit ") {
+                    atom key: str = head.slice(4, head.len())
+                    shadow found: int = -1
+                    shadow ki: int = 0
+                    while ki < prof.keys.len() {
+                        if prof.keys.get(ki) == key { found = ki }
+                        ki += 1
+                    }
+                    if found < 0 {
+                        prof.keys.push(key)
+                        prof.counts.push(count)
+                    } else {
+                        prof.counts.set(found, prof.counts.get(found) + count)
+                    }
+                }
+                if str_starts_with(head, "alloc|") {
+                    prof.alloc_keys.push(head.slice(6, head.len()))
+                    prof.alloc_counts.push(count)
+                }
+            }
+        }
+        i += 1
+    }
+    if prof.keys.len() == 0 {
+        prof.error = f"--pgo-use: profile '{path}' has no site counts (was the training binary run to completion?)"
+    }
+    return prof
+}
+
+pulse pgo_pulse_hits(prof: ref PgoProfile, name: str) -> int {
+    shadow total: int = 0
+    shadow i: int = 0
+    while i < prof.keys.len() {
+        atom parts: Vec<str> = str_split(prof.keys.get(i), "|")
+        if parts.len() >= 2 && parts.get(0) == "pulse" && parts.get(1) == pgo_sanitize(name) {
+            total += prof.counts.get(i)
+        }
+        i += 1
+    }
+    return total
+}
+
+// End offset (exclusive) of the brace block starting at
+// `open` in `source`, string/comment aware enough for the
+// pulse bodies this reorders; -1 when unbalanced.
+pulse pgo_block_end(source: str, open: int) -> int {
+    shadow depth: int = 0
+    shadow i: int = open
+    while i < source.len() {
+        atom c: int = cast(source.byte_at(i), int)
+        if c == 34 {
+            i += 1
+            while i < source.len() && cast(source.byte_at(i), int) != 34 {
+                if cast(source.byte_at(i), int) == 92 { i += 1 }
+                i += 1
+            }
+        } else { if c == 47 && i + 1 < source.len() && cast(source.byte_at(i + 1), int) == 47 {
+            while i < source.len() && cast(source.byte_at(i), int) != 10 { i += 1 }
+        } else { if c == 123 {
+            depth += 1
+        } else { if c == 125 {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        } } } }
+        i += 1
+    }
+    return -1
+}
+
+forge PgoGuided {
+    source: str = ""
+    summary: str = ""
+    matched: int = 0
+    pulse_hits: int = 0
+}
+
+// Apply a profile: hot-first top-level pulse layout and
+// Vec presizing, with stage 0's summary text.
+pulse pgo_apply(source: str, path: str, prof: ref PgoProfile) -> PgoGuided {
+    shadow guided: PgoGuided = spawn PgoGuided { source: source }
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex(source, toks, diags)
+    atom module: int = parse_module(toks, nodes, diags)
+    // Vec presize insertions first (offsets into `source`).
+    shadow sites: Vec<PgoSite> = spawn Vec<PgoSite> {}
+    shadow spawn_counts: Vec<str> = spawn Vec<str> {}
+    pgo_presize_collect(nodes, nodes.get(module).a, source, "", prof, sites, spawn_counts, guided)
+    shadow out: str = source
+    shadow si: int = sites.len() - 1
+    while si >= 0 {
+        atom site = sites.get(si)
+        out = out.slice(0, site.offset) + site.text + out.slice(site.offset, out.len())
+        si -= 1
+    }
+    // Hot-pulse layout over the presized source: re-parse so
+    // offsets are fresh, then swap whole pulse segments
+    // among the slots pulses already occupy.
+    shadow toks2: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes2: Vec<Node> = spawn Vec<Node> {}
+    shadow diags2: Vec<Diag> = spawn Vec<Diag> {}
+    lex(out, toks2, diags2)
+    atom module2: int = parse_module(toks2, nodes2, diags2)
+    shadow starts: Vec<int> = spawn Vec<int> {}
+    shadow ends: Vec<int> = spawn Vec<int> {}
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow item: int = nodes2.get(module2).a
+    while item >= 0 {
+        atom node = nodes2.get(item)
+        if node.kind == ND_PULSE && node.text != "main" && node.b >= 0 && !ast_is_extern_pulse(node) {
+            atom body = nodes2.get(node.b)
+            if body.kind == ND_BLOCK {
+                atom end: int = pgo_block_end(out, body.lo)
+                if end > node.lo {
+                    starts.push(node.lo)
+                    ends.push(end)
+                    names.push(node.text)
+                }
+            }
+        }
+        item = node.c
+    }
+    shadow order: Vec<int> = spawn Vec<int> {}
+    shadow oi: int = 0
+    while oi < names.len() {
+        order.push(oi)
+        oi += 1
+    }
+    shadow i: int = 1
+    while i < order.len() {
+        shadow j: int = i
+        while j > 0 && pgo_pulse_hits(prof, names.get(order.get(j))) > pgo_pulse_hits(prof, names.get(order.get(j - 1))) {
+            atom tmp: int = order.get(j)
+            order.set(j, order.get(j - 1))
+            order.set(j - 1, tmp)
+            j -= 1
+        }
+        i += 1
+    }
+    shadow changed: bool = false
+    oi = 0
+    while oi < order.len() {
+        if order.get(oi) != oi { changed = true }
+        oi += 1
+    }
+    if changed {
+        guided.matched += 1
+        shadow rebuilt: str = ""
+        shadow cursor: int = 0
+        oi = 0
+        while oi < starts.len() {
+            rebuilt = rebuilt + out.slice(cursor, starts.get(oi))
+            atom src_idx: int = order.get(oi)
+            rebuilt = rebuilt + out.slice(starts.get(src_idx), ends.get(src_idx))
+            cursor = ends.get(oi)
+            oi += 1
+        }
+        rebuilt = rebuilt + out.slice(cursor, out.len())
+        out = rebuilt
+    }
+    guided.source = out
+    // Summary, stage 0's shape.
+    shadow hot_names: Vec<str> = spawn Vec<str> {}
+    shadow hot_counts: Vec<int> = spawn Vec<int> {}
+    shadow ki: int = 0
+    while ki < prof.keys.len() {
+        atom parts: Vec<str> = str_split(prof.keys.get(ki), "|")
+        if parts.len() >= 2 && parts.get(0) == "pulse" {
+            shadow found: int = -1
+            shadow hi: int = 0
+            while hi < hot_names.len() {
+                if hot_names.get(hi) == parts.get(1) { found = hi }
+                hi += 1
+            }
+            if found < 0 {
+                hot_names.push(parts.get(1))
+                hot_counts.push(prof.counts.get(ki))
+            } else {
+                hot_counts.set(found, hot_counts.get(found) + prof.counts.get(ki))
+            }
+            guided.pulse_hits += prof.counts.get(ki)
+        }
+        ki += 1
+    }
+    shadow summary: str = f"  profile-guided layout/allocation (profile: {path})\n"
+    if hot_names.len() > 0 {
+        shadow hi: int = 1
+        while hi < hot_names.len() {
+            shadow hj: int = hi
+            while hj > 0 && hot_counts.get(hj) > hot_counts.get(hj - 1) {
+                atom tn: str = hot_names.get(hj)
+                hot_names.set(hj, hot_names.get(hj - 1))
+                hot_names.set(hj - 1, tn)
+                atom tc: int = hot_counts.get(hj)
+                hot_counts.set(hj, hot_counts.get(hj - 1))
+                hot_counts.set(hj - 1, tc)
+                hj -= 1
+            }
+            hi += 1
+        }
+        summary = f"{summary}    hot pulses:"
+        shadow shown: int = 0
+        while shown < hot_names.len() && shown < 8 {
+            summary = f"{summary} {hot_names.get(shown)}({hot_counts.get(shown)})"
+            shown += 1
+        }
+        summary = f"{summary}\n"
+    }
+    shadow ai: int = 0
+    while ai < prof.alloc_keys.len() {
+        summary = f"{summary}    alloc {prof.alloc_keys.get(ai)} = {prof.alloc_counts.get(ai)}\n"
+        ai += 1
+    }
+    ai = 0
+    while ai < prof.alloc_keys.len() {
+        if prof.alloc_keys.get(ai) == "capsule_peak_bytes" {
+            summary = f"{summary}    capsule peak working set: {(prof.alloc_counts.get(ai) + 63) / 64} cache lines\n"
+        }
+        ai += 1
+    }
+    summary = f"{summary}{guided.summary}"
+    if guided.summary == "" {
+        summary = f"{summary}    no presize/arm-order decision met its threshold in this profile\n"
+    }
+    guided.summary = summary
+    return guided
+}
+
+pulse pgo_presize_collect(nodes: ref Vec<Node>, idx: int, source: str, pulse_name: str, prof: ref PgoProfile, sites: mut_ref Vec<PgoSite>, spawn_seen: mut_ref Vec<str>, guided: mut_ref PgoGuided) -> int {
+    if idx < 0 || idx >= nodes.len() { return sites.len() }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE && node.b >= 0 {
+        pgo_presize_collect(nodes, nodes.get(node.b).a, source, node.text, prof, sites, spawn_seen, guided)
+        pgo_presize_collect(nodes, node.c, source, pulse_name, prof, sites, spawn_seen, guided)
+        return sites.len()
+    }
+    if (node.kind == ND_ATOM || node.kind == ND_SHADOW) && pulse_name != "" && node.a >= 0 {
+        atom init = nodes.get(node.a)
+        if init.kind == ND_SPAWN && str_starts_with(init.text, "Vec<") {
+            atom key: str = f"{pulse_name}|{node.text}"
+            if vec_contains(spawn_seen, key) {
+                // A second spawn site for the same name: the
+                // presize attribution would be a guess.
+                spawn_seen.push(f"{key}|again")
+            } else {
+                spawn_seen.push(key)
+                shadow spawns: int = 0
+                shadow pushes: int = 0
+                shadow ki: int = 0
+                while ki < prof.keys.len() {
+                    atom parts: Vec<str> = str_split(prof.keys.get(ki), "|")
+                    if parts.len() >= 3 && parts.get(0) == "vecspawn" && parts.get(1) == pgo_sanitize(pulse_name) && parts.get(2) == pgo_sanitize(node.text) {
+                        spawns += prof.counts.get(ki)
+                    }
+                    if parts.len() == 3 && parts.get(0) == "vecpush" && parts.get(1) == pgo_sanitize(pulse_name) && parts.get(2) == pgo_sanitize(node.text) {
+                        pushes += prof.counts.get(ki)
+                    }
+                    ki += 1
+                }
+                if spawns > 0 {
+                    atom avg: int = pushes / spawns
+                    if avg > 8 {
+                        shadow want: int = avg
+                        if want > 16777216 { want = 16777216 }
+                        // Insert after the spawn literal.
+                        shadow brace: int = str_find_from(source, "{", init.lo)
+                        shadow after: int = init.hi
+                        if brace >= 0 {
+                            atom bend: int = pgo_block_end(source, brace)
+                            if bend > 0 { after = bend }
+                        }
+                        sites.push(spawn PgoSite { offset: after text: f"\n{node.text}.reserve({want})\n" })
+                        guided.matched += 1
+                        shadow growths: int = 0
+                        shadow cap: int = 8
+                        while cap < want {
+                            growths += 1
+                            cap *= 2
+                        }
+                        guided.summary = f"{guided.summary}    vec presize: {pulse_name}.{node.text} avg length {avg} over {spawns} spawns -> reserve({want}), one {want * 8}-byte allocation ({(want * 8 + 63) / 64} cache lines) instead of ~{growths} growth reallocations\n"
+                    }
+                }
+            }
+        }
+    }
+    pgo_presize_collect(nodes, node.a, source, pulse_name, prof, sites, spawn_seen, guided)
+    pgo_presize_collect(nodes, node.b, source, pulse_name, prof, sites, spawn_seen, guided)
+    pgo_presize_collect(nodes, node.c, source, pulse_name, prof, sites, spawn_seen, guided)
+    return sites.len()
+}
