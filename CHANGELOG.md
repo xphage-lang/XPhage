@@ -25,6 +25,9 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler gained `repl` and `lsp` commands plus
+  `--emit=cpp`, `--emit=ast`, `--backend=xil` and
+  `--message-format=json` diagnostics.
 - xpcompiler gained `fmt` (with `--check`), `doc`
   (/// comments to HTML + index.json) and `split`
   (tri-modular .xh/.xui/.xp0, `--dry-run`/`--out=`).
