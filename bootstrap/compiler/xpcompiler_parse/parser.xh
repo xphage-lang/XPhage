@@ -141,7 +141,7 @@ pulse p_binary_prec(op: str) -> int {
 
 pulse p_parse_unary(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
     atom tok = p_peek(p, toks)
-    if tok.text == "-" || tok.text == "!" || tok.text == "~" || tok.text == "&" {
+    if tok.text == "-" || tok.text == "!" || tok.text == "~" || tok.text == "&" || (tok.text == "*" && !(p.pos + 1 < toks.len() && (toks.get(p.pos + 1).text == "mut" || toks.get(p.pos + 1).text == "const"))) {
         p_bump(p, toks)
         atom operand: int = p_parse_unary(p, toks, nodes, diags)
         atom node: int = ast_new(nodes, ND_UNARY, tok.text, tok.lo, tok.hi)
