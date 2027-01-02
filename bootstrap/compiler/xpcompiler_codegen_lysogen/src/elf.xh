@@ -1,0 +1,268 @@
+// xpcompiler_codegen_lysogen/elf -- ELF64 relocatable
+// object writer. Lays out .text/.rodata/.data with their
+// .rela sections, a symbol table (section symbols, the
+// local pulse/helper symbols, the global `main` wrapper
+// and the undefined libc symbols the relocations name) and
+// the string tables, so `cc obj.o -o bin -lm` links the
+// object and readelf shows a clean, ordinary relocatable.
+//
+// Section order is fixed: null, .text, .rodata, .data,
+// .rela.text, .rela.data, .symtab, .strtab, .shstrtab,
+// .note.GNU-stack (empty, so the linker does not warn
+// about an executable stack). Relocations against local
+// storage name the section symbol with the offset in the
+// addend, the convention linkers expect.
+
+atom LYS_SEC_TEXT: int = 1
+atom LYS_SEC_RODATA: int = 2
+atom LYS_SEC_DATA: int = 3
+
+// Append a NUL-terminated name to a string table and
+// return its offset.
+pulse lys_strtab_add(tab: mut_ref Vec<int>, name: str) -> int {
+    atom off: int = tab.len()
+    shadow i: int = 0
+    while i < name.len() {
+        tab.push(cast(name.byte_at(i), int))
+        i += 1
+    }
+    tab.push(0)
+    return off
+}
+
+// One 24-byte Elf64_Sym.
+pulse lys_write_sym(out: mut_ref Vec<int>, name_off: int, info: int, shndx: int, value: int, size: int) -> int {
+    lys_b32(out, name_off)
+    lys_b8(out, info)
+    lys_b8(out, 0)
+    lys_b16(out, shndx)
+    lys_b64(out, value)
+    lys_b64(out, size)
+    return out.len()
+}
+
+// One 24-byte Elf64_Rela.
+pulse lys_write_rela(out: mut_ref Vec<int>, off: int, sym: int, rel_type: int, addend: int) -> int {
+    lys_b64(out, off)
+    lys_b64(out, sym * 4294967296 + rel_type)
+    lys_b64(out, addend)
+    return out.len()
+}
+
+// One 64-byte Elf64_Shdr.
+pulse lys_write_shdr(out: mut_ref Vec<int>, name_off: int, sh_type: int, flags: int, off: int, size: int, link: int, info: int, align: int, entsize: int) -> int {
+    lys_b32(out, name_off)
+    lys_b32(out, sh_type)
+    lys_b64(out, flags)
+    lys_b64(out, 0)
+    lys_b64(out, off)
+    lys_b64(out, size)
+    lys_b32(out, link)
+    lys_b32(out, info)
+    lys_b64(out, align)
+    lys_b64(out, entsize)
+    return out.len()
+}
+
+pulse lys_append_all(out: mut_ref Vec<int>, bytes: ref Vec<int>) -> int {
+    shadow i: int = 0
+    while i < bytes.len() {
+        out.push(bytes.get(i))
+        i += 1
+    }
+    return out.len()
+}
+
+// Symbol index for a relocation symbol name: section names
+// map to their section symbols, everything else to the
+// undefined-global table built alongside the symbol table.
+pulse lys_sym_index(names: ref Vec<str>, name: str) -> int {
+    if name == ".text" { return 1 }
+    if name == ".rodata" { return 2 }
+    if name == ".data" { return 3 }
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return i }
+        i += 1
+    }
+    return 0
+}
+
+// Build the whole object from the emission context.
+pulse lys_write_elf(ctx: mut_ref LysCtx) -> Vec<int> {
+    // Collect undefined external symbols from both
+    // relocation lists, in first-use order.
+    shadow extern_names: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < ctx.rel_sym.len() {
+        atom name: str = ctx.rel_sym.get(i)
+        if name != ".text" && name != ".rodata" && name != ".data" {
+            shadow seen: int = 0
+            shadow j: int = 0
+            while j < extern_names.len() {
+                if extern_names.get(j) == name { seen = 1 }
+                j += 1
+            }
+            if seen == 0 { extern_names.push(name) }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.drel_sym.len() {
+        atom name: str = ctx.drel_sym.get(i)
+        if name != ".text" && name != ".rodata" && name != ".data" {
+            shadow seen: int = 0
+            shadow j: int = 0
+            while j < extern_names.len() {
+                if extern_names.get(j) == name { seen = 1 }
+                j += 1
+            }
+            if seen == 0 { extern_names.push(name) }
+        }
+        i += 1
+    }
+    // Symbol table layout: null, three section symbols,
+    // local functions, then globals (main wrapper first,
+    // then undefined externs). sym_names is parallel to the
+    // table so relocations resolve by name.
+    shadow sym_names: Vec<str> = spawn Vec<str> {}
+    shadow strtab: Vec<int> = spawn Vec<int> {}
+    strtab.push(0)
+    shadow symtab: Vec<int> = spawn Vec<int> {}
+    lys_write_sym(symtab, 0, 0, 0, 0, 0)
+    sym_names.push("")
+    lys_write_sym(symtab, 0, 3, LYS_SEC_TEXT, 0, 0)
+    sym_names.push(".text")
+    lys_write_sym(symtab, 0, 3, LYS_SEC_RODATA, 0, 0)
+    sym_names.push(".rodata")
+    lys_write_sym(symtab, 0, 3, LYS_SEC_DATA, 0, 0)
+    sym_names.push(".data")
+    i = 0
+    while i < ctx.fn_sym.len() {
+        if ctx.fn_off.get(i) >= 0 && ctx.fn_global.get(i) == 0 {
+            atom name_off: int = lys_strtab_add(strtab, ctx.fn_sym.get(i))
+            // STB_LOCAL << 4 | STT_FUNC.
+            lys_write_sym(symtab, name_off, 2, LYS_SEC_TEXT, ctx.fn_off.get(i), ctx.fn_size.get(i))
+            sym_names.push(ctx.fn_sym.get(i))
+        }
+        i += 1
+    }
+    atom first_global: int = sym_names.len()
+    i = 0
+    while i < ctx.fn_sym.len() {
+        if ctx.fn_off.get(i) >= 0 && ctx.fn_global.get(i) == 1 {
+            atom name_off: int = lys_strtab_add(strtab, ctx.fn_sym.get(i))
+            // STB_GLOBAL << 4 | STT_FUNC.
+            lys_write_sym(symtab, name_off, 18, LYS_SEC_TEXT, ctx.fn_off.get(i), ctx.fn_size.get(i))
+            sym_names.push(ctx.fn_sym.get(i))
+        }
+        i += 1
+    }
+    i = 0
+    while i < extern_names.len() {
+        atom name_off: int = lys_strtab_add(strtab, extern_names.get(i))
+        // STB_GLOBAL << 4 | STT_NOTYPE, undefined.
+        lys_write_sym(symtab, name_off, 16, 0, 0, 0)
+        sym_names.push(extern_names.get(i))
+        i += 1
+    }
+    // Relocation sections.
+    shadow rela_text: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < ctx.rel_off.len() {
+        lys_write_rela(rela_text, ctx.rel_off.get(i), lys_sym_index(sym_names, ctx.rel_sym.get(i)), ctx.rel_type.get(i), ctx.rel_add.get(i))
+        i += 1
+    }
+    shadow rela_data: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < ctx.drel_off.len() {
+        lys_write_rela(rela_data, ctx.drel_off.get(i), lys_sym_index(sym_names, ctx.drel_sym.get(i)), ctx.drel_type.get(i), ctx.drel_add.get(i))
+        i += 1
+    }
+    // Section-name string table.
+    shadow shstrtab: Vec<int> = spawn Vec<int> {}
+    shstrtab.push(0)
+    atom n_text: int = lys_strtab_add(shstrtab, ".text")
+    atom n_rodata: int = lys_strtab_add(shstrtab, ".rodata")
+    atom n_data: int = lys_strtab_add(shstrtab, ".data")
+    atom n_rela_text: int = lys_strtab_add(shstrtab, ".rela.text")
+    atom n_rela_data: int = lys_strtab_add(shstrtab, ".rela.data")
+    atom n_symtab: int = lys_strtab_add(shstrtab, ".symtab")
+    atom n_strtab: int = lys_strtab_add(shstrtab, ".strtab")
+    atom n_shstrtab: int = lys_strtab_add(shstrtab, ".shstrtab")
+    atom n_note: int = lys_strtab_add(shstrtab, ".note.GNU-stack")
+    // File layout: ELF header, section contents in order,
+    // then the section headers.
+    shadow out: Vec<int> = spawn Vec<int> {}
+    shadow k: int = 0
+    while k < 64 {
+        out.push(0)
+        k += 1
+    }
+    lys_pad_to(out, 16)
+    atom off_text: int = out.len()
+    lys_append_all(out, ctx.text)
+    lys_pad_to(out, 8)
+    atom off_rodata: int = out.len()
+    lys_append_all(out, ctx.rodata)
+    lys_pad_to(out, 8)
+    atom off_data: int = out.len()
+    lys_append_all(out, ctx.data)
+    lys_pad_to(out, 8)
+    atom off_rela_text: int = out.len()
+    lys_append_all(out, rela_text)
+    lys_pad_to(out, 8)
+    atom off_rela_data: int = out.len()
+    lys_append_all(out, rela_data)
+    lys_pad_to(out, 8)
+    atom off_symtab: int = out.len()
+    lys_append_all(out, symtab)
+    atom off_strtab: int = out.len()
+    lys_append_all(out, strtab)
+    atom off_shstrtab: int = out.len()
+    lys_append_all(out, shstrtab)
+    lys_pad_to(out, 8)
+    atom shoff: int = out.len()
+    // Section headers: 10 entries, .shstrtab is index 8.
+    lys_write_shdr(out, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    lys_write_shdr(out, n_text, 1, 6, off_text, ctx.text.len(), 0, 0, 16, 0)
+    lys_write_shdr(out, n_rodata, 1, 2, off_rodata, ctx.rodata.len(), 0, 0, 8, 0)
+    lys_write_shdr(out, n_data, 1, 3, off_data, ctx.data.len(), 0, 0, 8, 0)
+    lys_write_shdr(out, n_rela_text, 4, 0, off_rela_text, rela_text.len(), 6, LYS_SEC_TEXT, 8, 24)
+    lys_write_shdr(out, n_rela_data, 4, 0, off_rela_data, rela_data.len(), 6, LYS_SEC_DATA, 8, 24)
+    lys_write_shdr(out, n_symtab, 2, 0, off_symtab, symtab.len(), 7, first_global, 8, 24)
+    lys_write_shdr(out, n_strtab, 3, 0, off_strtab, strtab.len(), 0, 0, 1, 0)
+    lys_write_shdr(out, n_shstrtab, 3, 0, off_shstrtab, shstrtab.len(), 0, 0, 1, 0)
+    lys_write_shdr(out, n_note, 1, 0, out.len(), 0, 0, 0, 1, 0)
+    // ELF header, patched over the reserved 64 bytes:
+    // magic, ELFCLASS64, little-endian, System V, ET_REL,
+    // EM_X86_64.
+    out.set(0, 127)
+    out.set(1, 69)
+    out.set(2, 76)
+    out.set(3, 70)
+    out.set(4, 2)
+    out.set(5, 1)
+    out.set(6, 1)
+    out.set(7, 0)
+    // e_type ET_REL and e_machine EM_X86_64 as two u16
+    // fields, e_version 1; e_entry/e_phoff stay zero.
+    lys_set32(out, 16, 1 + 62 * 65536)
+    lys_set32(out, 20, 1)
+    shadow shoff_bytes: Vec<int> = spawn Vec<int> {}
+    lys_b64(shoff_bytes, shoff)
+    k = 0
+    while k < 8 {
+        out.set(40 + k, shoff_bytes.get(k))
+        k += 1
+    }
+    lys_set32(out, 48, 0)
+    lys_set32(out, 52, 64 + 0 * 65536)
+    lys_set32(out, 56, 0)
+    // e_shentsize 64, e_shnum 10, e_shstrndx 8 packed as
+    // three u16 fields at 58/60/62.
+    lys_set32(out, 58, 64 + 10 * 65536)
+    out.set(62, 8)
+    out.set(63, 0)
+    return out
+}
