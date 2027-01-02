@@ -64,7 +64,10 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
         if scoped != "" { return scoped }
         atom global_ty: str = llvm_glob_type(ctx, node.text)
         if global_ty != "" { return global_ty }
-        if llvm_sig_index(ctx, node.text) >= 0 { return "pulse value" }
+        atom sig: int = llvm_sig_index(ctx, node.text)
+        if sig >= 0 {
+            return llvm_closure_type_text(llvm_sig_params(ctx, sig), ctx.sig_rets.get(sig))
+        }
         return "int"
     }
     if node.kind == ND_BINARY {
@@ -79,11 +82,21 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
     }
     if node.kind == ND_UNARY {
         if node.text == "!" { return "bool" }
-        if node.text == "?" { return "propagate operator ?" }
+        if node.text == "?" {
+            atom ok_ty: str = llvm_try_ok_type(ctx, llvm_expr_type(ctx, nodes, node.a))
+            if ok_ty != "" { return ok_ty }
+            return "propagate operator ?"
+        }
         return llvm_expr_type(ctx, nodes, node.a)
     }
     if node.kind == ND_CALL && node.a >= 0 {
         atom callee = nodes.get(node.a)
+        atom callee_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        if llvm_is_closure_type(callee_ty) {
+            // A named pulse callee also types as a closure
+            // here; its return type is the same either way.
+            return llvm_bare_type(llvm_closure_ret(callee_ty))
+        }
         if callee.kind == ND_IDENT {
             if callee.text == "cast" {
                 shadow target: int = node.b
@@ -113,7 +126,7 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
         return "int"
     }
     if node.kind == ND_SPAWN { return llvm_normalize_type(node.text) }
-    if node.kind == ND_CLOSURE { return "closure" }
+    if node.kind == ND_CLOSURE { return llvm_closure_signature(ctx, nodes, idx, "") }
     if node.kind == ND_FIELD {
         shadow variant_box: Vec<str> = spawn Vec<str> {}
         atom enum_name: str = llvm_enum_chain(ctx, nodes, idx, variant_box)
@@ -209,6 +222,9 @@ pulse llvm_load_name(ctx: mut_ref LlvmCtx, name: str) -> LlvmVal {
     atom scoped: int = llvm_scope_index(ctx, name)
     if scoped >= 0 {
         atom ty: str = ctx.scope_tys.get(scoped)
+        if llvm_env_index(ctx.scope_slots.get(scoped)) >= 0 {
+            return llvm_load_capture(ctx, ty, llvm_env_index(ctx.scope_slots.get(scoped)))
+        }
         atom reg: str = llvm_new_tmp(ctx)
         llvm_insn(ctx, f"{reg} = load {llvm_ir_type_ctx(ctx, ty)}, ptr {ctx.scope_slots.get(scoped)}")
         return llvm_val(ty, reg)
@@ -221,7 +237,7 @@ pulse llvm_load_name(ctx: mut_ref LlvmCtx, name: str) -> LlvmVal {
         return llvm_val(ty, reg)
     }
     if llvm_sig_index(ctx, name) >= 0 {
-        llvm_fail(ctx, f"pulse {name} as a value (closure)")
+        return llvm_pulse_value(ctx, name, "")
     } else {
         llvm_fail(ctx, f"unknown name {llvm_display_name(name)}")
     }
@@ -339,7 +355,9 @@ pulse llvm_string_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, text: str) -
             llvm_fail(ctx, f"f-string interpolation {expr_src}")
             return llvm_val("str", "@xp_llvm_empty")
         }
+        ctx.in_fstring += 1
         atom piece_value: LlvmVal = llvm_expr(ctx, arena, expr_idx)
+        ctx.in_fstring -= 1
         if ctx.error != "" { return llvm_val("str", "@xp_llvm_empty") }
         result = llvm_concat(ctx, result, llvm_value_to_str(ctx, piece_value))
         i = j
@@ -547,8 +565,7 @@ pulse llvm_logic(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVa
 pulse llvm_unary(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal {
     atom node = nodes.get(idx)
     if node.text == "?" {
-        llvm_fail(ctx, "propagate operator ?")
-        return llvm_val("int", "0")
+        return llvm_try_expr(ctx, nodes, idx)
     }
     if node.text == "&" {
         llvm_fail(ctx, "address-of operator &")
@@ -637,6 +654,22 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         return llvm_val("int", "0")
     }
     atom callee = nodes.get(node.a)
+    // Call through a closure value: a local/parameter/
+    // capture/global binding, a forge field, a Vec
+    // index/get result, a call result, an immediate
+    // lambda. A named pulse callee stays a direct call
+    // below; a container method or enum variant callee
+    // is not closure-typed and falls through.
+    shadow direct_pulse: int = 0
+    if callee.kind == ND_IDENT && llvm_scope_index(ctx, callee.text) < 0 && llvm_glob_index(ctx, callee.text) < 0 {
+        direct_pulse = 1
+    }
+    if direct_pulse == 0 {
+        atom callee_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        if llvm_is_closure_type(callee_ty) {
+            return llvm_closure_call(ctx, nodes, idx, llvm_normalize_closure(callee_ty))
+        }
+    }
     if callee.kind == ND_FIELD {
         shadow variant_box: Vec<str> = spawn Vec<str> {}
         atom enum_name: str = llvm_enum_chain(ctx, nodes, node.a, variant_box)
@@ -673,12 +706,12 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         return llvm_val("int", "0")
     }
     if callee.kind != ND_IDENT {
-        llvm_fail(ctx, "call through a closure value")
+        llvm_fail(ctx, f"call through a {llvm_expr_type(ctx, nodes, node.a)} value")
         return llvm_val("int", "0")
     }
     atom name: str = callee.text
     if llvm_scope_index(ctx, name) >= 0 || llvm_glob_index(ctx, name) >= 0 {
-        llvm_fail(ctx, f"call through local {llvm_display_name(name)} (closure value)")
+        llvm_fail(ctx, f"call through local {llvm_display_name(name)} of type {llvm_expr_type(ctx, nodes, node.a)}")
         return llvm_val("int", "0")
     }
     atom sig: int = llvm_sig_index(ctx, name)
@@ -744,9 +777,9 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         shadow value: LlvmVal = llvm_val("int", "0")
         if from_module == 1 {
             shadow module_arena: Vec<Node> = ctx.module_nodes
-            value = llvm_expr(ctx, module_arena, expr_idx)
+            value = llvm_expr_exp(ctx, module_arena, expr_idx, params.get(i))
         } else {
-            value = llvm_expr(ctx, nodes, expr_idx)
+            value = llvm_expr_exp(ctx, nodes, expr_idx, params.get(i))
         }
         if ctx.error != "" { return value }
         atom coerced: LlvmVal = llvm_coerce(ctx, value, params.get(i))
@@ -816,8 +849,7 @@ pulse llvm_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         return llvm_spawn(ctx, nodes, idx)
     }
     if node.kind == ND_CLOSURE {
-        llvm_fail(ctx, "closure literal")
-        return llvm_val("int", "0")
+        return llvm_closure_expr(ctx, nodes, idx, "")
     }
     if node.kind == ND_FIELD {
         shadow variant_box: Vec<str> = spawn Vec<str> {}
