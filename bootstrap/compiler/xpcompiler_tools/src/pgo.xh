@@ -18,8 +18,9 @@
 // slots they already occupy (main stays), and a Vec with a
 // single spawn site whose measured average length exceeds
 // 8 is presized with reserve(), stage 0's threshold and
-// summary wording. Probe-arm reordering is not reproduced
-// (see bootstrap/PARITY.md); arm hits are still recorded.
+// summary wording, and literal probe arms are reordered
+// hot-first with the wildcard last (arms after a wildcard
+// are unreachable and dropped, stage 0's rule).
 
 forge PgoSite {
     offset: int = 0
@@ -272,11 +273,152 @@ forge PgoGuided {
     summary: str = ""
     matched: int = 0
     pulse_hits: int = 0
+    // Presize / arm-order summary lines with their source
+    // offsets, interleaved in walk order at the end.
+    event_offsets: Vec<int>
+    event_texts: Vec<str>
+}
+
+// One probe whose arms reorder: arm slots in the source
+// and the order they move to.
+forge PgoProbeEdit {
+    starts: Vec<int>
+    ends: Vec<int>
+    order: Vec<int>
+    live: int = 0
+}
+
+pulse pgo_str_less(a: str, b: str) -> bool {
+    shadow i: int = 0
+    while i < a.len() && i < b.len() {
+        if a.byte_at(i) != b.byte_at(i) { return a.byte_at(i) < b.byte_at(i) }
+        i += 1
+    }
+    return a.len() < b.len()
+}
+
+pulse pgo_is_literal_pattern(pattern: str) -> bool {
+    if pattern == "_" || pattern == "true" || pattern == "false" { return true }
+    if pattern == "" { return false }
+    atom first: int = cast(pattern.byte_at(0), int)
+    if first == 34 || first == 39 { return true }
+    shadow i: int = 0
+    if first == 45 { i = 1 }
+    if i >= pattern.len() { return false }
+    while i < pattern.len() {
+        atom c: int = cast(pattern.byte_at(i), int)
+        if c < 48 || c > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse pgo_arm_hits(prof: ref PgoProfile, path: str, source: str, arm_lo: int, pattern: str) -> int {
+    atom lc = span_line_col(source, arm_lo)
+    atom key: str = f"arm|{pgo_sanitize(path)}|{lc.line}|{pgo_sanitize(pattern)}"
+    shadow i: int = 0
+    while i < prof.keys.len() {
+        if prof.keys.get(i) == key { return prof.counts.get(i) }
+        i += 1
+    }
+    return 0
+}
+
+// Collect probe-arm reorders. Nested probes are collected
+// too; edits apply back-to-front so an inner reorder is
+// inside the arm text an outer reorder then moves.
+pulse pgo_probe_collect(nodes: ref Vec<Node>, idx: int, source: str, path: str, prof: ref PgoProfile, edits: mut_ref Vec<PgoProbeEdit>, guided: mut_ref PgoGuided) -> int {
+    if idx < 0 || idx >= nodes.len() { return edits.len() }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PROBE {
+        shadow starts: Vec<int> = spawn Vec<int> {}
+        shadow ends: Vec<int> = spawn Vec<int> {}
+        shadow patterns: Vec<str> = spawn Vec<str> {}
+        shadow hits: Vec<int> = spawn Vec<int> {}
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom arm_node = nodes.get(arm)
+            shadow end: int = arm_node.hi
+            if arm_node.a >= 0 {
+                atom body = nodes.get(arm_node.a)
+                if body.kind == ND_BLOCK {
+                    atom bend: int = pgo_block_end(source, body.lo)
+                    if bend > 0 { end = bend }
+                } else {
+                    end = ast_extent_hi(nodes, arm_node.a)
+                }
+            }
+            starts.push(arm_node.lo)
+            ends.push(end)
+            patterns.push(arm_node.text)
+            hits.push(pgo_arm_hits(prof, path, source, arm_node.lo, arm_node.text))
+            arm = arm_node.c
+        }
+        // Live arms run to the first wildcard; the rest are
+        // unreachable and dropped before reordering.
+        shadow live: int = patterns.len()
+        shadow li: int = 0
+        while li < patterns.len() {
+            if patterns.get(li) == "_" && live == patterns.len() { live = li + 1 }
+            li += 1
+        }
+        shadow literal: bool = true
+        shadow a: int = 0
+        while a < live {
+            if !pgo_is_literal_pattern(patterns.get(a)) { literal = false }
+            shadow b: int = a + 1
+            while b < live {
+                if patterns.get(b) == patterns.get(a) { literal = false }
+                b += 1
+            }
+            a += 1
+        }
+        if literal && live > 1 {
+            shadow order: Vec<int> = spawn Vec<int> {}
+            shadow oi: int = 0
+            while oi < live { order.push(oi) oi += 1 }
+            shadow i: int = 1
+            while i < order.len() {
+                shadow j: int = i
+                while j > 0 && patterns.get(order.get(j)) != "_" && (patterns.get(order.get(j - 1)) == "_" || hits.get(order.get(j)) > hits.get(order.get(j - 1))) {
+                    atom tmp: int = order.get(j)
+                    order.set(j, order.get(j - 1))
+                    order.set(j - 1, tmp)
+                    j -= 1
+                }
+                i += 1
+            }
+            shadow changed: bool = live != patterns.len()
+            oi = 0
+            while oi < live {
+                if order.get(oi) != oi { changed = true }
+                oi += 1
+            }
+            if changed {
+                guided.matched += 1
+                shadow line: str = "    probe order:"
+                oi = 0
+                while oi < live {
+                    atom src_idx: int = order.get(oi)
+                    line = f"{line} {patterns.get(src_idx)}({hits.get(src_idx)})"
+                    oi += 1
+                }
+                line = f"{line}  (hot arm first, wildcard last)\n"
+                guided.event_offsets.push(node.lo)
+                guided.event_texts.push(line)
+                edits.push(spawn PgoProbeEdit { starts: starts ends: ends order: order live: live })
+            }
+        }
+    }
+    pgo_probe_collect(nodes, node.a, source, path, prof, edits, guided)
+    pgo_probe_collect(nodes, node.b, source, path, prof, edits, guided)
+    pgo_probe_collect(nodes, node.c, source, path, prof, edits, guided)
+    return edits.len()
 }
 
 // Apply a profile: hot-first top-level pulse layout and
 // Vec presizing, with stage 0's summary text.
-pulse pgo_apply(source: str, path: str, prof: ref PgoProfile) -> PgoGuided {
+pulse pgo_apply(source: str, path: str, profile_path: str, prof: ref PgoProfile) -> PgoGuided {
     shadow guided: PgoGuided = spawn PgoGuided { source: source }
     shadow toks: Vec<Token> = spawn Vec<Token> {}
     shadow nodes: Vec<Node> = spawn Vec<Node> {}
@@ -293,6 +435,76 @@ pulse pgo_apply(source: str, path: str, prof: ref PgoProfile) -> PgoGuided {
         atom site = sites.get(si)
         out = out.slice(0, site.offset) + site.text + out.slice(site.offset, out.len())
         si -= 1
+    }
+    // Probe-arm reordering over the presized source.
+    shadow toks3: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes3: Vec<Node> = spawn Vec<Node> {}
+    shadow diags3: Vec<Diag> = spawn Vec<Diag> {}
+    lex(out, toks3, diags3)
+    atom module3: int = parse_module(toks3, nodes3, diags3)
+    shadow edits: Vec<PgoProbeEdit> = spawn Vec<PgoProbeEdit> {}
+    pgo_probe_collect(nodes3, nodes3.get(module3).a, out, path, prof, edits, guided)
+    // Apply back-to-front by first arm offset; applied
+    // inner edits shift later offsets of an outer edit.
+    shadow applied_starts: Vec<int> = spawn Vec<int> {}
+    shadow applied_deltas: Vec<int> = spawn Vec<int> {}
+    shadow ei: int = 1
+    while ei < edits.len() {
+        shadow ej: int = ei
+        while ej > 0 && edits.get(ej).starts.get(0) > edits.get(ej - 1).starts.get(0) {
+            atom tmp = edits.get(ej)
+            edits.set(ej, edits.get(ej - 1))
+            edits.set(ej - 1, tmp)
+            ej -= 1
+        }
+        ei += 1
+    }
+    ei = 0
+    while ei < edits.len() {
+        atom edit = edits.get(ei)
+        shadow rebuilt: str = ""
+        shadow cursor: int = 0
+        shadow slot: int = 0
+        while slot < edit.starts.len() {
+            shadow adj_start: int = edit.starts.get(slot)
+            shadow adj_end: int = edit.ends.get(slot)
+            shadow ai2: int = 0
+            while ai2 < applied_starts.len() {
+                if applied_starts.get(ai2) < edit.starts.get(slot) { adj_start += applied_deltas.get(ai2) }
+                if applied_starts.get(ai2) < edit.ends.get(slot) { adj_end += applied_deltas.get(ai2) }
+                ai2 += 1
+            }
+            if slot == 0 { cursor = adj_start }
+            rebuilt = rebuilt + out.slice(cursor, adj_start)
+            if slot < edit.live {
+                atom src_slot: int = edit.order.get(slot)
+                shadow src_start: int = edit.starts.get(src_slot)
+                shadow src_end: int = edit.ends.get(src_slot)
+                ai2 = 0
+                while ai2 < applied_starts.len() {
+                    if applied_starts.get(ai2) < edit.starts.get(src_slot) { src_start += applied_deltas.get(ai2) }
+                    if applied_starts.get(ai2) < edit.ends.get(src_slot) { src_end += applied_deltas.get(ai2) }
+                    ai2 += 1
+                }
+                rebuilt = rebuilt + out.slice(src_start, src_end)
+            }
+            cursor = adj_end
+            slot += 1
+        }
+        shadow first_start: int = edit.starts.get(0)
+        shadow last_end: int = edit.ends.get(edit.ends.len() - 1)
+        shadow adj_first: int = first_start
+        shadow adj_last: int = last_end
+        shadow ai3: int = 0
+        while ai3 < applied_starts.len() {
+            if applied_starts.get(ai3) < first_start { adj_first += applied_deltas.get(ai3) }
+            if applied_starts.get(ai3) < last_end { adj_last += applied_deltas.get(ai3) }
+            ai3 += 1
+        }
+        out = out.slice(0, adj_first) + rebuilt + out.slice(adj_last, out.len())
+        applied_starts.push(first_start)
+        applied_deltas.push(rebuilt.len() - (adj_last - adj_first))
+        ei += 1
     }
     // Hot-pulse layout over the presized source: re-parse so
     // offsets are fresh, then swap whole pulse segments
@@ -383,9 +595,25 @@ pulse pgo_apply(source: str, path: str, prof: ref PgoProfile) -> PgoGuided {
         }
         ki += 1
     }
-    shadow summary: str = f"  profile-guided layout/allocation (profile: {path})\n"
+    shadow summary: str = f"  profile-guided layout/allocation (profile: {profile_path})\n"
     if hot_names.len() > 0 {
+        // Stage 0's map order is alphabetical before the
+        // stable count sort, so ties list alphabetically.
         shadow hi: int = 1
+        while hi < hot_names.len() {
+            shadow hj: int = hi
+            while hj > 0 && pgo_str_less(hot_names.get(hj), hot_names.get(hj - 1)) {
+                atom tn: str = hot_names.get(hj)
+                hot_names.set(hj, hot_names.get(hj - 1))
+                hot_names.set(hj - 1, tn)
+                atom tc: int = hot_counts.get(hj)
+                hot_counts.set(hj, hot_counts.get(hj - 1))
+                hot_counts.set(hj - 1, tc)
+                hj -= 1
+            }
+            hi += 1
+        }
+        hi = 1
         while hi < hot_names.len() {
             shadow hj: int = hi
             while hj > 0 && hot_counts.get(hj) > hot_counts.get(hj - 1) {
@@ -407,20 +635,73 @@ pulse pgo_apply(source: str, path: str, prof: ref PgoProfile) -> PgoGuided {
         }
         summary = f"{summary}\n"
     }
+    // Alloc lines in stage 0's map order (alphabetical,
+    // last value wins for a repeated key).
+    shadow alloc_names: Vec<str> = spawn Vec<str> {}
+    shadow alloc_values: Vec<int> = spawn Vec<int> {}
     shadow ai: int = 0
     while ai < prof.alloc_keys.len() {
-        summary = f"{summary}    alloc {prof.alloc_keys.get(ai)} = {prof.alloc_counts.get(ai)}\n"
-        ai += 1
-    }
-    ai = 0
-    while ai < prof.alloc_keys.len() {
-        if prof.alloc_keys.get(ai) == "capsule_peak_bytes" {
-            summary = f"{summary}    capsule peak working set: {(prof.alloc_counts.get(ai) + 63) / 64} cache lines\n"
+        shadow found: int = -1
+        shadow aj: int = 0
+        while aj < alloc_names.len() {
+            if alloc_names.get(aj) == prof.alloc_keys.get(ai) { found = aj }
+            aj += 1
+        }
+        if found < 0 {
+            alloc_names.push(prof.alloc_keys.get(ai))
+            alloc_values.push(prof.alloc_counts.get(ai))
+        } else {
+            alloc_values.set(found, prof.alloc_counts.get(ai))
         }
         ai += 1
     }
-    summary = f"{summary}{guided.summary}"
-    if guided.summary == "" {
+    ai = 1
+    while ai < alloc_names.len() {
+        shadow aj: int = ai
+        while aj > 0 && pgo_str_less(alloc_names.get(aj), alloc_names.get(aj - 1)) {
+            atom tn: str = alloc_names.get(aj)
+            alloc_names.set(aj, alloc_names.get(aj - 1))
+            alloc_names.set(aj - 1, tn)
+            atom tv: int = alloc_values.get(aj)
+            alloc_values.set(aj, alloc_values.get(aj - 1))
+            alloc_values.set(aj - 1, tv)
+            aj -= 1
+        }
+        ai += 1
+    }
+    ai = 0
+    while ai < alloc_names.len() {
+        summary = f"{summary}    alloc {alloc_names.get(ai)} = {alloc_values.get(ai)}\n"
+        ai += 1
+    }
+    ai = 0
+    while ai < alloc_names.len() {
+        if alloc_names.get(ai) == "capsule_peak_bytes" {
+            summary = f"{summary}    capsule peak working set: {(alloc_values.get(ai) + 63) / 64} cache lines\n"
+        }
+        ai += 1
+    }
+    // Presize / arm-order lines in source order.
+    shadow ev: int = 1
+    while ev < guided.event_offsets.len() {
+        shadow ej2: int = ev
+        while ej2 > 0 && guided.event_offsets.get(ej2) < guided.event_offsets.get(ej2 - 1) {
+            atom to: int = guided.event_offsets.get(ej2)
+            guided.event_offsets.set(ej2, guided.event_offsets.get(ej2 - 1))
+            guided.event_offsets.set(ej2 - 1, to)
+            atom tt: str = guided.event_texts.get(ej2)
+            guided.event_texts.set(ej2, guided.event_texts.get(ej2 - 1))
+            guided.event_texts.set(ej2 - 1, tt)
+            ej2 -= 1
+        }
+        ev += 1
+    }
+    ev = 0
+    while ev < guided.event_texts.len() {
+        summary = f"{summary}{guided.event_texts.get(ev)}"
+        ev += 1
+    }
+    if guided.event_texts.len() == 0 {
         summary = f"{summary}    no presize/arm-order decision met its threshold in this profile\n"
     }
     guided.summary = summary
@@ -478,7 +759,8 @@ pulse pgo_presize_collect(nodes: ref Vec<Node>, idx: int, source: str, pulse_nam
                             growths += 1
                             cap *= 2
                         }
-                        guided.summary = f"{guided.summary}    vec presize: {pulse_name}.{node.text} avg length {avg} over {spawns} spawns -> reserve({want}), one {want * 8}-byte allocation ({(want * 8 + 63) / 64} cache lines) instead of ~{growths} growth reallocations\n"
+                        guided.event_offsets.push(node.lo)
+                        guided.event_texts.push(f"    vec presize: {pulse_name}.{node.text} avg length {avg} over {spawns} spawns -> reserve({want}), one {want * 8}-byte allocation ({(want * 8 + 63) / 64} cache lines) instead of ~{growths} growth reallocations\n")
                     }
                 }
             }
