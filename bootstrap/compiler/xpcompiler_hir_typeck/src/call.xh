@@ -75,7 +75,29 @@ pulse tc_call_signature(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, sig_node: in
     }
     atom ret_ty: int = infer_type_text(ctx.infer, sig.aux, names, names, vars)
     if arg_nodes.len() < required || arg_nodes.len() > param_tys.len() {
-        diag_emit(diags, "XP2004", f"this function takes {param_tys.len()} argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+        // Stage 0's call span starts after the `(`; a method
+        // call names the method, a plain call the function
+        // and the parameter types it expects.
+        atom callee = nodes.get(call_node.a)
+        if callee.kind == ND_FIELD {
+            diag_emit_help(diags, "XP2004", f"method `{callee.text}` takes {param_tys.len()} argument(s) but {arg_nodes.len()} were supplied", call_node.lo + 1, call_node.hi, callee.text.len(), "")
+        } else {
+            shadow noun: str = "arguments"
+            if param_tys.len() == 1 { noun = "argument" }
+            shadow verb: str = "were"
+            if arg_nodes.len() == 1 { verb = "was" }
+            shadow params_text: str = ""
+            shadow pi: int = 0
+            while pi < defs_sig_param_count(nodes, sig_node) {
+                if pi > 0 { params_text = f"{params_text}, " }
+                params_text = f"{params_text}{str_trim(nodes.get(defs_sig_param_at(nodes, sig_node, pi)).aux)}"
+                pi += 1
+            }
+            shadow bare: str = callee.text
+            atom sep: int = str_find_last(bare, "::")
+            if sep >= 0 { bare = bare.slice(sep + 2, bare.len()) }
+            diag_emit_help(diags, "XP2004", f"this function takes {param_tys.len()} {noun} but {arg_nodes.len()} {verb} supplied", call_node.lo + 1, call_node.hi, bare.len(), f"`{callee.text}` expects ({params_text})")
+        }
     }
     // The expected type pins return-only parameters before
     // the arguments are checked, as in stage 0.
@@ -151,7 +173,7 @@ pulse tc_call_fn_ty(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, fn_ty: int, call
         if node.args.len() == 1 { noun = "argument" }
         shadow verb: str = "were"
         if arg_nodes.len() == 1 { verb = "was" }
-        diag_emit(diags, "XP2004", f"{desc} takes {node.args.len()} {noun} but {arg_nodes.len()} {verb} supplied", call_node.lo, call_node.hi)
+        diag_emit_help(diags, "XP2004", f"{desc} takes {node.args.len()} {noun} but {arg_nodes.len()} {verb} supplied", call_node.lo + 1, call_node.hi, 1, f"the closure's type is `{infer_render(ctx.infer, resolved)}`")
     }
     shadow param_tys: Vec<int> = spawn Vec<int> {}
     shadow i: int = 0
@@ -247,9 +269,13 @@ pulse tc_builtin_method(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, recv_ty: int
     }
     if arity < 0 { return -1 }
     if arg_nodes.len() != arity {
-        shadow code: str = "XP2004"
-        if head == "str" || ty_is_extended_name(head) { code = "XP2058" }
-        diag_emit(diags, code, f"`{head}.{method}` takes {arity} argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+        if head == "str" {
+            diag_emit_help(diags, "XP2058", f"`str.{method}` takes {arity} argument(s), found {arg_nodes.len()}", call_node.lo + 1, call_node.hi, 1, "")
+        } else { if ty_is_extended_name(head) {
+            diag_emit_help(diags, "XP2058", f"this method takes {arity} argument(s), found {arg_nodes.len()}", call_node.lo + 1, call_node.hi, 1, "")
+        } else {
+            diag_emit_help(diags, "XP2004", f"`{head}.{method}` takes {arity} argument(s) but {arg_nodes.len()} were supplied", call_node.lo + 1, call_node.hi, method.len(), "")
+        } }
     }
     tc_check_args(ctx, nodes, arg_nodes, param_tys, false, diags)
     return ret_ty
@@ -278,11 +304,18 @@ pulse tc_method_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, 
         atom builtin: int = tc_builtin_method(ctx, nodes, recv_ty, field_node.text, call_node, arg_nodes, diags)
         if builtin >= 0 { return builtin }
         if head == "str" {
-            diag_emit(diags, "XP2057", f"`str` has no method `{field_node.text}`", field_node.lo, field_node.hi)
+            diag_emit_help(diags, "XP2057", f"`str` has no method `{field_node.text}`", field_node.lo + 1, field_node.hi, 1, "available: len, byte_at, char_at, char_len_at, slice (richer string operations are library functions built on these)")
         } else { if ty_is_extended_name(head) {
-            diag_emit(diags, "XP2057", f"`{head}` has no method `{field_node.text}`", field_node.lo, field_node.hi)
+            shadow avail: str = "available: lane, with_lane, sum, reduce_sum, dot, lane_min, lane_max, abs, to_str"
+            if head == "decimal" { avail = "available: to_str, scale, quantize, set_scale, abs, sign, is_zero, to_float, to_bigint" }
+            if head == "bigint" { avail = "available: to_str, abs, sign, is_zero, bit_len, pow, gcd" }
+            diag_emit_help(diags, "XP2057", f"`{head}` has no method `{field_node.text}`", field_node.lo + 1, field_node.hi, 1, avail)
         } else {
-            diag_emit(diags, "XP2019", f"`{head}` has no method `{field_node.text}`", field_node.lo, field_node.hi)
+            shadow avail: str = ""
+            if head == "Vec" { avail = "push, get, at, set, pop, len, size, clear, is_empty, remove_at, first, last, reserve" }
+            if head == "Map" { avail = "set, get, get_or, has, remove, len, size, clear, is_empty, keys, values" }
+            if head == "Set" { avail = "add, has, remove, len, size, clear, is_empty, to_vec" }
+            diag_emit_help(diags, "XP2019", f"`{head}` has no method `{field_node.text}`", field_node.lo + 1, field_node.hi, field_node.text.len(), f"available {head} methods: {avail} (richer operations are library functions in ~link \"collections\")")
         } }
         tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
         return infer_unknown(ctx.infer)
@@ -303,7 +336,10 @@ pulse tc_method_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, 
         return infer_unknown(ctx.infer)
     }
     if head != "" && (ty_is_primitive_name(head) || defs_enum(ctx.db, head) >= 0 || forge_node >= 0) {
-        diag_emit(diags, "XP2019", f"no method `{field_node.text}` found for type `{head}`", field_node.lo, field_node.hi)
+        atom avail: str = tc_available_names(ctx, nodes, head, true)
+        shadow help: str = f"available fields/methods: {avail}"
+        if avail == "" { help = f"declare it in an `impl {head} " + "{ ... }` block" }
+        diag_emit_help(diags, "XP2019", f"no method `{field_node.text}` found for type `{head}`", field_node.lo + 1, field_node.hi, field_node.text.len(), help)
         tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
         return infer_unknown(ctx.infer)
     }
@@ -313,7 +349,7 @@ pulse tc_method_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, 
     }
     atom recv_resolved: int = infer_resolve(ctx.infer, recv_ty)
     if ctx.infer.tys.get(recv_resolved).kind == TY_PARAM {
-        diag_emit(diags, "XP2019", f"no method `{field_node.text}` found for type `{head}`: it is not provided by the bounds of `{head}`", field_node.lo, field_node.hi)
+        diag_emit_help(diags, "XP2019", f"no method `{field_node.text}` found for type `{head}`: it is not provided by the bounds of `{head}`", field_node.lo + 1, field_node.hi, field_node.text.len(), "")
         tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
         return infer_unknown(ctx.infer)
     }
@@ -361,10 +397,10 @@ pulse tc_assoc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, e
         shadow payload: Vec<int> = spawn Vec<int> {}
         tc_variant_payload(ctx, nodes, enum_ty, f"{type_name}.{field_node.text}", payload)
         if payload.len() == 0 && arg_nodes.len() > 0 {
-            diag_emit(diags, "XP2004", f"variant `{type_name}.{field_node.text}` takes 0 argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+            diag_emit_help(diags, "XP2004", f"variant `{type_name}.{field_node.text}` takes 0 argument(s) but {arg_nodes.len()} were supplied", call_node.lo + 1, call_node.hi, field_node.text.len(), "")
         }
         if payload.len() > 0 && arg_nodes.len() != payload.len() {
-            diag_emit(diags, "XP2004", f"variant `{type_name}.{field_node.text}` takes {payload.len()} argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+            diag_emit_help(diags, "XP2004", f"variant `{type_name}.{field_node.text}` takes {payload.len()} argument(s) but {arg_nodes.len()} were supplied", call_node.lo + 1, call_node.hi, field_node.text.len(), "")
         }
         tc_check_args(ctx, nodes, arg_nodes, payload, false, diags)
         return enum_ty
@@ -402,7 +438,7 @@ pulse tc_assoc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, e
     tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
     if found && hit.deferred { return infer_unknown(ctx.infer) }
     if defs_is_local_type(ctx.db, type_name) || ty_name_is_param(ctx.param_names, type_name) || ty_is_primitive_name(type_name) {
-        diag_emit(diags, "XP2019", f"no associated function `{field_node.text}` found for type `{type_name}`", field_node.lo, field_node.hi)
+        diag_emit_help(diags, "XP2019", f"no associated function `{field_node.text}` found for type `{type_name}`", field_node.lo + 1, field_node.hi, field_node.text.len(), f"declare it in an `impl {type_name} " + "{ pulse " + f"{field_node.text}(...) -> ... " + "}` block (a member without `self`)")
     }
     return infer_unknown(ctx.infer)
 }
@@ -552,7 +588,7 @@ pulse tc_pipeline_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, exp
             }
             atom arity: int = defs_sig_param_count(nodes, pulse_node)
             if arity != 1 {
-                diag_emit(diags, "XP2004", f"pipeline target `{target.text}` takes {arity} arguments but a pipeline supplies 1", target.lo, target.hi)
+                diag_emit_help(diags, "XP2004", f"pipeline target takes {arity} arguments but a pipeline supplies 1", target.lo, target.hi, target.text.len(), "a pipeline target is a one-argument closure or pulse")
                 return infer_unknown(ctx.infer)
             }
             shadow none: Vec<str> = spawn Vec<str> {}
@@ -573,7 +609,7 @@ pulse tc_pipeline_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, exp
         if target_node.args.len() != 1 {
             shadow label: str = "closure"
             if target.kind == ND_IDENT { label = target.text }
-            diag_emit(diags, "XP2004", f"pipeline target `{label}` takes {target_node.args.len()} arguments but a pipeline supplies 1", target.lo, target.hi)
+            diag_emit_help(diags, "XP2004", f"pipeline target `{label}` takes {target_node.args.len()} arguments but a pipeline supplies 1", target.lo, target.hi, label.len(), "a pipeline target is a one-argument closure or pulse")
             return target_node.a
         }
         tc_expect(ctx, target_node.args.get(0), arg_ty, nodes.get(node.a), "pipeline argument", false, diags)
