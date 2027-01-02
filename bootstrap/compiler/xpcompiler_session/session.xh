@@ -17,6 +17,8 @@ forge Session {
     dump_ast: bool = false
     dump_mir: bool = false
     emit_xil: bool = false
+    emit_llvm: bool = false
+    emit_obj: bool = false
     incremental: bool = true
     check_only: bool = true
     quiet: bool = false
@@ -44,7 +46,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
             session.fmt_check = true
         } else { if arg == "build" && session.inputs.len() == 0 && session.command == "check" {
             session.command = "build"
-            session.emit_xil = true
+            if session.backend != "llvm" && session.backend != "lysogen" { session.emit_xil = true }
             session.check_only = false
         } else { if arg == "--version" {
             session.command = "version"
@@ -79,6 +81,32 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
             session.dump_ast = true
         } else { if arg == "--dump-mir" {
             session.dump_mir = true
+        } else { if arg == "--emit=llvm" {
+            session.emit_llvm = true
+            session.emit_xil = false
+            session.emit_obj = false
+            session.backend = "llvm"
+            session.check_only = false
+        } else { if arg == "--backend=llvm" {
+            session.backend = "llvm"
+            session.emit_llvm = true
+            session.emit_xil = false
+            session.emit_obj = false
+            session.check_only = false
+        } else { if arg == "--emit=obj" {
+            session.emit_obj = true
+            session.emit_xil = false
+            session.emit_llvm = false
+            session.check_only = false
+        } else { if arg == "--emit=xcu" {
+            session.backend = "xcu"
+            session.command = "backend_unsupported"
+        } else { if arg == "--backend=lysogen" || arg == "--backend=xil-native" {
+            session.backend = "lysogen"
+            session.emit_obj = true
+            session.emit_xil = false
+            session.emit_llvm = false
+            session.check_only = false
         } else { if arg == "--emit=xil" || arg == "--emit=cpp" {
             session.emit_xil = true
             session.check_only = false
@@ -87,6 +115,8 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else { if arg == "--backend=xil" {
             session.backend = "xil"
             session.emit_xil = true
+            session.emit_llvm = false
+            session.emit_obj = false
             session.check_only = false
         } else { if str_starts_with(arg, "--backend=") {
             session.backend = arg.slice(10, arg.len())
@@ -110,7 +140,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else {
             if session.input == "" { session.input = arg }
             session.inputs.push(arg)
-        } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+        } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
         i += 1
     }
     return session
