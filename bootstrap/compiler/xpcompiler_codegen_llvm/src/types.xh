@@ -12,7 +12,9 @@
 // deep-copied on every value store so copy semantics hold)
 // and Vec/Map/Set containers (container.xh /
 // container_method.xh: a heap header over element words,
-// deep-copied the same way). Anything else -- closures,
+// deep-copied the same way) and closures (closure.xh: a
+// heap box { fn, env } over snapshot captures, with the
+// `?` propagate operator in try.xh). Anything else --
 // sized integers, f32, decimal/bigint/SIMD, raw pointers
 // -- fails loudly by
 // name at the reachable use site, never as silent wrong IR.
@@ -105,6 +107,28 @@ forge LlvmCtx {
     str_texts: Vec<str>
     str_lits: Vec<str>
     str_lens: Vec<int>
+    // Flux bindings: live module state inside closures,
+    // never snapshot captures (closure.xh).
+    flux_names: Vec<str>
+    // The function being emitted: a pulse name,
+    // "<closure>"/"<helper>", or "" for implicit main,
+    // where top-level bindings are enclosing locals a
+    // closure snapshots.
+    owner: str = ""
+    // Inside an f-string interpolation: `?` is rejected
+    // there (stage 0 XP2045), never emitted.
+    in_fstring: int = 0
+    // Queued closure functions (closure.xh): lambda node
+    // index in the module arena (-1 for a wrapper),
+    // canonical closure type, wrapped pulse name (""
+    // for a lambda), capture names/types newline-joined,
+    // and how many have been emitted.
+    clo_nodes: Vec<int>
+    clo_tys: Vec<str>
+    clo_wrap: Vec<str>
+    clo_cap_names: Vec<str>
+    clo_cap_tys: Vec<str>
+    clo_done: int = 0
     // The monomorphised module arena. Signature node
     // indices (parameter defaults) name nodes here even
     // when the call site sits in an f-string interpolation
