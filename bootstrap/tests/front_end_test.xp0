@@ -5,6 +5,8 @@
 
 ~link "string"
 ~link "collections"
+~link "io"
+~link "os"
 
 shadow failures: int = 0
 
