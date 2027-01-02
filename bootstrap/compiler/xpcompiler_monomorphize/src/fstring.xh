@@ -9,6 +9,22 @@
 pulse mono_expr_has_generic(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> bool {
     if idx < 0 || idx >= nodes.len() { return false }
     atom node = nodes.get(idx)
+    // A pipeline, a tuple literal, or a tuple element
+    // read must rewrite here too: rendered back as the
+    // call / synthetic-forge spawn / _i field codegen
+    // emits, never as source codegen cannot parse.
+    if node.kind == ND_PIPELINE { return true }
+    if node.kind == ND_SPAWN && node.text == "()" { return true }
+    if node.kind == ND_FIELD && node.text.len() > 0 {
+        shadow numeric: bool = true
+        shadow di: int = 0
+        while di < node.text.len() {
+            atom b: int = cast(node.text.byte_at(di), int)
+            if b < 48 || b > 57 { numeric = false }
+            di += 1
+        }
+        if numeric { return true }
+    }
     if node.kind == ND_CALL && node.generics != "" { return true }
     // A user method/associated call must desugar here too:
     // rendered back as the plain pulse call codegen emits.
