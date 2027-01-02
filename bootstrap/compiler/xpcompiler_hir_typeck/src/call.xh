@@ -11,6 +11,17 @@
 // language surface, not impls.
 
 
+// A literal-flavoured inference variable (an unannotated
+// `atom f = 42`) is already known not callable, as stage 0
+// diagnoses XP2003; a general variable is not.
+pulse tc_is_literal_var(ctx: ref TypeCtx, ty: int) -> bool {
+    atom resolved: int = infer_resolve(ctx.infer, ty)
+    if resolved < 0 || resolved >= ctx.infer.tys.len() { return false }
+    if ctx.infer.tys.get(resolved).kind != TY_VAR { return false }
+    atom head: str = infer_head(ctx.infer, resolved)
+    return head == "int" || head == "float"
+}
+
 // Head name of a written type (`Box<U>` -> Box, `(int,
 // str)` -> (), `pulse(int) -> int` -> pulse).
 pulse tc_type_head(text: str) -> str {
@@ -126,7 +137,7 @@ pulse tc_call_signature(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, sig_node: in
     return ret_ty
 }
 
-pulse tc_call_fn_ty(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, fn_ty: int, call_node: ref Node, arg_nodes: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
+pulse tc_call_fn_ty(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, fn_ty: int, call_node: ref Node, arg_nodes: ref Vec<int>, label: str, diags: mut_ref Vec<Diag>) -> int {
     atom resolved: int = infer_resolve(ctx.infer, fn_ty)
     atom node = ctx.infer.tys.get(resolved)
     if node.kind != TY_FN {
@@ -134,7 +145,13 @@ pulse tc_call_fn_ty(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, fn_ty: int, call
         return infer_unknown(ctx.infer)
     }
     if arg_nodes.len() != node.args.len() {
-        diag_emit(diags, "XP2004", f"this function takes {node.args.len()} argument(s) but {arg_nodes.len()} were supplied", call_node.lo, call_node.hi)
+        shadow desc: str = "this closure"
+        if label != "" { desc = f"closure `{label}`" }
+        shadow noun: str = "arguments"
+        if node.args.len() == 1 { noun = "argument" }
+        shadow verb: str = "were"
+        if arg_nodes.len() == 1 { verb = "was" }
+        diag_emit(diags, "XP2004", f"{desc} takes {node.args.len()} {noun} but {arg_nodes.len()} {verb} supplied", call_node.lo, call_node.hi)
     }
     shadow param_tys: Vec<int> = spawn Vec<int> {}
     shadow i: int = 0
@@ -280,7 +297,7 @@ pulse tc_method_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx: int, 
         atom field_ty: int = tc_field_expr(ctx, nodes, call_node.a, -1, diags)
         atom resolved_field: int = infer_resolve(ctx.infer, field_ty)
         if ctx.infer.tys.get(resolved_field).kind == TY_FN {
-            return tc_call_fn_ty(ctx, nodes, field_ty, call_node, arg_nodes, diags)
+            return tc_call_fn_ty(ctx, nodes, field_ty, call_node, arg_nodes, "", diags)
         }
         tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
         return infer_unknown(ctx.infer)
@@ -449,9 +466,9 @@ pulse tc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
             atom resolved: int = infer_resolve(ctx.infer, bound_ty)
             atom bound_node = ctx.infer.tys.get(resolved)
             if bound_node.kind == TY_FN {
-                return tc_call_fn_ty(ctx, nodes, bound_ty, node, arg_nodes, diags)
+                return tc_call_fn_ty(ctx, nodes, bound_ty, node, arg_nodes, callee.text, diags)
             }
-            if bound_node.kind == TY_VAR || bound_node.kind == TY_UNKNOWN {
+            if (bound_node.kind == TY_VAR && !tc_is_literal_var(ctx, bound_ty)) || (bound_node.kind == TY_UNKNOWN && bound_node.name != "generic-pulse") {
                 tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
                 return infer_unknown(ctx.infer)
             }
@@ -478,9 +495,9 @@ pulse tc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
     atom resolved: int = infer_resolve(ctx.infer, callee_ty)
     atom callee_node = ctx.infer.tys.get(resolved)
     if callee_node.kind == TY_FN {
-        return tc_call_fn_ty(ctx, nodes, callee_ty, node, arg_nodes, diags)
+        return tc_call_fn_ty(ctx, nodes, callee_ty, node, arg_nodes, "", diags)
     }
-    if callee_node.kind != TY_VAR && callee_node.kind != TY_UNKNOWN {
+    if (callee_node.kind != TY_VAR || tc_is_literal_var(ctx, callee_ty)) && callee_node.kind != TY_UNKNOWN {
         diag_emit(diags, "XP2003", f"value of type `{infer_render(ctx.infer, resolved)}` is not callable", callee.lo, callee.hi)
     }
     tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
@@ -562,7 +579,7 @@ pulse tc_pipeline_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, exp
         tc_expect(ctx, target_node.args.get(0), arg_ty, nodes.get(node.a), "pipeline argument", false, diags)
         return target_node.a
     }
-    if target_node.kind != TY_VAR && target_node.kind != TY_UNKNOWN {
+    if (target_node.kind != TY_VAR || tc_is_literal_var(ctx, target_ty)) && target_node.kind != TY_UNKNOWN {
         diag_emit(diags, "XP2003", f"value of type `{infer_render(ctx.infer, resolved)}` is not callable", target.lo, target.hi)
     }
     return infer_unknown(ctx.infer)
