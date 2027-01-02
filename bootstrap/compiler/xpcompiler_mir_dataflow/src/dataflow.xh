@@ -12,6 +12,10 @@ forge MirDataflow {
     // Live-in local count per block.
     live_in: Vec<int>
     unreachable: int = 0
+    // Move-path analysis (move_paths.xh): moved-in place
+    // count per block and the flattened moved-in sets.
+    moved_in: Vec<int>
+    moved_entries: Vec<str>
 }
 
 pulse mirdf_collect_uses(nodes: ref Vec<Node>, idx: int, uses: mut_ref Vec<str>) -> int {
@@ -236,5 +240,8 @@ pulse mir_dataflow(nodes: ref Vec<Node>, body: ref MirBody) -> MirDataflow {
         result.live_in.set(i, count)
         i += 1
     }
+    atom paths: MirMovePaths = mir_move_paths(nodes, body)
+    result.moved_in = paths.moved_in
+    result.moved_entries = paths.entries
     return result
 }
