@@ -510,11 +510,30 @@ pulse driver_find_xprt() -> str {
 // itself needs. "!" when the runtime is referenced but
 // no object was found -- the caller fails loudly instead
 // of handing the linker an undefined symbol.
+// The numeric runtime object beside a bare xprt object
+// (the archive form already carries it): the extended
+// numeric types' heap objects live in xprt_numeric.c, a
+// second translation unit next to xprt.c in every build
+// product. "" when there is none to add.
+pulse driver_xprt_numeric_sibling(xprt: str) -> str {
+    shadow sibling: str = ""
+    if str_ends_with(xprt, "xprt_lib.o") {
+        sibling = f"{xprt.slice(0, xprt.len() - 10)}xprt_numeric_lib.o"
+    } elif str_ends_with(xprt, "xprt.o") {
+        sibling = f"{xprt.slice(0, xprt.len() - 6)}xprt_numeric.o"
+    }
+    if sibling != "" && io_exists(sibling) { return sibling }
+    return ""
+}
+
 pulse driver_xprt_link_args(needs_runtime: bool) -> str {
     if !needs_runtime { return "" }
     atom xprt: str = driver_find_xprt()
     if xprt == "" { return "!" }
-    return f" {driver_shell_quote(xprt)} -lpthread -ldl"
+    shadow args: str = f" {driver_shell_quote(xprt)}"
+    atom numeric: str = driver_xprt_numeric_sibling(xprt)
+    if numeric != "" { args = f"{args} {driver_shell_quote(numeric)}" }
+    return f"{args} -lpthread -ldl"
 }
 
 pulse driver_xprt_missing() -> int {
@@ -545,7 +564,11 @@ pulse driver_finish_build(code: str, session: Session) -> int {
         return driver_xprt_missing()
     }
     shadow cmd: str = f"{cxx} -std=c++17 -O2 {driver_shell_quote(gen)}"
-    if xprt != "" { cmd = f"{cmd} {driver_shell_quote(xprt)}" }
+    if xprt != "" {
+        cmd = f"{cmd} {driver_shell_quote(xprt)}"
+        atom numeric: str = driver_xprt_numeric_sibling(xprt)
+        if numeric != "" { cmd = f"{cmd} {driver_shell_quote(numeric)}" }
+    }
     cmd = f"{cmd} -o {driver_shell_quote(session.output)} -lpthread -lm -ldl"
     atom rc: int = os_exec(cmd)
     if rc != 0 {
