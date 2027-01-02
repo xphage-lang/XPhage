@@ -94,39 +94,10 @@ pulse lys_is_float_like(ty: str) -> bool {
 // form: sign-extend a signed width, zero-extend an
 // unsigned one (u64/int already canonical).
 pulse lys_normalize_rax(ctx: mut_ref LysCtx, ty: str) -> int {
-    if ty == "u8" {
-        // movzx eax, al
-        lys_e(ctx, 15)
-        lys_e(ctx, 182)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
-    } elif ty == "u16" {
-        // movzx eax, ax
-        lys_e(ctx, 15)
-        lys_e(ctx, 183)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
-    } elif ty == "u32" {
-        // mov eax, eax (zero-extends)
-        lys_e(ctx, 137)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
-    } elif ty == "i8" {
-        // movsx rax, al
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 190)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
-    } elif ty == "i16" {
-        // movsx rax, ax
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 191)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
-    } elif ty == "i32" {
-        // movsxd rax, eax
-        lys_e(ctx, 72)
-        lys_e(ctx, 99)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
-    } elif ty == "bool" {
+    if ty == "bool" {
         lys_normalise_bool(ctx, 0)
+    } else {
+        lys_extend_rax(ctx, ty)
     }
     return 0
 }
@@ -254,18 +225,12 @@ pulse lys_validate_char(ctx: mut_ref LysCtx) -> int {
     atom ok_label: int = lys_new_label(ctx)
     atom done_label: int = lys_new_label(ctx)
     // cmp rax, 1114111; ja bad (unsigned catches negative)
-    lys_e(ctx, 72)
-    lys_e(ctx, 61)
-    lys_e32(ctx, 1114111)
+    lys_cmp_rax_imm32(ctx, 1114111)
     lys_jcc(ctx, 7, ok_label)
     // cmp rax, 55296; jb good; cmp rax, 57343; ja good
-    lys_e(ctx, 72)
-    lys_e(ctx, 61)
-    lys_e32(ctx, 55296)
+    lys_cmp_rax_imm32(ctx, 55296)
     lys_jcc(ctx, 2, done_label)
-    lys_e(ctx, 72)
-    lys_e(ctx, 61)
-    lys_e32(ctx, 57343)
+    lys_cmp_rax_imm32(ctx, 57343)
     lys_jcc(ctx, 7, done_label)
     lys_bind_label(ctx, ok_label)
     lys_mov_imm32(ctx, LYS_RAX, 65533)
@@ -511,47 +476,25 @@ pulse lys_u64_to_float(ctx: mut_ref LysCtx, to_ty: str) -> int {
     lys_jcc(ctx, 9, signed_label)
     // mov rcx, rax; shr rcx, 1; and eax, 1; or rcx, rax
     lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
-    lys_e(ctx, 72)
-    lys_e(ctx, 209)
-    lys_modrm(ctx, 3, 5, LYS_RCX)
-    lys_e(ctx, 131)
-    lys_modrm(ctx, 3, 4, LYS_RAX)
-    lys_e(ctx, 1)
+    lys_shr_reg_imm(ctx, LYS_RCX, 1)
+    lys_and_reg_imm8(ctx, LYS_RAX, 1)
     lys_rr(ctx, 9, LYS_RCX, LYS_RAX)
     if to_ty == "f32" {
         // cvtsi2ss xmm0, rcx; addss xmm0, xmm0
-        lys_e(ctx, 243)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 42)
-        lys_modrm(ctx, 3, 0, LYS_RCX)
-        lys_e(ctx, 243)
-        lys_e(ctx, 15)
-        lys_e(ctx, 88)
-        lys_modrm(ctx, 3, 0, 0)
+        lys_cvtsi2fp(ctx, 0, LYS_RCX, 1)
+        lys_sse_op_f32(ctx, 88)
     } else {
         // cvtsi2sd xmm0, rcx; addsd xmm0, xmm0
-        lys_e(ctx, 242)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 42)
-        lys_modrm(ctx, 3, 0, LYS_RCX)
-        lys_e(ctx, 242)
-        lys_e(ctx, 15)
-        lys_e(ctx, 88)
-        lys_modrm(ctx, 3, 0, 0)
+        lys_cvtsi2fp(ctx, 0, LYS_RCX, 0)
+        lys_sse_op(ctx, 88)
     }
     lys_jmp(ctx, done_label)
     lys_bind_label(ctx, signed_label)
     if to_ty == "f32" {
-        lys_e(ctx, 243)
+        lys_cvtsi2fp(ctx, 0, LYS_RAX, 1)
     } else {
-        lys_e(ctx, 242)
+        lys_cvtsi2fp(ctx, 0, LYS_RAX, 0)
     }
-    lys_e(ctx, 72)
-    lys_e(ctx, 15)
-    lys_e(ctx, 42)
-    lys_modrm(ctx, 3, 0, LYS_RAX)
     lys_bind_label(ctx, done_label)
     return 0
 }
@@ -564,10 +507,7 @@ pulse lys_float_to_int(ctx: mut_ref LysCtx, to_ty: str) -> int {
     // ucomisd xmm0, xmm0; jp nan (NaN -> 0)
     atom nan_label: int = lys_new_label(ctx)
     atom done_label: int = lys_new_label(ctx)
-    lys_e(ctx, 102)
-    lys_e(ctx, 15)
-    lys_e(ctx, 46)
-    lys_modrm(ctx, 3, 0, 0)
+    lys_fcmp_regs(ctx, 0, 0)
     lys_jcc(ctx, 10, nan_label)
     if to_ty == "u64" {
         // x >= 2^64 -> all ones; x >= 2^63 -> convert
@@ -578,75 +518,40 @@ pulse lys_float_to_int(ctx: mut_ref LysCtx, to_ty: str) -> int {
         atom neg_label: int = lys_new_label(ctx)
         lys_movsd_load_section(ctx, 1, ".rodata", lys_pool_float(ctx, 1139802112, 0))
         // ucomisd xmm0, xmm1 (2^64); jae big
-        lys_e(ctx, 102)
-        lys_e(ctx, 15)
-        lys_e(ctx, 46)
-        lys_modrm(ctx, 3, 0, 1)
+        lys_fcmp_regs(ctx, 0, 1)
         lys_jcc(ctx, 3, big_label)
         lys_movsd_load_section(ctx, 1, ".rodata", lys_pool_float(ctx, 1138753536, 0))
-        lys_e(ctx, 102)
-        lys_e(ctx, 15)
-        lys_e(ctx, 46)
-        lys_modrm(ctx, 3, 0, 1)
+        lys_fcmp_regs(ctx, 0, 1)
         lys_jcc(ctx, 3, mid_label)
         lys_movsd_load_section(ctx, 1, ".rodata", lys_pool_float(ctx, -1074790400, 0))
-        lys_e(ctx, 102)
-        lys_e(ctx, 15)
-        lys_e(ctx, 46)
-        lys_modrm(ctx, 3, 0, 1)
+        lys_fcmp_regs(ctx, 0, 1)
         lys_jcc(ctx, 6, neg_label)
         // cvttsd2si rax, xmm0
-        lys_e(ctx, 242)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 44)
-        lys_modrm(ctx, 3, 0, LYS_RAX)
+        lys_cvttsd2si_rax(ctx)
         lys_jmp(ctx, done_label)
         lys_bind_label(ctx, big_label)
         lys_mov_imm(ctx, LYS_RAX, -1)
         lys_jmp(ctx, done_label)
         lys_bind_label(ctx, mid_label)
         // subsd xmm0, xmm1 (2^63); cvttsd2si; bts rax, 63
-        lys_e(ctx, 242)
-        lys_e(ctx, 15)
-        lys_e(ctx, 92)
-        lys_modrm(ctx, 3, 0, 1)
-        lys_e(ctx, 242)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 44)
-        lys_modrm(ctx, 3, 0, LYS_RAX)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 186)
-        lys_modrm(ctx, 3, 5, LYS_RAX)
-        lys_e(ctx, 63)
+        lys_sse_op(ctx, 92)
+        lys_cvttsd2si_rax(ctx)
+        lys_bts_rax(ctx, 63)
         lys_jmp(ctx, done_label)
         lys_bind_label(ctx, neg_label)
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_zero_reg(ctx, LYS_RAX)
         lys_jmp(ctx, done_label)
     } elif to_ty == "int" {
         // x >= 2^63 -> INT64_MAX; x < -2^63 -> INT64_MIN.
         atom hi_label: int = lys_new_label(ctx)
         atom lo_label: int = lys_new_label(ctx)
         lys_movsd_load_section(ctx, 1, ".rodata", lys_pool_float(ctx, 1138753536, 0))
-        lys_e(ctx, 102)
-        lys_e(ctx, 15)
-        lys_e(ctx, 46)
-        lys_modrm(ctx, 3, 0, 1)
+        lys_fcmp_regs(ctx, 0, 1)
         lys_jcc(ctx, 3, hi_label)
         lys_movsd_load_section(ctx, 1, ".rodata", lys_pool_float(ctx, -1008730112, 0))
-        lys_e(ctx, 102)
-        lys_e(ctx, 15)
-        lys_e(ctx, 46)
-        lys_modrm(ctx, 3, 0, 1)
+        lys_fcmp_regs(ctx, 0, 1)
         lys_jcc(ctx, 2, lo_label)
-        lys_e(ctx, 242)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 44)
-        lys_modrm(ctx, 3, 0, LYS_RAX)
+        lys_cvttsd2si_rax(ctx)
         lys_jmp(ctx, done_label)
         lys_bind_label(ctx, hi_label)
         lys_mov_imm(ctx, LYS_RAX, 9223372036854775807)
@@ -668,38 +573,19 @@ pulse lys_float_to_int(ctx: mut_ref LysCtx, to_ty: str) -> int {
         // cvtsi2sd xmm1, lo (via rax scratch is wrong: rax
         // is dead here, the value is in xmm0)
         lys_mov_imm(ctx, LYS_RAX, lo)
-        lys_e(ctx, 242)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 42)
-        lys_modrm(ctx, 3, 1, LYS_RAX)
+        lys_cvtsi2fp(ctx, 1, LYS_RAX, 0)
         // maxsd xmm0, xmm1
-        lys_e(ctx, 242)
-        lys_e(ctx, 15)
-        lys_e(ctx, 95)
-        lys_modrm(ctx, 3, 0, 1)
+        lys_maxsd_xmm0_xmm1(ctx)
         lys_mov_imm(ctx, LYS_RAX, hi)
-        lys_e(ctx, 242)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 42)
-        lys_modrm(ctx, 3, 1, LYS_RAX)
+        lys_cvtsi2fp(ctx, 1, LYS_RAX, 0)
         // minsd xmm0, xmm1
-        lys_e(ctx, 242)
-        lys_e(ctx, 15)
-        lys_e(ctx, 93)
-        lys_modrm(ctx, 3, 0, 1)
-        lys_e(ctx, 242)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 44)
-        lys_modrm(ctx, 3, 0, LYS_RAX)
+        lys_minsd_xmm0_xmm1(ctx)
+        lys_cvttsd2si_rax(ctx)
         lys_normalize_rax(ctx, to_ty)
         lys_jmp(ctx, done_label)
     }
     lys_bind_label(ctx, nan_label)
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_zero_reg(ctx, LYS_RAX)
     lys_bind_label(ctx, done_label)
     return 0
 }
@@ -747,18 +633,12 @@ pulse lys_convert(ctx: mut_ref LysCtx, from_ty: str, to_ty: str) -> int {
     if lys_is_float_like(to_ty) {
         if from_ty == "f32" && to_ty == "float" {
             // cvtss2sd xmm0, xmm0
-            lys_e(ctx, 243)
-            lys_e(ctx, 15)
-            lys_e(ctx, 90)
-            lys_modrm(ctx, 3, 0, 0)
+            lys_cvt_f32_to_f64(ctx)
             return 0
         }
         if from_ty == "float" && to_ty == "f32" {
             // cvtsd2ss xmm0, xmm0
-            lys_e(ctx, 242)
-            lys_e(ctx, 15)
-            lys_e(ctx, 90)
-            lys_modrm(ctx, 3, 0, 0)
+            lys_cvt_f64_to_f32(ctx)
             return 0
         }
         if lys_is_int_like(from_ty) {
@@ -766,14 +646,10 @@ pulse lys_convert(ctx: mut_ref LysCtx, from_ty: str, to_ty: str) -> int {
                 return lys_u64_to_float(ctx, to_ty)
             }
             if to_ty == "f32" {
-                lys_e(ctx, 243)
+                lys_cvtsi2fp(ctx, 0, LYS_RAX, 1)
             } else {
-                lys_e(ctx, 242)
+                lys_cvtsi2fp(ctx, 0, LYS_RAX, 0)
             }
-            lys_e(ctx, 72)
-            lys_e(ctx, 15)
-            lys_e(ctx, 42)
-            lys_modrm(ctx, 3, 0, LYS_RAX)
             return 0
         }
         lys_fail(ctx, f"conversion from {from_ty} to {to_ty}")
@@ -782,16 +658,11 @@ pulse lys_convert(ctx: mut_ref LysCtx, from_ty: str, to_ty: str) -> int {
     if lys_is_float_like(from_ty) {
         if from_ty == "f32" {
             // cvtss2sd xmm0, xmm0, then the double path.
-            lys_e(ctx, 243)
-            lys_e(ctx, 15)
-            lys_e(ctx, 90)
-            lys_modrm(ctx, 3, 0, 0)
+            lys_cvt_f32_to_f64(ctx)
         }
         if to_ty == "bool" {
             // xorps xmm1, xmm1; compare xmm0 != 0 (NaN true)
-            lys_e(ctx, 15)
-            lys_e(ctx, 87)
-            lys_modrm(ctx, 3, 1, 1)
+            lys_xorps(ctx, 1)
             lys_float_cmp(ctx, 5, 1)
             return 0
         }
@@ -820,9 +691,7 @@ pulse lys_load_default(ctx: mut_ref LysCtx, ty: str) -> int {
     }
     if ty == "float" || ty == "f32" {
         // xorps xmm0, xmm0
-        lys_e(ctx, 15)
-        lys_e(ctx, 87)
-        lys_modrm(ctx, 3, 0, 0)
+        lys_xorps(ctx, 0)
         return 0
     }
     if ty == "str" {
@@ -830,8 +699,7 @@ pulse lys_load_default(ctx: mut_ref LysCtx, ty: str) -> int {
         return 0
     }
     // xor eax, eax
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_zero_reg(ctx, LYS_RAX)
     return 0
 }
 
@@ -921,9 +789,7 @@ pulse lys_apply_binary(ctx: mut_ref LysCtx, op: str, common: str) -> str {
             ctx.need_str_cmp = 1
             lys_call_helper(ctx, ctx.fn_str_cmp)
             // cmp eax, 0
-            lys_e(ctx, 131)
-            lys_modrm(ctx, 3, 7, LYS_RAX)
-            lys_e(ctx, 0)
+            lys_cmp_eax_imm8(ctx, 0)
             if op == "==" { lys_setcc_rax(ctx, 4) }
             if op == "!=" { lys_setcc_rax(ctx, 5) }
             if op == "<" { lys_setcc_rax(ctx, 12) }
@@ -953,10 +819,7 @@ pulse lys_apply_binary(ctx: mut_ref LysCtx, op: str, common: str) -> str {
             if op == "/" { opcode = 94 }
             if common == "f32" {
                 // addss/subss/mulss/divss xmm0, xmm1
-                lys_e(ctx, 243)
-                lys_e(ctx, 15)
-                lys_e(ctx, opcode)
-                lys_modrm(ctx, 3, 0, 1)
+                lys_sse_op_f32(ctx, opcode)
             } else {
                 lys_sse_op(ctx, opcode)
             }
@@ -973,9 +836,6 @@ pulse lys_apply_binary(ctx: mut_ref LysCtx, op: str, common: str) -> str {
         if common == "f32" {
             // ucomiss xmm0, xmm1 with the same NaN masking
             // lys_float_cmp applies to doubles.
-            lys_e(ctx, 15)
-            lys_e(ctx, 46)
-            lys_modrm(ctx, 3, 0, 1)
             shadow cond: int = 4
             shadow unordered_true: int = 0
             if op == "!=" { cond = 5 unordered_true = 1 }
@@ -983,24 +843,7 @@ pulse lys_apply_binary(ctx: mut_ref LysCtx, op: str, common: str) -> str {
             if op == "<=" { cond = 6 }
             if op == ">" { cond = 7 }
             if op == ">=" { cond = 3 }
-            lys_e(ctx, 15)
-            lys_e(ctx, 144 + cond)
-            lys_modrm(ctx, 3, 0, LYS_RAX)
-            lys_e(ctx, 15)
-            if unordered_true == 1 {
-                lys_e(ctx, 154)
-                lys_modrm(ctx, 3, 0, LYS_RCX)
-                lys_e(ctx, 8)
-                lys_modrm(ctx, 3, LYS_RCX, LYS_RAX)
-            } else {
-                lys_e(ctx, 155)
-                lys_modrm(ctx, 3, 0, LYS_RCX)
-                lys_e(ctx, 32)
-                lys_modrm(ctx, 3, LYS_RCX, LYS_RAX)
-            }
-            lys_e(ctx, 15)
-            lys_e(ctx, 182)
-            lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+            lys_float_cmp_f32(ctx, cond, unordered_true)
             return "bool"
         }
         if op == "==" { lys_float_cmp(ctx, 4, 0) return "bool" }
@@ -1018,10 +861,7 @@ pulse lys_apply_binary(ctx: mut_ref LysCtx, op: str, common: str) -> str {
     if op == "-" { lys_rr(ctx, 41, LYS_RAX, LYS_RCX) lys_normalize_rax(ctx, common) return common }
     if op == "*" {
         // imul rax, rcx
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 175)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RCX)
+        lys_imul_rax_rcx(ctx)
         lys_normalize_rax(ctx, common)
         return common
     }
@@ -1036,11 +876,7 @@ pulse lys_apply_binary(ctx: mut_ref LysCtx, op: str, common: str) -> str {
         lys_bind_label(ctx, ok_label)
         if common == "u64" {
             // xor edx, edx; div rcx
-            lys_e(ctx, 49)
-            lys_modrm(ctx, 3, LYS_RDX, LYS_RDX)
-            lys_e(ctx, 72)
-            lys_e(ctx, 247)
-            lys_modrm(ctx, 3, 6, LYS_RCX)
+            lys_div_rcx(ctx, 0)
             if op == "%" { lys_mov_rr(ctx, LYS_RAX, LYS_RDX) }
             return common
         }
@@ -1049,27 +885,19 @@ pulse lys_apply_binary(ctx: mut_ref LysCtx, op: str, common: str) -> str {
             atom div_label: int = lys_new_label(ctx)
             atom done_label: int = lys_new_label(ctx)
             // cmp rcx, -1; jne div
-            lys_e(ctx, 72)
-            lys_e(ctx, 131)
-            lys_modrm(ctx, 3, 7, LYS_RCX)
-            lys_e(ctx, 255)
+            lys_cmp_reg_imm8(ctx, LYS_RCX, -1)
             lys_jcc(ctx, 5, div_label)
             // mov rdx, INT64_MIN; cmp rax, rdx; jne div
             lys_mov_imm(ctx, LYS_RDX, -9223372036854775807 - 1)
             lys_rr(ctx, 57, LYS_RAX, LYS_RDX)
             lys_jcc(ctx, 5, div_label)
             if op == "%" {
-                lys_e(ctx, 49)
-                lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+                lys_zero_reg(ctx, LYS_RAX)
             }
             lys_jmp(ctx, done_label)
             lys_bind_label(ctx, div_label)
             // cqo; idiv rcx
-            lys_e(ctx, 72)
-            lys_e(ctx, 153)
-            lys_e(ctx, 72)
-            lys_e(ctx, 247)
-            lys_modrm(ctx, 3, 7, LYS_RCX)
+            lys_div_rcx(ctx, 1)
             if op == "%" { lys_mov_rr(ctx, LYS_RAX, LYS_RDX) }
             lys_bind_label(ctx, done_label)
             return common
@@ -1078,11 +906,7 @@ pulse lys_apply_binary(ctx: mut_ref LysCtx, op: str, common: str) -> str {
         // operands are extended and the quotient fits i64,
         // then normalises to the width, so INT_MIN / -1
         // wraps exactly as stage 0 wraps it)
-        lys_e(ctx, 72)
-        lys_e(ctx, 153)
-        lys_e(ctx, 72)
-        lys_e(ctx, 247)
-        lys_modrm(ctx, 3, 7, LYS_RCX)
+        lys_div_rcx(ctx, 1)
         if op == "%" { lys_mov_rr(ctx, LYS_RAX, LYS_RDX) }
         lys_normalize_rax(ctx, common)
         return common
@@ -1090,17 +914,13 @@ pulse lys_apply_binary(ctx: mut_ref LysCtx, op: str, common: str) -> str {
     if op == "<<" || op == ">>" {
         // Mask the count to the width, as the hardware
         // does at the operand width stage 0 shifts at.
-        lys_e(ctx, 131)
-        lys_modrm(ctx, 3, 4, LYS_RCX)
-        lys_e(ctx, lys_int_width(common) - 1)
-        lys_e(ctx, 72)
-        lys_e(ctx, 211)
+        lys_and_reg_imm8(ctx, LYS_RCX, lys_int_width(common) - 1)
         if op == "<<" {
-            lys_modrm(ctx, 3, 4, LYS_RAX)
+            lys_shift_rax_cl(ctx, 4)
         } elif lys_is_unsigned(common) {
-            lys_modrm(ctx, 3, 5, LYS_RAX)
+            lys_shift_rax_cl(ctx, 5)
         } else {
-            lys_modrm(ctx, 3, 7, LYS_RAX)
+            lys_shift_rax_cl(ctx, 7)
         }
         lys_normalize_rax(ctx, common)
         return common
@@ -1297,10 +1117,7 @@ pulse lys_emit_fstring(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, text: str) -> 
                     lys_lea_section(ctx, LYS_RAX, ".rodata", lys_pool_text(ctx, "false"))
                     lys_lea_section(ctx, LYS_RCX, ".rodata", lys_pool_text(ctx, "true"))
                     // cmovne rax, rcx
-                    lys_e(ctx, 72)
-                    lys_e(ctx, 15)
-                    lys_e(ctx, 69)
-                    lys_modrm(ctx, 3, LYS_RAX, LYS_RCX)
+                    lys_cmovne(ctx, LYS_RAX, LYS_RCX)
                 } else { if interp_ty == "char" {
                     lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
                     ctx.need_fmt_char = 1
@@ -1575,23 +1392,20 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
         }
         i += 1
     }
-    // Classify ABI pieces under the System V AMD64 ABI:
-    // integer-class in rdi/rsi/rdx/rcx/r8/r9, SSE-class in
-    // xmm0-xmm7, the rest on the stack in order. A piece
-    // is one eightbyte: kind 0 int reg, 1 xmm reg, 2 stack;
-    // reg holds the register or stack index; arg_of names
-    // the parameter it belongs to (-1 for the sret ptr).
+    // Classify ABI pieces: System V AMD64 (integer-class
+    // in rdi/rsi/rdx/rcx/r8/r9, SSE-class in xmm0-xmm7)
+    // or AAPCS64 (x0-x7, v0-v7, HFA composites one v
+    // register per member, composites over 16 bytes by
+    // reference, the return buffer in x8). A piece is one
+    // eightbyte: kind 0 int reg, 1 xmm reg, 2 stack, 3 the
+    // AArch64 x8 indirect-result register; reg holds the
+    // register or stack index; arg_of names the parameter
+    // it belongs to (-1 for the sret ptr).
     shadow piece_kind: Vec<int> = spawn Vec<int> {}
     shadow piece_reg: Vec<int> = spawn Vec<int> {}
     shadow piece_arg: Vec<int> = spawn Vec<int> {}
     shadow piece_slot: Vec<int> = spawn Vec<int> {}
-    shadow int_regs: Vec<int> = spawn Vec<int> {}
-    int_regs.push(7)
-    int_regs.push(6)
-    int_regs.push(2)
-    int_regs.push(1)
-    int_regs.push(8)
-    int_regs.push(9)
+    shadow int_regs: Vec<int> = lys_int_arg_regs(ctx)
     shadow int_count: int = 0
     shadow float_count: int = 0
     shadow stack_count: int = 0
@@ -1599,12 +1413,19 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
     if is_extern == 1 && lys_is_forge(ctx, ret_ty) {
         atom layout: LysFfiLayout = lys_ffi_layout(ctx, ret_ty, 0)
         if layout.size > 16 {
-            // Hidden sret ptr first.
-            piece_kind.push(0)
-            piece_reg.push(int_regs.get(0))
+            // Hidden sret ptr: first argument register on
+            // System V, the x8 indirect-result register on
+            // AAPCS64 (consuming no argument register).
+            if ctx.arch == 1 {
+                piece_kind.push(3)
+                piece_reg.push(18)
+            } else {
+                piece_kind.push(0)
+                piece_reg.push(int_regs.get(0))
+                int_count = 1
+            }
             piece_arg.push(-1)
             piece_slot.push(0)
-            int_count = 1
             sret_slot = lys_new_slot(ctx)
             shadow extra: int = (layout.size + 7) / 8 - 1
             shadow e: int = 0
@@ -1620,7 +1441,42 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
         atom bare: str = lys_bare_type(pty)
         if is_extern == 1 && lys_is_forge(ctx, bare) && pty == bare {
             atom layout: LysFfiLayout = lys_ffi_layout(ctx, bare, 0)
-            if layout.size > 16 {
+            shadow offsets: Vec<int> = spawn Vec<int> {}
+            shadow tys: Vec<str> = spawn Vec<str> {}
+            shadow paths: Vec<str> = spawn Vec<str> {}
+            lys_ffi_leaves(ctx, bare, 0, "", offsets, tys, paths, 0)
+            if ctx.arch == 1 && lys_ffi_is_hfa(tys) == 1 {
+                // One v register per member; an HFA that
+                // does not fit the remaining v registers is
+                // named loudly rather than mis-stacked.
+                if float_count + tys.len() > 8 {
+                    lys_fail(ctx, f"extern pulse {name} HFA argument {bare} past v7")
+                    return ""
+                }
+                shadow e: int = 0
+                while e < tys.len() {
+                    piece_kind.push(1)
+                    piece_reg.push(float_count)
+                    float_count += 1
+                    piece_arg.push(i)
+                    piece_slot.push(0)
+                    e += 1
+                }
+            } elif layout.size > 16 && ctx.arch == 1 {
+                // AAPCS64 passes a composite over 16 bytes
+                // by reference to a caller copy.
+                if int_count < lys_int_arg_limit(ctx) {
+                    piece_kind.push(0)
+                    piece_reg.push(int_regs.get(int_count))
+                    int_count += 1
+                } else {
+                    piece_kind.push(2)
+                    piece_reg.push(stack_count)
+                    stack_count += 1
+                }
+                piece_arg.push(i)
+                piece_slot.push(0)
+            } elif layout.size > 16 {
                 shadow slots: int = (layout.size + 7) / 8
                 shadow e: int = 0
                 while e < slots {
@@ -1632,11 +1488,14 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
                     e += 1
                 }
             } else {
-                shadow offsets: Vec<int> = spawn Vec<int> {}
-                shadow tys: Vec<str> = spawn Vec<str> {}
-                shadow paths: Vec<str> = spawn Vec<str> {}
-                lys_ffi_leaves(ctx, bare, 0, "", offsets, tys, paths, 0)
                 shadow eightbytes: int = (layout.size + 7) / 8
+                // AAPCS64: a composite that does not fit
+                // the remaining x registers goes wholly on
+                // the stack, never split.
+                shadow whole_stack: int = 0
+                if ctx.arch == 1 && int_count + eightbytes > lys_int_arg_limit(ctx) {
+                    whole_stack = 1
+                }
                 shadow e: int = 0
                 while e < eightbytes {
                     if lys_ffi_eightbyte_class(offsets, tys, e) == 1 {
@@ -1650,7 +1509,7 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
                             stack_count += 1
                         }
                     } else {
-                        if int_count < 6 {
+                        if whole_stack == 0 && int_count < lys_int_arg_limit(ctx) {
                             piece_kind.push(0)
                             piece_reg.push(int_regs.get(int_count))
                             int_count += 1
@@ -1678,7 +1537,7 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
             piece_arg.push(i)
             piece_slot.push(0)
         } else {
-            if int_count < 6 {
+            if int_count < lys_int_arg_limit(ctx) {
                 piece_kind.push(0)
                 piece_reg.push(int_regs.get(int_count))
                 int_count += 1
@@ -1723,9 +1582,7 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
     shadow back_base: Vec<int> = spawn Vec<int> {}
     // The sret buffer address is the first piece.
     if sret_slot >= 0 {
-        lys_e(ctx, 72)
-        lys_e(ctx, 141)
-        lys_rbp_operand(ctx, LYS_RAX, lys_slot_disp(sret_slot))
+        lys_lea_rbp(ctx, LYS_RAX, lys_slot_disp(sret_slot))
         lys_store_rsp(ctx, LYS_RAX, piece_slot.get(0))
     }
     i = 0
@@ -1787,18 +1644,14 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
             } else {
                 lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(addr_slot))
                 lys_ffi_load_typed(ctx, LYS_RAX, 0, bare)
-                lys_e(ctx, 72)
-                lys_e(ctx, 141)
-                lys_rbp_operand(ctx, LYS_RCX, lys_slot_disp(buf_slot))
+                lys_lea_rbp(ctx, LYS_RCX, lys_slot_disp(buf_slot))
                 lys_ffi_store_typed(ctx, LYS_RCX, 0, bare)
                 back_addr.push(addr_slot)
                 back_ty.push(bare)
                 back_buf.push(buf_slot)
                 back_base.push(-1)
             }
-            lys_e(ctx, 72)
-            lys_e(ctx, 141)
-            lys_rbp_operand(ctx, LYS_RAX, lys_slot_disp(buf_slot))
+            lys_lea_rbp(ctx, LYS_RAX, lys_slot_disp(buf_slot))
             lys_store_rsp(ctx, LYS_RAX, piece_slot.get(first_piece))
         } elif is_extern == 1 && lys_is_forge(ctx, bare) {
             atom arg_ty: str = lys_expr_exp(ctx, nodes, args.get(i), bare)
@@ -1812,7 +1665,29 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
             shadow tys: Vec<str> = spawn Vec<str> {}
             shadow paths: Vec<str> = spawn Vec<str> {}
             lys_ffi_leaves(ctx, bare, 0, "", offsets, tys, paths, 0)
-            if layout.size > 16 {
+            if ctx.arch == 1 && lys_ffi_is_hfa(tys) == 1 {
+                // One v register per member.
+                shadow li: int = 0
+                while li < tys.len() {
+                    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(base_slot))
+                    lys_ffi_load_leaf(ctx, bare, paths.get(li), tys.get(li))
+                    lys_movsd_store_rsp(ctx, 0, piece_slot.get(first_piece + li))
+                    li += 1
+                }
+            } elif layout.size > 16 && ctx.arch == 1 {
+                // By reference: marshal into a frame copy
+                // and pass its address.
+                atom buf_slot: int = lys_new_slot(ctx)
+                shadow extra: int = (layout.size + 7) / 8 - 1
+                shadow e: int = 0
+                while e < extra {
+                    lys_new_slot(ctx)
+                    e += 1
+                }
+                lys_ffi_marshal(ctx, bare, base_slot, lys_slot_disp(buf_slot), offsets, tys, paths)
+                lys_lea_rbp(ctx, LYS_RAX, lys_slot_disp(buf_slot))
+                lys_store_rsp(ctx, LYS_RAX, piece_slot.get(first_piece))
+            } elif layout.size > 16 {
                 // MEMORY: leaves into the stack pieces.
                 shadow li: int = 0
                 while li < offsets.len() {
@@ -1826,8 +1701,7 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
                 shadow eightbytes: int = (layout.size + 7) / 8
                 shadow e: int = 0
                 while e < eightbytes {
-                    lys_e(ctx, 49)
-                    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+                    lys_zero_reg(ctx, LYS_RAX)
                     lys_store_rsp(ctx, LYS_RAX, piece_slot.get(first_piece + e))
                     shadow li: int = 0
                     while li < offsets.len() {
@@ -1866,7 +1740,7 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
     }
     p = 0
     while p < piece_kind.len() {
-        if piece_kind.get(p) == 0 {
+        if piece_kind.get(p) == 0 || piece_kind.get(p) == 3 {
             lys_load_rsp(ctx, piece_reg.get(p), piece_slot.get(p))
         } else { if piece_kind.get(p) == 1 {
             lys_movsd_load_rsp(ctx, piece_reg.get(p), piece_slot.get(p))
@@ -1875,7 +1749,7 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
     }
     // al = number of vector registers, for variadic libc
     // calls (printf/fprintf); harmless for fixed calls.
-    lys_mov_imm32(ctx, LYS_RAX, float_count)
+    lys_variadic_al(ctx, float_count)
     if is_extern == 1 {
         lys_call_extern(ctx, lys_extern_symbol(name))
     } else {
@@ -1897,23 +1771,37 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
             shadow tys: Vec<str> = spawn Vec<str> {}
             shadow paths: Vec<str> = spawn Vec<str> {}
             lys_ffi_leaves(ctx, ret_ty, 0, "", offsets, tys, paths, 0)
-            shadow eightbytes: int = (layout.size + 7) / 8
-            shadow e: int = 0
-            while e < eightbytes {
-                atom word_slot: int = lys_new_slot(ctx)
-                ret_words.push(word_slot)
-                if lys_ffi_eightbyte_class(offsets, tys, e) == 1 {
-                    // movq rax, xmm{e}
-                    lys_e(ctx, 102)
-                    lys_e(ctx, 72)
-                    lys_e(ctx, 15)
-                    lys_e(ctx, 126)
-                    lys_modrm(ctx, 3, e, LYS_RAX)
-                } elif e == 1 {
-                    lys_mov_rr(ctx, LYS_RAX, LYS_RDX)
+            if ctx.arch == 1 && lys_ffi_is_hfa(tys) == 1 {
+                // One word per member, from v0.. in order.
+                shadow e: int = 0
+                while e < tys.len() {
+                    atom word_slot: int = lys_new_slot(ctx)
+                    ret_words.push(word_slot)
+                    lys_movq_reg_xmm(ctx, LYS_RAX, e)
+                    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(word_slot))
+                    e += 1
                 }
-                lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(word_slot))
-                e += 1
+            } else {
+                shadow eightbytes: int = (layout.size + 7) / 8
+                shadow e: int = 0
+                while e < eightbytes {
+                    atom word_slot: int = lys_new_slot(ctx)
+                    ret_words.push(word_slot)
+                    if lys_ffi_eightbyte_class(offsets, tys, e) == 1 {
+                        // movq rax, xmm{e}
+                        lys_movq_reg_xmm(ctx, LYS_RAX, e)
+                    } elif e == 1 {
+                        // Second eightbyte: rdx on System V,
+                        // x1 on AAPCS64 (rsi's mapping).
+                        if ctx.arch == 1 {
+                            lys_mov_rr(ctx, LYS_RAX, LYS_RSI)
+                        } else {
+                            lys_mov_rr(ctx, LYS_RAX, LYS_RDX)
+                        }
+                    }
+                    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(word_slot))
+                    e += 1
+                }
             }
         }
     }
@@ -1938,9 +1826,7 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
             lys_ffi_leaves(ctx, bare, 0, "", offsets, tys, paths, 0)
             lys_ffi_unmarshal(ctx, bare, back_base.get(b), lys_slot_disp(back_buf.get(b)), offsets, tys, paths)
         } else {
-            lys_e(ctx, 72)
-            lys_e(ctx, 141)
-            lys_rbp_operand(ctx, LYS_RCX, lys_slot_disp(back_buf.get(b)))
+            lys_lea_rbp(ctx, LYS_RCX, lys_slot_disp(back_buf.get(b)))
             lys_ffi_load_typed(ctx, LYS_RCX, 0, bare)
             lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(back_addr.get(b)))
             lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
@@ -1956,9 +1842,7 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
     }
     if is_extern == 1 && ret_ty == "bool" {
         // A C _Bool return only defines al.
-        lys_e(ctx, 15)
-        lys_e(ctx, 182)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_extend_rax(ctx, "u8")
     }
     if is_extern == 1 && ret_ty == "str" {
         lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
@@ -1981,15 +1865,14 @@ pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name:
             shadow li: int = 0
             while li < offsets.len() {
                 atom start: int = offsets.get(li)
-                atom e: int = start / 8
+                shadow e: int = start / 8
+                if ctx.arch == 1 && lys_ffi_is_hfa(tys) == 1 { e = li }
                 lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(ret_words.get(e)))
-                shadow shift: int = (start - e * 8) * 8
+                shadow shift: int = (start - (start / 8) * 8) * 8
+                if ctx.arch == 1 && lys_ffi_is_hfa(tys) == 1 { shift = 0 }
                 if shift > 0 {
                     // shr rax, shift
-                    lys_e(ctx, 72)
-                    lys_e(ctx, 193)
-                    lys_modrm(ctx, 3, 5, LYS_RAX)
-                    lys_e(ctx, shift)
+                    lys_shr_reg_imm(ctx, LYS_RAX, shift)
                 }
                 lys_normalize_rax(ctx, tys.get(li))
                 if tys.get(li) == "float" || tys.get(li) == "f32" {
@@ -2037,10 +1920,7 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         if bits.ty == "f32" {
             lys_mov32(ctx, LYS_RAX, bits.hi)
             // movd xmm0, eax
-            lys_e(ctx, 102)
-            lys_e(ctx, 15)
-            lys_e(ctx, 110)
-            lys_modrm(ctx, 3, 0, LYS_RAX)
+            lys_movd_xmm0_eax(ctx)
             return "f32"
         }
         lys_movsd_load_section(ctx, 0, ".rodata", lys_pool_float(ctx, bits.hi, bits.lo))
@@ -2050,8 +1930,7 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         if node.text == "true" {
             lys_mov_imm32(ctx, LYS_RAX, 1)
         } else {
-            lys_e(ctx, 49)
-            lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+            lys_zero_reg(ctx, LYS_RAX)
         }
         return "bool"
     }
@@ -2122,22 +2001,16 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
                 lys_movq_rax_xmm0(ctx)
                 // btc rax, sign bit: flip it (also turns
                 // 0.0 into -0.0, as stage 0 prints).
-                lys_e(ctx, 72)
-                lys_e(ctx, 15)
-                lys_e(ctx, 186)
-                lys_modrm(ctx, 3, 7, LYS_RAX)
                 if operand_ty == "f32" {
-                    lys_e(ctx, 31)
+                    lys_btc_rax(ctx, 31)
                 } else {
-                    lys_e(ctx, 63)
+                    lys_btc_rax(ctx, 63)
                 }
                 lys_movq_xmm0_rax(ctx)
                 return operand_ty
             }
             if lys_is_int_like(operand_ty) {
-                lys_e(ctx, 72)
-                lys_e(ctx, 247)
-                lys_modrm(ctx, 3, 3, LYS_RAX)
+                lys_neg_rax(ctx)
                 shadow result_ty: str = operand_ty
                 if result_ty == "bool" || result_ty == "char" { result_ty = "int" }
                 lys_normalize_rax(ctx, result_ty)
@@ -2148,9 +2021,7 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         }
         if node.text == "~" {
             if lys_is_int_like(operand_ty) {
-                lys_e(ctx, 72)
-                lys_e(ctx, 247)
-                lys_modrm(ctx, 3, 2, LYS_RAX)
+                lys_not_rax(ctx)
                 shadow result_ty: str = operand_ty
                 if result_ty == "bool" || result_ty == "char" { result_ty = "int" }
                 lys_normalize_rax(ctx, result_ty)
@@ -2189,8 +2060,7 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
             lys_jmp(ctx, end_label)
             lys_bind_label(ctx, short_label)
             if op == "&&" {
-                lys_e(ctx, 49)
-                lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+                lys_zero_reg(ctx, LYS_RAX)
             } else {
                 lys_mov_imm32(ctx, LYS_RAX, 1)
             }
@@ -2326,9 +2196,7 @@ pulse lys_place_addr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str
                 return ctx.loc_ty.get(local)
             }
             // lea rax, [rbp+disp]
-            lys_e(ctx, 72)
-            lys_e(ctx, 141)
-            lys_rbp_operand(ctx, LYS_RAX, lys_slot_disp(ctx.loc_slot.get(local)))
+            lys_lea_rbp(ctx, LYS_RAX, lys_slot_disp(ctx.loc_slot.get(local)))
             return ctx.loc_ty.get(local)
         }
         atom gidx: int = lys_global_index(ctx, node.text)
@@ -2485,11 +2353,7 @@ pulse lys_emit_assign_index(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int)
     if ctx.error != "" { return 0 }
     if common == "float" || common == "f32" {
         lys_pop_into(ctx, LYS_RAX)
-        lys_e(ctx, 102)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 110)
-        lys_modrm(ctx, 3, 1, LYS_RAX)
+        lys_movq_xmm_reg(ctx, 1, LYS_RAX)
     } else { if common == "str" {
         lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
         lys_pop_into(ctx, LYS_RSI)
@@ -2616,11 +2480,7 @@ pulse lys_emit_assign(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> in
         if ctx.error != "" { return 0 }
         if common == "float" || common == "f32" {
             lys_pop_into(ctx, LYS_RAX)
-            lys_e(ctx, 102)
-            lys_e(ctx, 72)
-            lys_e(ctx, 15)
-            lys_e(ctx, 110)
-            lys_modrm(ctx, 3, 1, LYS_RAX)
+            lys_movq_xmm_reg(ctx, 1, LYS_RAX)
         } else { if common == "str" {
             lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
             lys_pop_into(ctx, LYS_RSI)
@@ -2715,11 +2575,7 @@ pulse lys_emit_assign(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> in
     if ctx.error != "" { return 0 }
     if common == "float" || common == "f32" {
         lys_pop_into(ctx, LYS_RAX)
-        lys_e(ctx, 102)
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 110)
-        lys_modrm(ctx, 3, 1, LYS_RAX)
+        lys_movq_xmm_reg(ctx, 1, LYS_RAX)
     } else { if common == "str" {
         lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
         lys_pop_into(ctx, LYS_RSI)
@@ -2755,16 +2611,14 @@ pulse lys_emit_beam(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, expr_idx: int) ->
     if ty == "u64" {
         lys_mov_rr(ctx, LYS_RSI, LYS_RAX)
         lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "%llu\n"))
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_variadic_al(ctx, 0)
         lys_call_libc(ctx, "printf")
         return 0
     }
     if lys_is_int_like(ty) && ty != "bool" && ty != "char" {
         lys_mov_rr(ctx, LYS_RSI, LYS_RAX)
         lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "%lld\n"))
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_variadic_al(ctx, 0)
         lys_call_libc(ctx, "printf")
         return 0
     }
@@ -2773,7 +2627,7 @@ pulse lys_emit_beam(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, expr_idx: int) ->
             lys_convert(ctx, "f32", "float")
         }
         lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "%g\n"))
-        lys_mov_imm32(ctx, LYS_RAX, 1)
+        lys_variadic_al(ctx, 1)
         lys_call_libc(ctx, "printf")
         return 0
     }
@@ -2782,10 +2636,7 @@ pulse lys_emit_beam(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, expr_idx: int) ->
         lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "false"))
         lys_lea_section(ctx, LYS_RCX, ".rodata", lys_pool_text(ctx, "true"))
         // cmovne rdi, rcx
-        lys_e(ctx, 72)
-        lys_e(ctx, 15)
-        lys_e(ctx, 69)
-        lys_modrm(ctx, 3, LYS_RDI, LYS_RCX)
+        lys_cmovne(ctx, LYS_RDI, LYS_RCX)
         lys_call_libc(ctx, "puts")
         return 0
     }
