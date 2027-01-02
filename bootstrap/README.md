@@ -10,7 +10,7 @@ pipeline, query system and planned phases.
 
 ## Modules
 
-29 modules today: span, errors, data_structures (interner,
+31 modules today: span, errors, data_structures (interner,
 fingerprint), lexer, ast, parse, resolve, hir, ast_lowering,
 middle (structured types, declaration registry), infer
 (unification, generic instantiation), trait_selection
@@ -18,10 +18,10 @@ middle (structured types, declaration registry), infer
 hir_typeck, borrowck (ownership),
 lint, mir, mir_build, mir_dataflow, const_eval, query_system
 (dep graph, query cache), incremental, monomorphize (demand-driven generic
-specialization), codegen_xil, metadata, target, abi,
+specialization), codegen_xil, codegen_llvm (LLVM IR text),
+codegen_lysogen (x86_64 ELF object), metadata, target, abi,
 session, interface, driver. Each maps to its rustc analogue;
-later phases (expand,
-codegen_llvm/lysogen) are added only with real implementations.
+later phases (expand) are added only with real implementations.
 [INFERENCE.md](INFERENCE.md) is the design record for the
 inference phase.
 
@@ -112,6 +112,15 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/numeric_bigint.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/numeric_decimal.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/numeric_simd.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/types.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/expr.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/emit.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/bytes.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/literal.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/x86.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/elf.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/emit.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/expr.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
