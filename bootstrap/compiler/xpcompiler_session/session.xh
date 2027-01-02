@@ -21,6 +21,9 @@ forge Session {
     check_only: bool = true
     quiet: bool = false
     zone_mode: str = "warn"
+    fmt_check: bool = false
+    out_dir: str = ""
+    dry_run: bool = false
 }
 
 pulse session_from_args(args: ref Vec<str>) -> Session {
@@ -28,7 +31,15 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
     shadow i: int = 1
     while i < args.len() {
         atom arg: str = args.get(i)
-        if arg == "build" && session.inputs.len() == 0 && session.command == "check" {
+        if (arg == "fmt" || arg == "doc" || arg == "split") && session.inputs.len() == 0 && session.command == "check" {
+            session.command = arg
+        } else { if str_starts_with(arg, "--out=") {
+            session.out_dir = arg.slice(6, arg.len())
+        } else { if arg == "--dry-run" {
+            session.dry_run = true
+        } else { if arg == "--check" && session.command == "fmt" {
+            session.fmt_check = true
+        } else { if arg == "build" && session.inputs.len() == 0 && session.command == "check" {
             session.command = "build"
             session.emit_xil = true
             session.check_only = false
@@ -80,7 +91,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else {
             if session.input == "" { session.input = arg }
             session.inputs.push(arg)
-        } } } } } } } } } } } } } } } } } }
+        } } } } } } } } } } } } } } } } } } } } } }
         i += 1
     }
     return session
