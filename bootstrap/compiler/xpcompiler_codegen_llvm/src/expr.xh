@@ -46,6 +46,29 @@ pulse llvm_sig_params(ctx: ref LlvmCtx, index: int) -> Vec<str> {
     return str_split(ctx.sig_params.get(index), "\n")
 }
 
+// The common type of a binary operation's operands, stage
+// 0's flexible-literal rule read off the operand types: a
+// sized/f32 operand wins over the unsuffixed int/float a
+// literal reports, equal sized types stay themselves.
+pulse llvm_binary_common(left: str, right: str) -> str {
+    if left == right { return left }
+    if left == "f32" || right == "f32" { return "f32" }
+    if left == "float" || right == "float" { return "float" }
+    if llvm_is_int_like(left) && llvm_is_int_like(right) {
+        if left == "int" || left == "bool" || left == "char" { return right }
+        if right == "int" || right == "bool" || right == "char" { return left }
+        return left
+    }
+    return "int"
+}
+
+// The type text a cast target node names (an ident whose
+// text is the whole type, *mut void included).
+pulse llvm_cast_target_text(nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 || idx >= nodes.len() { return "" }
+    return nodes.get(idx).text
+}
+
 // The type an expression will have, without emitting it:
 // global registration reads initialiser types this way, and
 // error messages name receiver types through it. An
@@ -69,8 +92,12 @@ pulse llvm_assoc_name(nodes: ref Vec<Node>, idx: int) -> str {
 pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
     if idx < 0 || idx >= nodes.len() { return "int" }
     atom node = nodes.get(idx)
-    if node.kind == ND_INT { return "int" }
-    if node.kind == ND_FLOAT { return "float" }
+    if node.kind == ND_INT {
+        shadow ty: str = llvm_int_literal_type(node.text)
+        if ty != "" { return ty }
+        return "int"
+    }
+    if node.kind == ND_FLOAT { return llvm_float_literal_type(node.text) }
     if node.kind == ND_STR { return "str" }
     if node.kind == ND_BOOL { return "bool" }
     if node.kind == ND_CHAR { return "char" }
@@ -92,11 +119,18 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
         atom left: str = llvm_expr_type(ctx, nodes, node.a)
         atom right: str = llvm_expr_type(ctx, nodes, node.b)
         if left == "str" || right == "str" { return "str" }
-        if left == "float" || right == "float" { return "float" }
-        return "int"
+        return llvm_binary_common(left, right)
     }
     if node.kind == ND_UNARY {
         if node.text == "!" { return "bool" }
+        if node.text == "*" {
+            atom pointee: str = llvm_ptr_pointee(llvm_expr_type(ctx, nodes, node.a))
+            if pointee != "" { return pointee }
+            return "int"
+        }
+        if node.text == "&" {
+            return f"*mut {llvm_expr_type(ctx, nodes, node.a)}"
+        }
         if node.text == "?" {
             atom ok_ty: str = llvm_try_ok_type(ctx, llvm_expr_type(ctx, nodes, node.a))
             if ok_ty != "" { return ok_ty }
@@ -116,10 +150,11 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
             if callee.text == "cast" {
                 shadow target: int = node.b
                 if target >= 0 { target = nodes.get(target).c }
-                if target >= 0 && nodes.get(target).kind == ND_IDENT {
-                    atom canon: str = llvm_canon_type(nodes.get(target).text)
+                if target >= 0 {
+                    atom target_text: str = llvm_cast_target_text(nodes, target)
+                    atom canon: str = llvm_canon_type(target_text)
                     if canon != "" { return canon }
-                    return nodes.get(target).text
+                    return target_text
                 }
                 return "int"
             }
@@ -139,8 +174,13 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
             atom recv_ty: str = llvm_expr_type(ctx, nodes, callee.a)
             atom method_ty: str = llvm_container_method_type(recv_ty, callee.text)
             if method_ty != "" { return method_ty }
-            if callee.text == "len" || callee.text == "size" {
-                return "int"
+            if recv_ty == "str" {
+                if callee.text == "len" || callee.text == "size" || callee.text == "char_len_at" {
+                    return "int"
+                }
+                if callee.text == "byte_at" { return "u8" }
+                if callee.text == "char_at" { return "char" }
+                if callee.text == "slice" { return "str" }
             }
         }
         return "int"
@@ -182,59 +222,140 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
     return ast_kind_name(node.kind)
 }
 
-// Convert a value to a canonical target type with stage 0's
-// scalar conversion rules. str and void convert to nothing
-// but themselves; anything else is a loud error.
+// Convert a value to a canonical target type with stage
+// 0's scalar conversion rules: integer widths trunc/zext/
+// sext by the source sign, int <-> float through sitofp/
+// uitofp and the saturating f2i helpers (NaN is 0, an
+// out-of-range float saturates at the target width, as
+// stage 0's cast does), char through the scalar check,
+// raw pointers through ptrtoint/inttoptr. str and void
+// convert to nothing but themselves; anything else is a
+// loud error.
 pulse llvm_coerce(ctx: mut_ref LlvmCtx, value: LlvmVal, target: str) -> LlvmVal {
     if ctx.error != "" { return value }
     if value.ty == target { return value }
+    if llvm_is_ptr_type(target) {
+        if llvm_is_ptr_type(value.ty) || value.ty == "str" {
+            return llvm_val(target, value.reg)
+        }
+        if llvm_is_int_like(value.ty) {
+            atom wide: LlvmVal = llvm_coerce(ctx, value, "u64")
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = inttoptr i64 {wide.reg} to ptr")
+            return llvm_val(target, reg)
+        }
+        llvm_fail(ctx, f"conversion from {value.ty} to {target}")
+        return llvm_val(target, "null")
+    }
+    if llvm_is_ptr_type(value.ty) {
+        if target == "str" { return llvm_val("str", value.reg) }
+        if llvm_is_int_like(target) && target != "bool" && target != "char" {
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = ptrtoint ptr {value.reg} to i64")
+            return llvm_coerce(ctx, llvm_val("u64", reg), target)
+        }
+        if target == "bool" {
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = icmp ne ptr {value.reg}, null")
+            return llvm_val("bool", reg)
+        }
+        llvm_fail(ctx, f"conversion from {value.ty} to {target}")
+        return llvm_val(target, llvm_default_reg(target))
+    }
     if !llvm_is_numeric(value.ty) || !llvm_is_numeric(target) {
         llvm_fail(ctx, f"conversion from {value.ty} to {target}")
         return llvm_val(target, llvm_default_reg(target))
     }
-    shadow reg: str = ""
-    if target == "int" {
-        reg = llvm_new_tmp(ctx)
-        if value.ty == "float" {
-            llvm_insn(ctx, f"{reg} = call i64 @xp_llvm_f2i(double {value.reg})")
-        } elif value.ty == "bool" {
-            llvm_insn(ctx, f"{reg} = zext i1 {value.reg} to i64")
-        } else {
-            llvm_insn(ctx, f"{reg} = zext i32 {value.reg} to i64")
-        }
-        return llvm_val("int", reg)
-    }
-    if target == "float" {
-        reg = llvm_new_tmp(ctx)
-        if value.ty == "int" {
-            llvm_insn(ctx, f"{reg} = sitofp i64 {value.reg} to double")
-        } elif value.ty == "bool" {
-            atom wide: str = llvm_new_tmp(ctx)
-            llvm_insn(ctx, f"{wide} = zext i1 {value.reg} to i64")
-            llvm_insn(ctx, f"{reg} = sitofp i64 {wide} to double")
-        } else {
-            llvm_insn(ctx, f"{reg} = uitofp i32 {value.reg} to double")
-        }
-        return llvm_val("float", reg)
+    if target == "char" {
+        atom as_int: LlvmVal = llvm_coerce(ctx, value, "int")
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = call i32 @xp_llvm_to_char(i64 {as_int.reg})")
+        return llvm_val("char", reg)
     }
     if target == "bool" {
-        reg = llvm_new_tmp(ctx)
-        if value.ty == "float" {
-            llvm_insn(ctx, f"{reg} = fcmp une double {value.reg}, 0.000000e+00")
-        } elif value.ty == "int" {
-            llvm_insn(ctx, f"{reg} = icmp ne i64 {value.reg}, 0")
+        atom reg: str = llvm_new_tmp(ctx)
+        if llvm_is_float_like(value.ty) {
+            llvm_insn(ctx, f"{reg} = fcmp une {llvm_ir_type(value.ty)} {value.reg}, 0.000000e+00")
         } else {
-            llvm_insn(ctx, f"{reg} = icmp ne i32 {value.reg}, 0")
+            llvm_insn(ctx, f"{reg} = icmp ne {llvm_ir_type(value.ty)} {value.reg}, 0")
         }
         return llvm_val("bool", reg)
     }
-    // target == "char": a value that is not a Unicode
-    // scalar becomes U+FFFD, never a truncation (stage 0's
-    // cast rule, applied to implicit conversion too).
-    atom as_int: LlvmVal = llvm_coerce(ctx, value, "int")
-    reg = llvm_new_tmp(ctx)
-    llvm_insn(ctx, f"{reg} = call i32 @xp_llvm_to_char(i64 {as_int.reg})")
-    return llvm_val("char", reg)
+    if llvm_is_float_like(target) {
+        shadow reg: str = llvm_new_tmp(ctx)
+        if llvm_is_float_like(value.ty) {
+            if target == "float" {
+                llvm_insn(ctx, f"{reg} = fpext float {value.reg} to double")
+            } else {
+                llvm_insn(ctx, f"{reg} = fptrunc double {value.reg} to float")
+            }
+        } elif llvm_is_unsigned(value.ty) {
+            llvm_insn(ctx, f"{reg} = uitofp {llvm_ir_type(value.ty)} {value.reg} to {llvm_ir_type(target)}")
+        } else {
+            llvm_insn(ctx, f"{reg} = sitofp {llvm_ir_type(value.ty)} {value.reg} to {llvm_ir_type(target)}")
+        }
+        return llvm_val(target, reg)
+    }
+    // Integer target.
+    if llvm_is_float_like(value.ty) {
+        atom as_double: LlvmVal = llvm_coerce(ctx, value, "float")
+        if target == "int" {
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = call i64 @xp_llvm_f2i(double {as_double.reg})")
+            return llvm_val("int", reg)
+        }
+        if target == "u64" {
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = call i64 @xp_llvm_f2u64(double {as_double.reg})")
+            return llvm_val("u64", reg)
+        }
+        // Saturate at the target width, then convert:
+        // clamp in double (exact bounds at these widths),
+        // NaN to 0.
+        shadow lo: str = "0.000000e+00"
+        shadow hi: str = "0.000000e+00"
+        if target == "i8" { lo = "-1.280000e+02" hi = "1.270000e+02" }
+        if target == "u8" { hi = "2.550000e+02" }
+        if target == "i16" { lo = "-3.276800e+04" hi = "3.276700e+04" }
+        if target == "u16" { hi = "6.553500e+04" }
+        if target == "i32" { lo = "-2.147483648e+09" hi = "2.147483647e+09" }
+        if target == "u32" { hi = "4.294967295e+09" }
+        atom nan: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{nan} = fcmp uno double {as_double.reg}, {as_double.reg}")
+        atom below: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{below} = fcmp ole double {as_double.reg}, {lo}")
+        atom above: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{above} = fcmp oge double {as_double.reg}, {hi}")
+        atom clamped1: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{clamped1} = select i1 {below}, double {lo}, double {as_double.reg}")
+        atom clamped2: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{clamped2} = select i1 {above}, double {hi}, double {clamped1}")
+        atom clamped: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{clamped} = select i1 {nan}, double 0.000000e+00, double {clamped2}")
+        atom wide: str = llvm_new_tmp(ctx)
+        if llvm_is_unsigned(target) {
+            llvm_insn(ctx, f"{wide} = fptoui double {clamped} to i64")
+        } else {
+            llvm_insn(ctx, f"{wide} = fptosi double {clamped} to i64")
+        }
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = trunc i64 {wide} to {llvm_ir_type(target)}")
+        return llvm_val(target, reg)
+    }
+    atom from_width: int = llvm_int_width(value.ty)
+    atom to_width: int = llvm_int_width(target)
+    if from_width == to_width {
+        return llvm_val(target, value.reg)
+    }
+    atom reg: str = llvm_new_tmp(ctx)
+    if to_width < from_width {
+        llvm_insn(ctx, f"{reg} = trunc {llvm_ir_type(value.ty)} {value.reg} to {llvm_ir_type(target)}")
+    } elif llvm_is_unsigned(value.ty) {
+        llvm_insn(ctx, f"{reg} = zext {llvm_ir_type(value.ty)} {value.reg} to {llvm_ir_type(target)}")
+    } else {
+        llvm_insn(ctx, f"{reg} = sext {llvm_ir_type(value.ty)} {value.reg} to {llvm_ir_type(target)}")
+    }
+    return llvm_val(target, reg)
 }
 
 // Load a bound name: innermost local first, then a global.
@@ -286,12 +407,18 @@ pulse llvm_place_type(ctx: ref LlvmCtx, name: str) -> str {
 pulse llvm_value_to_str(ctx: mut_ref LlvmCtx, value: LlvmVal) -> str {
     if value.ty == "str" { return value.reg }
     atom reg: str = llvm_new_tmp(ctx)
-    if value.ty == "int" {
-        llvm_insn(ctx, f"{reg} = call ptr @xp_llvm_int_to_str(i64 {value.reg})")
+    if llvm_is_int_like(value.ty) && value.ty != "bool" && value.ty != "char" {
+        if value.ty == "u64" {
+            llvm_insn(ctx, f"{reg} = call ptr @xp_llvm_uint_to_str(i64 {value.reg})")
+            return reg
+        }
+        atom wide: LlvmVal = llvm_coerce(ctx, value, "int")
+        llvm_insn(ctx, f"{reg} = call ptr @xp_llvm_int_to_str(i64 {wide.reg})")
         return reg
     }
-    if value.ty == "float" {
-        llvm_insn(ctx, f"{reg} = call ptr @xp_llvm_float_to_str(double {value.reg})")
+    if llvm_is_float_like(value.ty) {
+        atom wide: LlvmVal = llvm_coerce(ctx, value, "float")
+        llvm_insn(ctx, f"{reg} = call ptr @xp_llvm_float_to_str(double {wide.reg})")
         return reg
     }
     if value.ty == "bool" {
@@ -403,8 +530,10 @@ pulse llvm_concat(ctx: mut_ref LlvmCtx, left: str, right: str) -> str {
 // Integer division/modulo with stage 0's panic contract
 // and wrapping INT_MIN / -1.
 pulse llvm_int_divmod(ctx: mut_ref LlvmCtx, op: str, lhs: LlvmVal, rhs: LlvmVal) -> LlvmVal {
+    atom ty: str = lhs.ty
+    atom ir: str = llvm_ir_type(ty)
     atom is_zero: str = llvm_new_tmp(ctx)
-    llvm_insn(ctx, f"{is_zero} = icmp eq i64 {rhs.reg}, 0")
+    llvm_insn(ctx, f"{is_zero} = icmp eq {ir} {rhs.reg}, 0")
     atom panic_label: str = llvm_new_label(ctx)
     atom ok_label: str = llvm_new_label(ctx)
     llvm_branch(ctx, f"br i1 {is_zero}, label %{panic_label}, label %{ok_label}")
@@ -413,25 +542,39 @@ pulse llvm_int_divmod(ctx: mut_ref LlvmCtx, op: str, lhs: LlvmVal, rhs: LlvmVal)
     llvm_insn(ctx, f"call void @xp_llvm_panic(ptr {message})")
     llvm_branch(ctx, "unreachable")
     llvm_emit_label(ctx, ok_label)
+    if llvm_is_unsigned(ty) {
+        atom reg: str = llvm_new_tmp(ctx)
+        if op == "/" {
+            llvm_insn(ctx, f"{reg} = udiv {ir} {lhs.reg}, {rhs.reg}")
+        } else {
+            llvm_insn(ctx, f"{reg} = urem {ir} {lhs.reg}, {rhs.reg}")
+        }
+        return llvm_val(ty, reg)
+    }
+    // INT_MIN / -1 wraps instead of trapping.
+    shadow min_text: str = "-9223372036854775808"
+    if ty == "i32" { min_text = "-2147483648" }
+    if ty == "i16" { min_text = "-32768" }
+    if ty == "i8" { min_text = "-128" }
     atom ovf_lhs: str = llvm_new_tmp(ctx)
-    llvm_insn(ctx, f"{ovf_lhs} = icmp eq i64 {lhs.reg}, -9223372036854775808")
+    llvm_insn(ctx, f"{ovf_lhs} = icmp eq {ir} {lhs.reg}, {min_text}")
     atom ovf_rhs: str = llvm_new_tmp(ctx)
-    llvm_insn(ctx, f"{ovf_rhs} = icmp eq i64 {rhs.reg}, -1")
+    llvm_insn(ctx, f"{ovf_rhs} = icmp eq {ir} {rhs.reg}, -1")
     atom ovf: str = llvm_new_tmp(ctx)
     llvm_insn(ctx, f"{ovf} = and i1 {ovf_lhs}, {ovf_rhs}")
     atom safe: str = llvm_new_tmp(ctx)
-    llvm_insn(ctx, f"{safe} = select i1 {ovf}, i64 1, i64 {rhs.reg}")
+    llvm_insn(ctx, f"{safe} = select i1 {ovf}, {ir} 1, {ir} {rhs.reg}")
     atom raw: str = llvm_new_tmp(ctx)
     if op == "/" {
-        llvm_insn(ctx, f"{raw} = sdiv i64 {lhs.reg}, {safe}")
+        llvm_insn(ctx, f"{raw} = sdiv {ir} {lhs.reg}, {safe}")
         atom reg: str = llvm_new_tmp(ctx)
-        llvm_insn(ctx, f"{reg} = select i1 {ovf}, i64 -9223372036854775808, i64 {raw}")
-        return llvm_val("int", reg)
+        llvm_insn(ctx, f"{reg} = select i1 {ovf}, {ir} {min_text}, {ir} {raw}")
+        return llvm_val(ty, reg)
     }
-    llvm_insn(ctx, f"{raw} = srem i64 {lhs.reg}, {safe}")
+    llvm_insn(ctx, f"{raw} = srem {ir} {lhs.reg}, {safe}")
     atom reg: str = llvm_new_tmp(ctx)
-    llvm_insn(ctx, f"{reg} = select i1 {ovf}, i64 0, i64 {raw}")
-    return llvm_val("int", reg)
+    llvm_insn(ctx, f"{reg} = select i1 {ovf}, {ir} 0, {ir} {raw}")
+    return llvm_val(ty, reg)
 }
 
 // A binary operation on two already-emitted values (the
@@ -459,7 +602,7 @@ pulse llvm_binary_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lh
         }
         if compare == 1 {
             atom cmp: str = llvm_new_tmp(ctx)
-            llvm_insn(ctx, f"{cmp} = call i32 @strcmp(ptr {lhs.reg}, ptr {rhs.reg})")
+            llvm_insn(ctx, f"{cmp} = call i32 @xp_llvm_str_cmp(ptr {lhs.reg}, ptr {rhs.reg})")
             shadow pred: str = "eq"
             if op == "!=" { pred = "ne" }
             if op == "<" { pred = "slt" }
@@ -473,17 +616,34 @@ pulse llvm_binary_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lh
         llvm_fail(ctx, f"operator {op} on str")
         return lhs
     }
+    if llvm_is_ptr_type(lhs.ty) || llvm_is_ptr_type(rhs.ty) {
+        if compare == 1 && llvm_is_ptr_type(lhs.ty) && llvm_is_ptr_type(rhs.ty) {
+            shadow pred: str = "eq"
+            if op == "!=" { pred = "ne" }
+            if op == "<" { pred = "ult" }
+            if op == ">" { pred = "ugt" }
+            if op == "<=" { pred = "ule" }
+            if op == ">=" { pred = "uge" }
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = icmp {pred} ptr {lhs.reg}, {rhs.reg}")
+            return llvm_val("bool", reg)
+        }
+        llvm_fail(ctx, f"operator {op} on {lhs.ty} and {rhs.ty}")
+        return lhs
+    }
     if !llvm_is_numeric(lhs.ty) || !llvm_is_numeric(rhs.ty) {
         llvm_fail(ctx, f"operator {op} on {lhs.ty} and {rhs.ty}")
         return lhs
     }
-    if lhs.ty == "float" || rhs.ty == "float" {
+    if llvm_is_float_like(lhs.ty) || llvm_is_float_like(rhs.ty) {
         if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
-            llvm_fail(ctx, f"operator {op} on float")
+            llvm_fail(ctx, f"operator {op} on {lhs.ty}")
             return lhs
         }
-        atom left: LlvmVal = llvm_coerce(ctx, lhs, "float")
-        atom right: LlvmVal = llvm_coerce(ctx, rhs, "float")
+        shadow common: str = llvm_binary_common(lhs.ty, rhs.ty)
+        atom left: LlvmVal = llvm_coerce(ctx, lhs, common)
+        atom right: LlvmVal = llvm_coerce(ctx, rhs, common)
+        atom ir: str = llvm_ir_type(common)
         atom reg: str = llvm_new_tmp(ctx)
         if compare == 1 {
             shadow pred: str = "oeq"
@@ -492,7 +652,7 @@ pulse llvm_binary_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lh
             if op == ">" { pred = "ogt" }
             if op == "<=" { pred = "ole" }
             if op == ">=" { pred = "oge" }
-            llvm_insn(ctx, f"{reg} = fcmp {pred} double {left.reg}, {right.reg}")
+            llvm_insn(ctx, f"{reg} = fcmp {pred} {ir} {left.reg}, {right.reg}")
             return llvm_val("bool", reg)
         }
         shadow insn: str = "fadd"
@@ -500,8 +660,8 @@ pulse llvm_binary_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lh
         if op == "*" { insn = "fmul" }
         if op == "/" { insn = "fdiv" }
         if op == "%" { insn = "frem" }
-        llvm_insn(ctx, f"{reg} = {insn} double {left.reg}, {right.reg}")
-        return llvm_val("float", reg)
+        llvm_insn(ctx, f"{reg} = {insn} {ir} {left.reg}, {right.reg}")
+        return llvm_val(common, reg)
     }
     // Integer domain: bool promotes, char only compares
     // (stage 0 XP2055 rejects char arithmetic).
@@ -509,8 +669,16 @@ pulse llvm_binary_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lh
         llvm_fail(ctx, f"operator {op} on char")
         return lhs
     }
-    atom left: LlvmVal = llvm_coerce(ctx, lhs, "int")
-    atom right: LlvmVal = llvm_coerce(ctx, rhs, "int")
+    shadow common: str = llvm_binary_common(lhs.ty, rhs.ty)
+    if op == "<<" || op == ">>" {
+        // The result keeps the left type; the count masks
+        // to the width, as the hardware does.
+        common = lhs.ty
+        if common == "bool" || common == "char" { common = "int" }
+    }
+    atom left: LlvmVal = llvm_coerce(ctx, lhs, common)
+    atom right: LlvmVal = llvm_coerce(ctx, rhs, common)
+    atom ir: str = llvm_ir_type(common)
     if compare == 1 {
         shadow pred: str = "eq"
         if op == "!=" { pred = "ne" }
@@ -518,25 +686,31 @@ pulse llvm_binary_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lh
         if op == ">" { pred = "sgt" }
         if op == "<=" { pred = "sle" }
         if op == ">=" { pred = "sge" }
+        if llvm_is_unsigned(common) {
+            if op == "<" { pred = "ult" }
+            if op == ">" { pred = "ugt" }
+            if op == "<=" { pred = "ule" }
+            if op == ">=" { pred = "uge" }
+        }
         atom reg: str = llvm_new_tmp(ctx)
-        llvm_insn(ctx, f"{reg} = icmp {pred} i64 {left.reg}, {right.reg}")
+        llvm_insn(ctx, f"{reg} = icmp {pred} {ir} {left.reg}, {right.reg}")
         return llvm_val("bool", reg)
     }
     if op == "/" || op == "%" {
         return llvm_int_divmod(ctx, op, left, right)
     }
     if op == "<<" || op == ">>" {
-        // Mask the shift count, as the hardware does for a
-        // 64-bit shift; an unmasked count is poison in IR.
         atom count: str = llvm_new_tmp(ctx)
-        llvm_insn(ctx, f"{count} = and i64 {right.reg}, 63")
+        llvm_insn(ctx, f"{count} = and {ir} {right.reg}, {llvm_int_width(common) - 1}")
         atom reg: str = llvm_new_tmp(ctx)
         if op == "<<" {
-            llvm_insn(ctx, f"{reg} = shl i64 {left.reg}, {count}")
+            llvm_insn(ctx, f"{reg} = shl {ir} {left.reg}, {count}")
+        } elif llvm_is_unsigned(common) {
+            llvm_insn(ctx, f"{reg} = lshr {ir} {left.reg}, {count}")
         } else {
-            llvm_insn(ctx, f"{reg} = ashr i64 {left.reg}, {count}")
+            llvm_insn(ctx, f"{reg} = ashr {ir} {left.reg}, {count}")
         }
-        return llvm_val("int", reg)
+        return llvm_val(common, reg)
     }
     shadow insn: str = ""
     if op == "+" { insn = "add" }
@@ -550,8 +724,8 @@ pulse llvm_binary_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lh
         return lhs
     }
     atom reg: str = llvm_new_tmp(ctx)
-    llvm_insn(ctx, f"{reg} = {insn} i64 {left.reg}, {right.reg}")
-    return llvm_val("int", reg)
+    llvm_insn(ctx, f"{reg} = {insn} {ir} {left.reg}, {right.reg}")
+    return llvm_val(common, reg)
 }
 
 // && and || with short-circuit evaluation and a phi merge.
@@ -588,11 +762,34 @@ pulse llvm_unary(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVa
         return llvm_try_expr(ctx, nodes, idx)
     }
     if node.text == "&" {
-        llvm_fail(ctx, "address-of operator &")
-        return llvm_val("int", "0")
+        // Address of a place: a binding slot, a forge
+        // field slot, a Vec element word. The pointee is
+        // the place's type.
+        atom place: LlvmPlace = llvm_place(ctx, nodes, node.a)
+        if ctx.error != "" { return llvm_val("int", "0") }
+        if place.is_elem == 1 {
+            llvm_fail(ctx, "address of a container element")
+            return llvm_val("int", "0")
+        }
+        return llvm_val(f"*mut {place.ty}", place.slot)
     }
     atom operand: LlvmVal = llvm_expr(ctx, nodes, node.a)
     if ctx.error != "" { return operand }
+    if node.text == "*" {
+        atom pointee: str = llvm_ptr_pointee(operand.ty)
+        if pointee == "" || pointee == "void" {
+            llvm_fail(ctx, f"dereference of {operand.ty}")
+            return operand
+        }
+        atom canon: str = llvm_canon_type_ctx(ctx, pointee)
+        if canon == "" {
+            if ctx.error == "" {
+                llvm_fail(ctx, f"dereference of {operand.ty}")
+            }
+            return operand
+        }
+        return llvm_load_slot(ctx, operand.reg, canon)
+    }
     if node.text == "!" {
         atom value: LlvmVal = llvm_coerce(ctx, operand, "bool")
         atom reg: str = llvm_new_tmp(ctx)
@@ -604,25 +801,29 @@ pulse llvm_unary(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVa
             llvm_fail(ctx, f"operator - on {operand.ty}")
             return operand
         }
-        if operand.ty == "float" {
+        if llvm_is_float_like(operand.ty) {
             atom reg: str = llvm_new_tmp(ctx)
-            llvm_insn(ctx, f"{reg} = fneg double {operand.reg}")
-            return llvm_val("float", reg)
+            llvm_insn(ctx, f"{reg} = fneg {llvm_ir_type(operand.ty)} {operand.reg}")
+            return llvm_val(operand.ty, reg)
         }
-        atom value: LlvmVal = llvm_coerce(ctx, operand, "int")
+        shadow ty: str = operand.ty
+        if ty == "bool" { ty = "int" }
+        atom value: LlvmVal = llvm_coerce(ctx, operand, ty)
         atom reg: str = llvm_new_tmp(ctx)
-        llvm_insn(ctx, f"{reg} = sub i64 0, {value.reg}")
-        return llvm_val("int", reg)
+        llvm_insn(ctx, f"{reg} = sub {llvm_ir_type(ty)} 0, {value.reg}")
+        return llvm_val(ty, reg)
     }
     if node.text == "~" {
-        if operand.ty != "int" && operand.ty != "bool" {
+        if !llvm_is_int_like(operand.ty) || operand.ty == "char" {
             llvm_fail(ctx, f"operator ~ on {operand.ty}")
             return operand
         }
-        atom value: LlvmVal = llvm_coerce(ctx, operand, "int")
+        shadow ty: str = operand.ty
+        if ty == "bool" { ty = "int" }
+        atom value: LlvmVal = llvm_coerce(ctx, operand, ty)
         atom reg: str = llvm_new_tmp(ctx)
-        llvm_insn(ctx, f"{reg} = xor i64 {value.reg}, -1")
-        return llvm_val("int", reg)
+        llvm_insn(ctx, f"{reg} = xor {llvm_ir_type(ty)} {value.reg}, -1")
+        return llvm_val(ty, reg)
     }
     llvm_fail(ctx, f"unary operator {node.text}")
     return operand
@@ -640,14 +841,16 @@ pulse llvm_cast(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         args.push(arg)
         arg = nodes.get(arg).c
     }
-    if args.len() != 2 || nodes.get(args.get(1)).kind != ND_IDENT {
+    if args.len() != 2 {
         llvm_fail(ctx, "cast without a target type")
         return llvm_val("int", "0")
     }
-    atom target_text: str = nodes.get(args.get(1)).text
-    atom target: str = llvm_canon_type(target_text)
+    atom target_text: str = llvm_cast_target_text(nodes, args.get(1))
+    atom target: str = llvm_canon_type_ctx(ctx, target_text)
     if target == "" || target == "void" {
-        llvm_fail(ctx, f"cast to {target_text}")
+        if ctx.error == "" {
+            llvm_fail(ctx, f"cast to {target_text}")
+        }
         return llvm_val("int", "0")
     }
     atom value: LlvmVal = llvm_expr(ctx, nodes, args.get(0))
@@ -718,16 +921,50 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
             }
             return llvm_cont_method(ctx, nodes, idx, canon)
         }
-        if (callee.text == "len" || callee.text == "size") && recv_ty == "str" {
-            if node.b >= 0 {
-                llvm_fail(ctx, f"method call {callee.text} on str with arguments")
+        if recv_ty == "str" && (callee.text == "len" || callee.text == "size" || callee.text == "byte_at" || callee.text == "char_at" || callee.text == "char_len_at" || callee.text == "slice") {
+            shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+            shadow arg: int = node.b
+            while arg >= 0 {
+                arg_nodes.push(arg)
+                arg = nodes.get(arg).c
+            }
+            shadow want: int = 1
+            if callee.text == "len" || callee.text == "size" { want = 0 }
+            if callee.text == "slice" { want = 2 }
+            if arg_nodes.len() != want {
+                llvm_fail(ctx, f"method call {callee.text} on str with {arg_nodes.len()} arguments")
                 return llvm_val("int", "0")
             }
             atom recv: LlvmVal = llvm_expr(ctx, nodes, callee.a)
             if ctx.error != "" { return recv }
+            shadow joined: str = f"ptr {recv.reg}"
+            shadow i: int = 0
+            while i < arg_nodes.len() {
+                atom value: LlvmVal = llvm_expr_exp(ctx, nodes, arg_nodes.get(i), "int")
+                if ctx.error != "" { return value }
+                atom coerced: LlvmVal = llvm_coerce(ctx, value, "int")
+                joined = f"{joined}, i64 {coerced.reg}"
+                i += 1
+            }
             atom reg: str = llvm_new_tmp(ctx)
-            llvm_insn(ctx, f"{reg} = call i64 @strlen(ptr {recv.reg})")
-            return llvm_val("int", reg)
+            if want == 0 {
+                llvm_insn(ctx, f"{reg} = call i64 @xp_llvm_str_len(ptr {recv.reg})")
+                return llvm_val("int", reg)
+            }
+            if callee.text == "byte_at" {
+                llvm_insn(ctx, f"{reg} = call i8 @xp_llvm_str_byte_at({joined})")
+                return llvm_val("u8", reg)
+            }
+            if callee.text == "char_at" {
+                llvm_insn(ctx, f"{reg} = call i32 @xp_llvm_str_char_at({joined})")
+                return llvm_val("char", reg)
+            }
+            if callee.text == "char_len_at" {
+                llvm_insn(ctx, f"{reg} = call i64 @xp_llvm_str_char_len_at({joined})")
+                return llvm_val("int", reg)
+            }
+            llvm_insn(ctx, f"{reg} = call ptr @xp_llvm_str_slice({joined})")
+            return llvm_val("str", reg)
         }
         llvm_fail(ctx, f"method call {callee.text} on {recv_ty}")
         return llvm_val("int", "0")
@@ -744,6 +981,19 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
     atom sig: int = llvm_sig_index(ctx, name)
     if sig < 0 {
         if name == "cast" { return llvm_cast(ctx, nodes, idx) }
+        if name == "os_exit" {
+            shadow arg: int = node.b
+            if arg < 0 || nodes.get(arg).c >= 0 {
+                llvm_fail(ctx, "os_exit with other than one argument")
+                return llvm_val("int", "0")
+            }
+            atom code: LlvmVal = llvm_expr(ctx, nodes, arg)
+            if ctx.error != "" { return code }
+            atom coerced: LlvmVal = llvm_coerce(ctx, code, "i32")
+            llvm_insn(ctx, f"call void @exit(i32 {coerced.reg})")
+            llvm_branch(ctx, "unreachable")
+            return llvm_val("void", "")
+        }
         if name == "panic" {
             shadow arg: int = node.b
             if arg < 0 || nodes.get(arg).c >= 0 {
@@ -771,6 +1021,9 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
 // parameter defaults, each coerced to the declared
 // parameter type.
 pulse llvm_direct_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, name: str, sig: int) -> LlvmVal {
+    if ctx.sig_extern.get(sig) == 1 {
+        return llvm_extern_call(ctx, nodes, idx, name, sig)
+    }
     atom node = nodes.get(idx)
     // Arguments left to right, missing trailing ones from
     // their parameter defaults, each coerced to the
@@ -843,10 +1096,12 @@ pulse llvm_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
     }
     atom node = nodes.get(idx)
     if node.kind == ND_INT {
-        return llvm_val("int", llvm_int_literal(ctx, node.text))
+        shadow ty: str = llvm_int_literal_type(node.text)
+        if ty == "" { ty = "int" }
+        return llvm_val(ty, llvm_int_literal(ctx, node.text))
     }
     if node.kind == ND_FLOAT {
-        return llvm_val("float", llvm_float_literal(ctx, node.text))
+        return llvm_val(llvm_float_literal_type(node.text), llvm_float_literal(ctx, node.text))
     }
     if node.kind == ND_BOOL {
         return llvm_val("bool", node.text)
@@ -917,14 +1172,21 @@ pulse llvm_beam(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
     }
     atom value: LlvmVal = llvm_expr(ctx, nodes, idx)
     if ctx.error != "" { return 0 }
-    if value.ty == "int" {
+    if llvm_is_int_like(value.ty) && value.ty != "bool" && value.ty != "char" {
+        if value.ty == "u64" {
+            atom fmt: str = llvm_str_const(ctx, "%llu\n")
+            llvm_insn(ctx, f"call i32 (ptr, ...) @printf(ptr {fmt}, i64 {value.reg})")
+            return 0
+        }
+        atom wide: LlvmVal = llvm_coerce(ctx, value, "int")
         atom fmt: str = llvm_str_const(ctx, "%lld\n")
-        llvm_insn(ctx, f"call i32 (ptr, ...) @printf(ptr {fmt}, i64 {value.reg})")
+        llvm_insn(ctx, f"call i32 (ptr, ...) @printf(ptr {fmt}, i64 {wide.reg})")
         return 0
     }
-    if value.ty == "float" {
+    if llvm_is_float_like(value.ty) {
+        atom wide: LlvmVal = llvm_coerce(ctx, value, "float")
         atom fmt: str = llvm_str_const(ctx, "%g\n")
-        llvm_insn(ctx, f"call i32 (ptr, ...) @printf(ptr {fmt}, double {value.reg})")
+        llvm_insn(ctx, f"call i32 (ptr, ...) @printf(ptr {fmt}, double {wide.reg})")
         return 0
     }
     if value.ty == "bool" {
@@ -933,7 +1195,7 @@ pulse llvm_beam(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
         return 0
     }
     if value.ty == "str" {
-        llvm_insn(ctx, f"call i32 @puts(ptr {value.reg})")
+        llvm_insn(ctx, f"call void @xp_llvm_beam_str(ptr {value.reg})")
         return 0
     }
     if value.ty == "char" {
