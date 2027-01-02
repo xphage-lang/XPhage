@@ -1,0 +1,481 @@
+// xpcompiler_linker/object -- the linker's object model and
+// the XCU relocatable format reader.
+//
+// Lysogen is XPhage's own native backend: it emits XCU
+// objects (docs/xcu-format.md, version 1) and the Lysogen
+// linker links XCU objects together with ELF64 relocatable
+// objects and ar archives into a dynamically linked ELF64
+// executable without invoking cc/ld. Stage 0 implements
+// that in compiler/xphage_lysogen (xcu.cpp + linker.cpp);
+// this module is the xpcompiler port, written from the
+// format specification so the two linkers read each
+// other's objects: an XCU written by either compiler links
+// under the other, and the executable semantics (symbol
+// resolution, archive pulling, PLT/GOT, copy relocations,
+// TLS, the synthesized platform _start) match stage 0.
+//
+// One object is parallel Vec columns, the shape the other
+// xpcompiler modules use. Section kinds and relocation
+// types are the architecture-neutral XCU numbering from
+// docs/xcu-format.md; the ELF reader (elf_reloc.xh) maps
+// ELF types into the same numbering, so resolution and
+// emission never care which format an input arrived in.
+
+atom LNK_ARCH_X86_64: int = 1
+atom LNK_ARCH_AARCH64: int = 2
+
+atom LNK_SEC_TEXT: int = 1
+atom LNK_SEC_RODATA: int = 2
+atom LNK_SEC_DATA: int = 3
+atom LNK_SEC_BSS: int = 4
+atom LNK_SEC_TDATA: int = 5
+atom LNK_SEC_TBSS: int = 6
+
+// Relocation types (docs/xcu-format.md table).
+atom LNK_R_PC32: int = 1
+atom LNK_R_PLT32: int = 2
+atom LNK_R_ABS64: int = 3
+atom LNK_R_ABS32: int = 4
+atom LNK_R_ABS32S: int = 5
+atom LNK_R_TPOFF32: int = 6
+atom LNK_R_CALL26: int = 7
+atom LNK_R_ADR_PG_HI21: int = 8
+atom LNK_R_ADD_LO12: int = 9
+atom LNK_R_LDST64_LO12: int = 10
+atom LNK_R_GOTPCREL: int = 11
+atom LNK_R_GOT_PAGE: int = 12
+atom LNK_R_GOT_LO12: int = 13
+atom LNK_R_PREL32: int = 14
+atom LNK_R_LDST32_LO12: int = 15
+atom LNK_R_LDST16_LO12: int = 16
+atom LNK_R_LDST8_LO12: int = 17
+atom LNK_R_TPREL_HI12: int = 18
+atom LNK_R_TPREL_LO12: int = 19
+atom LNK_R_TLSIE_GOT_PAGE: int = 20
+atom LNK_R_TLSIE_GOT_LO12: int = 21
+atom LNK_R_TPREL_LDST64_LO12: int = 22
+atom LNK_R_TPREL_LDST32_LO12: int = 23
+atom LNK_R_TPREL_LDST16_LO12: int = 24
+atom LNK_R_TPREL_LDST8_LO12: int = 25
+atom LNK_R_TLSIE_GOTPCREL: int = 26
+atom LNK_R_JUMP26: int = 27
+atom LNK_R_LDST128_LO12: int = 28
+
+// Symbol bind / flags (XCU symbol entry).
+atom LNK_BIND_LOCAL: int = 0
+atom LNK_BIND_GLOBAL: int = 1
+atom LNK_BIND_WEAK: int = 2
+atom LNK_SYM_OBJECT: int = 1
+atom LNK_SYM_TLS: int = 2
+atom LNK_SYM_COMMON: int = 4
+
+forge LinkObject {
+    origin: str = ""
+    arch: int = 1
+    error: str = ""
+    sec_name: Vec<str>
+    sec_kind: Vec<int>
+    sec_align: Vec<int>
+    // File contents per section; empty for bss/tbss, whose
+    // size lives in sec_bss.
+    sec_data: Vec<Vec<int>>
+    sec_bss: Vec<int>
+    sym_name: Vec<str>
+    // Section index, -1 undefined, -2 dropped-section
+    // placeholder (ELF reader only; relocations to it are
+    // dropped with their section, as stage 0 does).
+    sym_sec: Vec<int>
+    sym_value: Vec<int>
+    sym_size: Vec<int>
+    sym_bind: Vec<int>
+    sym_flags: Vec<int>
+    rel_sec: Vec<int>
+    rel_type: Vec<int>
+    rel_off: Vec<int>
+    rel_sym: Vec<int>
+    rel_add: Vec<int>
+}
+
+pulse lnk_sec_size(obj: ref LinkObject, sec: int) -> int {
+    atom kind: int = obj.sec_kind.get(sec)
+    if kind == LNK_SEC_BSS || kind == LNK_SEC_TBSS {
+        return obj.sec_bss.get(sec)
+    }
+    return obj.sec_data.get(sec).len()
+}
+
+pulse lnk_sym_global(obj: ref LinkObject, sym: int) -> bool {
+    return obj.sym_bind.get(sym) == LNK_BIND_GLOBAL
+}
+
+pulse lnk_sym_weak(obj: ref LinkObject, sym: int) -> bool {
+    return obj.sym_bind.get(sym) == LNK_BIND_WEAK
+}
+
+pulse lnk_sym_common(obj: ref LinkObject, sym: int) -> bool {
+    return obj.sym_flags.get(sym) & LNK_SYM_COMMON != 0
+}
+
+// ---- little-endian readers over a byte string ---------------
+// Out-of-range reads return 0, the stage-0 reader's shape;
+// the format readers validate the ranges that matter and
+// fail loudly by name instead of trusting a header.
+
+pulse lnk_byte(bytes: ref str, off: int) -> int {
+    if off < 0 || off >= bytes.len() { return 0 }
+    return cast(bytes.byte_at(off), int)
+}
+
+pulse lnk_u16(bytes: ref str, off: int) -> int {
+    return lnk_byte(bytes, off) + lnk_byte(bytes, off + 1) * 256
+}
+
+pulse lnk_u32(bytes: ref str, off: int) -> int {
+    return lnk_u16(bytes, off) + lnk_u16(bytes, off + 2) * 65536
+}
+
+pulse lnk_i32(bytes: ref str, off: int) -> int {
+    atom v: int = lnk_u32(bytes, off)
+    if v >= 2147483648 { return v - 4294967296 }
+    return v
+}
+
+// Signed 64-bit: the high half is read signed so addends
+// and -1 sentinels come out exact without overflowing.
+pulse lnk_i64(bytes: ref str, off: int) -> int {
+    atom lo: int = lnk_u32(bytes, off)
+    atom hi: int = lnk_i32(bytes, off + 4)
+    return lo + hi * 4294967296
+}
+
+pulse lnk_align_up(value: int, align: int) -> int {
+    if align <= 1 { return value }
+    return (value + align - 1) / align * align
+}
+
+// NUL-terminated string at a string-table offset; "" when
+// the offset is out of the table (stage 0's shape).
+pulse lnk_str_at(bytes: ref str, tab_off: int, tab_size: int, off: int) -> str {
+    if off < 0 || off >= tab_size { return "" }
+    shadow end: int = tab_off + off
+    while end < bytes.len() && end < tab_off + tab_size && lnk_byte(bytes, end) != 0 {
+        end += 1
+    }
+    return bytes.slice(tab_off + off, end)
+}
+
+pulse lnk_bytes_slice(bytes: ref str, off: int, size: int) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < size {
+        out.push(lnk_byte(bytes, off + i))
+        i += 1
+    }
+    return out
+}
+
+pulse lnk_is_xcu(bytes: ref str) -> bool {
+    return bytes.len() >= 4 && bytes.slice(0, 3) == "XCU" && lnk_byte(bytes, 3) == 0
+}
+
+// ---- XCU reader (docs/xcu-format.md, version 1) -------------
+// Header, section table (28-byte entries), symbol table
+// (28), relocation table (32), string table, then section
+// contents at their recorded file offsets. Error wording
+// matches stage 0's reader; relocation/symbol indices are
+// additionally range-checked here, where stage 0 would
+// read out of bounds on a corrupt object -- a loud named
+// error instead of a crash.
+pulse lnk_read_xcu(bytes: ref str, origin: str) -> LinkObject {
+    shadow obj: LinkObject = spawn LinkObject {}
+    obj.origin = origin
+    if !lnk_is_xcu(bytes) {
+        obj.error = f"{origin}: not an XCU object"
+        return obj
+    }
+    atom version: int = lnk_u16(bytes, 4)
+    if version != 1 {
+        obj.error = f"{origin}: unsupported XCU version {version}"
+        return obj
+    }
+    obj.arch = lnk_u16(bytes, 6)
+    if obj.arch != LNK_ARCH_X86_64 && obj.arch != LNK_ARCH_AARCH64 {
+        obj.error = f"{origin}: unsupported XCU arch {obj.arch} (1 = x86_64, 2 = AArch64)"
+        return obj
+    }
+    atom nsec: int = lnk_u32(bytes, 12)
+    atom nsym: int = lnk_u32(bytes, 16)
+    atom nrel: int = lnk_u32(bytes, 20)
+    atom strtab_size: int = lnk_u32(bytes, 24)
+    atom tables_end: int = 28 + nsec * 28 + nsym * 28 + nrel * 32
+    if tables_end + strtab_size > bytes.len() {
+        obj.error = f"{origin}: truncated XCU object"
+        return obj
+    }
+    atom strtab_off: int = tables_end
+    shadow i: int = 0
+    while i < nsec {
+        atom at: int = 28 + i * 28
+        atom name: str = lnk_str_at(bytes, strtab_off, strtab_size, lnk_u32(bytes, at))
+        atom kind: int = lnk_byte(bytes, at + 4)
+        shadow align: int = lnk_u32(bytes, at + 8)
+        if align < 1 { align = 1 }
+        atom file_off: int = lnk_i64(bytes, at + 12)
+        atom size: int = lnk_i64(bytes, at + 20)
+        if kind < LNK_SEC_TEXT || kind > LNK_SEC_TBSS {
+            obj.error = f"{origin}: section {name} has unknown kind {kind}"
+            return obj
+        }
+        if size < 0 {
+            obj.error = f"{origin}: section {name} has negative size"
+            return obj
+        }
+        obj.sec_name.push(name)
+        obj.sec_kind.push(kind)
+        obj.sec_align.push(align)
+        if kind == LNK_SEC_BSS || kind == LNK_SEC_TBSS {
+            shadow empty: Vec<int> = spawn Vec<int> {}
+            obj.sec_data.push(empty)
+            obj.sec_bss.push(size)
+        } else {
+            if file_off < 0 || file_off + size > bytes.len() {
+                obj.error = f"{origin}: section {name} out of bounds"
+                return obj
+            }
+            obj.sec_data.push(lnk_bytes_slice(bytes, file_off, size))
+            obj.sec_bss.push(0)
+        }
+        i += 1
+    }
+    i = 0
+    while i < nsym {
+        atom at: int = 28 + nsec * 28 + i * 28
+        atom name: str = lnk_str_at(bytes, strtab_off, strtab_size, lnk_u32(bytes, at))
+        atom sec: int = lnk_i32(bytes, at + 4)
+        if sec < -1 || sec >= nsec {
+            obj.error = f"{origin}: symbol '{name}' section index {sec} out of range"
+            return obj
+        }
+        obj.sym_name.push(name)
+        obj.sym_sec.push(sec)
+        obj.sym_value.push(lnk_i64(bytes, at + 8))
+        obj.sym_size.push(lnk_i64(bytes, at + 16))
+        obj.sym_bind.push(lnk_byte(bytes, at + 24))
+        obj.sym_flags.push(lnk_byte(bytes, at + 25))
+        i += 1
+    }
+    i = 0
+    while i < nrel {
+        atom at: int = 28 + nsec * 28 + nsym * 28 + i * 32
+        atom sec: int = lnk_u32(bytes, at)
+        atom sym: int = lnk_u32(bytes, at + 16)
+        if sec >= nsec || sym >= nsym {
+            obj.error = f"{origin}: relocation {i} index out of range (section {sec}, symbol {sym})"
+            return obj
+        }
+        obj.rel_sec.push(sec)
+        obj.rel_type.push(lnk_u32(bytes, at + 4))
+        obj.rel_off.push(lnk_i64(bytes, at + 8))
+        obj.rel_sym.push(sym)
+        obj.rel_add.push(lnk_i64(bytes, at + 24))
+        i += 1
+    }
+    return obj
+}
+
+// ---- shared link state --------------------------------------
+// Options and result mirror stage 0's LinkOptions /
+// LinkResult; the context carries every table the resolve
+// and emit phases share, as parallel columns.
+
+atom LNK_PLATFORM_LINUX_GNU: int = 0
+atom LNK_PLATFORM_LINUX_MUSL: int = 1
+atom LNK_PLATFORM_ANDROID: int = 2
+atom LNK_PLATFORM_FREEBSD: int = 3
+atom LNK_PLATFORM_NETBSD: int = 4
+atom LNK_PLATFORM_OPENBSD: int = 5
+
+forge LinkOptions {
+    output: str = ""
+    entry: str = "main"
+    platform: int = 0
+    // DT_NEEDED sonames; empty = platform defaults,
+    // non-empty replaces them exactly (--needed=).
+    needed: Vec<str>
+    // Extra DT_NEEDED appended after the defaults (-lfoo).
+    extra_needed: Vec<str>
+    interp: str = ""
+    lib_dirs: Vec<str>
+    sysroot_dirs: Vec<str>
+    verbose: bool = false
+}
+
+forge LinkResult {
+    success: bool = false
+    error: str = ""
+    pulled: Vec<str>
+    verbose_line: str = ""
+}
+
+pulse lnk_default_lib_dirs() -> Vec<str> {
+    shadow dirs: Vec<str> = spawn Vec<str> {}
+    dirs.push("/lib/x86_64-linux-gnu")
+    dirs.push("/usr/lib/x86_64-linux-gnu")
+    dirs.push("/lib/aarch64-linux-gnu")
+    dirs.push("/usr/lib/aarch64-linux-gnu")
+    dirs.push("/lib64")
+    dirs.push("/usr/lib64")
+    return dirs
+}
+
+forge LinkCtx {
+    error: str = ""
+    opts: LinkOptions
+    objects: Vec<LinkObject>
+    arch: int = 1
+    aarch64: bool = false
+    // Resolved globals: definition site, or common/copy
+    // allocation. g_obj -1 = common/copy/linker space.
+    g_name: Vec<str>
+    g_obj: Vec<int>
+    g_sym: Vec<int>
+    // Definition section/value/size cached beside g_obj/
+    // g_sym: reading them back through ctx.objects copies
+    // the whole input object (section bytes included),
+    // which relocation application cannot afford per reloc.
+    g_sec: Vec<int>
+    g_value: Vec<int>
+    g_size: Vec<int>
+    g_weak: Vec<int>
+    g_common: Vec<int>
+    g_common_size: Vec<int>
+    g_common_align: Vec<int>
+    g_addr: Vec<int>
+    g_is_copy: Vec<int>
+    g_copy_size: Vec<int>
+    g_index: Map<str, int>
+    // Undefined-symbol classification (resolve.xh).
+    u_name: Vec<str>
+    u_call: Vec<int>
+    u_addr: Vec<int>
+    u_got: Vec<int>
+    u_tlsie: Vec<int>
+    u_abs64: Vec<int>
+    u_object: Vec<int>
+    u_tls: Vec<int>
+    u_index: Map<str, int>
+    plt_syms: Vec<str>
+    copy_syms: Vec<str>
+    got_syms: Vec<str>
+    tlsie_syms: Vec<str>
+    abs64_syms: Vec<str>
+    defined_got: Vec<str>
+    defined_tlsie: Vec<str>
+    all_got: Vec<str>
+    plt_index: Map<str, int>
+    got_index: Map<str, int>
+    abs64_dyn_count: int = 0
+    needed: Vec<str>
+    // AArch64 outline-atomic helpers synthesized by the
+    // linker (platform.xh), with their placed addresses.
+    synth_helpers: Vec<str>
+    synth_code: Vec<Vec<int>>
+    synth_addr: Vec<int>
+    // Synthesized _start + init/fini walkers and fixups:
+    // kind 0 = x86 rel32, 1 = AArch64 adrp/add, 2 = bl.
+    start_code: Vec<int>
+    start_fix_off: Vec<int>
+    start_fix_kind: Vec<int>
+    start_fix_target: Vec<str>
+    init_off: int = 0
+    fini_off: int = 0
+    // Placed input sections and per-object placement map.
+    p_obj: Vec<int>
+    p_sec: Vec<int>
+    p_kind: Vec<int>
+    p_addr: Vec<int>
+    p_size: Vec<int>
+    p_align: Vec<int>
+    p_name: Vec<str>
+    sec_placed: Vec<Vec<int>>
+    // Linker-defined symbols and their addresses.
+    ld_name: Vec<str>
+    ld_addr: Vec<int>
+    // Dynamic symbol/string tables under construction.
+    dynsym_names: Vec<str>
+    dynsym_index: Map<str, int>
+    dynstr: Vec<int>
+    dynstr_off: Map<str, int>
+    // Needed-library bytes cached by soname for copy
+    // relocation sizing: a shared library is read once,
+    // however many data symbols are sized from it.
+    dyn_lib_names: Vec<str>
+    dyn_lib_bytes: Vec<str>
+    // Layout scalars (emit.xh).
+    interp: str = ""
+    note_bytes: Vec<int>
+    entry_addr: int = 0
+    start_addr: int = 0
+    plt_addr: int = 0
+    got_addr: int = 0
+    dynamic_addr: int = 0
+    synth_data_addr: int = 0
+    preinit_addr: int = 0
+    preinit_end: int = 0
+    init_array_addr: int = 0
+    init_array_end: int = 0
+    fini_array_addr: int = 0
+    fini_array_end: int = 0
+    tls_addr: int = 0
+    tls_filesz: int = 0
+    tls_memsz: int = 0
+    tls_align: int = 1
+    img: Vec<int>
+    pulled: Vec<str>
+}
+
+pulse lnk_fail(ctx: mut_ref LinkCtx, message: str) -> int {
+    if ctx.error == "" { ctx.error = message }
+    return 0
+}
+
+pulse lnk_contains(names: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse lnk_index_of(names: ref Vec<str>, name: str) -> int {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+// Insertion sort, byte order: the undefined/defined sets
+// stage 0 keeps in std::map/std::set come out in this
+// order, so PLT/GOT/dynsym order matches stage 0.
+pulse lnk_sort_strs(names: mut_ref Vec<str>) -> int {
+    shadow i: int = 1
+    while i < names.len() {
+        atom key: str = names.get(i)
+        shadow j: int = i - 1
+        while j >= 0 && names.get(j) > key {
+            names.set(j + 1, names.get(j))
+            j -= 1
+        }
+        names.set(j + 1, key)
+        i += 1
+    }
+    return names.len()
+}
+
+pulse lnk_max(a: int, b: int) -> int {
+    if a > b { return a }
+    return b
+}
