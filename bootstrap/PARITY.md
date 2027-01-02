@@ -370,8 +370,9 @@ Diagnostics: XP1000 realm entry/file-scope and
 standalone-finally/catch-after-finally, XP1002/XP1003/
 XP1005/XP1006 parse, XP2001 unresolved, XP2010/XP2011
 duplicate declaration, XP2030 atom/const assignment,
-XP2065 type mismatch,
-XP4001 unused binding (warning, never fails the build).
+XP2065 type mismatch. (No unused-binding lint is
+emitted: stage 0 never emits XP4001, and an extra warning
+would break diagnostic and report parity with it.)
 
 Type inference (`xpcompiler_infer`, `xpcompiler_trait_selection`,
 structured types and the declaration registry in
@@ -457,15 +458,27 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    `--backend=xil|llvm|lysogen`, `--emit=cpp|ast|llvm|obj|xcu`
    and `--message-format=json|human` match stage 0
    (`--emit=ir` writes the XPIR text dump to
-   `<out>.xpir` for the core surface -- pulses over
-   int/float/bool/char/str, locals, assignment,
-   arithmetic/comparison/short-circuit logic, named
-   calls, beam, if/elif/else, while with break/continue,
-   return, top-level scalar globals -- byte-identical to
-   stage 0's dump including temp/label numbering;
-   anything outside that surface fails loudly by name
-   rather than dumping an approximation; `--dump-mir` is
-   the MIR dump). `--target=<triple>` follows stage 0 per
+   `<out>.xpir` for the full surface stage 0 emits --
+   forge/enum/nexus/impl declarations, generic pulse/
+   method/assoc/forge/enum specialisations in stage 0's
+   sorted dependency order, closures with captures and
+   pulse-as-value wrappers, Vec/Map/Set/str container
+   calls, spawn/field/index, probe/diverge, for over
+   ranges and Vecs, pipeline, tuples, casts, f-strings,
+   sized/decimal/bigint/SIMD literals, `?` propagation,
+   vortex/finally/capsule exits, realm-qualified names,
+   duplicate-preserving `@import` lines for `~link`-ed
+   modules, and bounds-check elimination over the dump
+   with stage 0's proof rules -- byte-identical to stage
+   0's dump on the gate probes and examples 01-10,
+   including temp/label numbering. Known limits, failing
+   loudly by name rather than dumping an approximation:
+   a pending flux aggregate global initialiser (stage
+   0's synthesised `__xp_init_globals`), an environment
+   parameter name collision in a lifted closure, and
+   constructs the front end itself does not represent
+   (async/quantum/emit/absorb/yield shapes); `--dump-mir`
+   is the MIR dump). `--target=<triple>` follows stage 0 per
    backend: check/XIL record and ignore it (even an
    unknown triple builds, as stage 0), Lysogen accepts
    x86_64 and AArch64 triples (a cross platform without
@@ -523,14 +536,31 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    symbol or relocation indices) fails with a named
    error where stage 0 could read out of bounds.
    `--allocation-report`, `--unsafe-report` and
-   `--layout-report` print stage 0's headings and line
-   shapes from a real AST walk (byte-identical on the
-   gate program; known divergences: the layout report
-   lists the program's own forges/enums, not stage 0's
-   stdlib/monomorphised IR types, and the allocation
-   report does not yet emit stores/returns-closure/
-   calls-unknown annotations, thread/ffi-escape classes
-   or automatic-capsule placement lines).
+   `--layout-report` match stage 0 byte for byte on the
+   gate probes and examples 01-10 (stdout, stderr and
+   exit code). The allocation report runs stage 0's
+   region-summary fixpoint over the merged program
+   (own and `~link`-ed declarations): region signatures
+   with caller/parameter/self/global/unknown sources,
+   allocates/stores/stores-into/stores-via-closure/
+   returns-closure/calls-unknown annotations, every
+   escape class (no-escape, capsule, caller, global,
+   thread, ffi), nexus default bodies, tuple/probe/for
+   bindings, and automatic-capsule placement lines. The
+   layout report lists every forge/enum stage 0's IR
+   carries (own, stdlib and demanded generic
+   specialisations), member-access counts over the
+   monomorphised program, hot/cold and SoA candidates,
+   the stable FFI contract for forges crossing an
+   extern, and the bounds-check proof counts from the
+   XPIR dump. The unsafe report counts calls inside
+   f-string interpolations and spells linked stdlib
+   paths as stage 0 does. Known limits: a `--pgo-use`
+   profile summary is not appended to the layout
+   report, and the automatic-capsule placement is
+   reported but not applied as a codegen transform
+   (stage 0's dump for a qualifying loop is not yet
+   reproduced).
    `--pgo-generate=<file>` instruments the source
    (pulse/arm/Vec-spawn/Vec-push sites, stage 0's
    profile v2 format and site keys byte-identical on
