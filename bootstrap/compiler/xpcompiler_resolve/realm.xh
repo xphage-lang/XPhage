@@ -191,11 +191,26 @@ pulse realm_check_duplicates(ctx: ref RealmCtx, nodes: ref Vec<Node>, diags: mut
                 if kind_i == ND_PULSE && (node_i.b < 0 || node_j.b < 0) { exempt = true }
                 if same_group && !exempt {
                     atom bare: str = realm_last_segment(ctx.member_names.get(j))
+                    // Stage 0's span is the whole declaration
+                    // extent, underlined by the name length,
+                    // with the previous definition as the
+                    // secondary span.
+                    shadow code: str = "XP2011"
+                    shadow what: str = "type"
                     if kind_j == ND_PULSE {
-                        diag_emit(diags, "XP2010", f"the function `{bare}` is defined multiple times", node_j.lo, node_j.hi)
-                    } else {
-                        diag_emit(diags, "XP2011", f"the type `{bare}` is defined multiple times", node_j.lo, node_j.hi)
+                        code = "XP2010"
+                        what = "function"
                     }
+                    diag_push(diags, spawn Diag {
+                        code: code
+                        message: f"the {what} `{bare}` is defined multiple times"
+                        lo: node_j.lo
+                        hi: ast_extent_hi(nodes, ctx.member_nodes.get(j))
+                        underline: bare.len()
+                        sec_lo: node_i.lo
+                        sec_hi: ast_extent_hi(nodes, ctx.member_nodes.get(i))
+                        sec_label: f"previous definition of `{bare}` here"
+                    })
                     errors += 1
                 }
             }
@@ -256,7 +271,7 @@ pulse realm_synthesize_main(ctx: ref RealmCtx, nodes: mut_ref Vec<Node>, diags: 
             list = f"{list}{mains.get(i)}"
             i += 1
         }
-        diag_emit(diags, "XP1000", f"multiple realm entry points ({list}) and no top-level `pulse main` — keep one realm main, or add a top-level main that calls the one you want", 0, 0)
+        diag_push(diags, spawn Diag { code: "XP1000" message: f"error: multiple realm entry points ({list}) and no top-level `pulse main` — keep one realm main, or add a top-level main that calls the one you want" style: "plain-msg" rank: 15 })
         return -1
     }
     atom callee: int = ast_new(nodes, ND_IDENT, mains.get(0), 0, 0)
