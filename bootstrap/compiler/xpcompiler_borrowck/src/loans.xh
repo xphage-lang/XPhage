@@ -1,0 +1,764 @@
+// xpcompiler_borrowck/loans -- Polonius-style loan liveness
+// (XP3020) and placeholder-origin subsets (XP3021), the
+// stage-0 loan_liveness family. A local annotated
+// `ref`/`mut_ref` binding is a loan over its origin place,
+// live until its last use on each path: mutating or
+// reassigning the origin while the loan is still live
+// afterwards is XP3020, and mutating through a local
+// `mut_ref` loan is a lost write (a local borrow binding
+// is a snapshot, not an alias). A local loan flowing into
+// a placeholder origin -- returned, assigned or stored
+// into a `ref`/`mut_ref` parameter place, or handed to a
+// callee that stores that parameter -- is XP3021: the
+// borrow would outlive the local storage it borrows.
+//
+// The analysis records use / mutation / reassign events in
+// evaluation order, each tagged with its branch path and
+// enclosing loops, then judges every mutation point
+// against the uses that can still follow it (branch joins
+// union, a use inside the same loop body is live across
+// the back edge, a use before the mutation in the same
+// statement is not). A straight-line reassignment issues
+// a fresh loan over the new origin only; reassignment on
+// every branch of an if/else kills the pre-branch origin
+// at the join. No lifetime annotation is written; the
+// origins are inferred, exactly as in stage 0.
+
+forge LoanCtx {
+    loan_names: Vec<str> = spawn Vec<str> {}
+    loan_mut: Vec<bool> = spawn Vec<bool> {}
+    loan_decl: Vec<int> = spawn Vec<int> {}
+    placeholders: Vec<str> = spawn Vec<str> {}
+    ev_kind: Vec<str> = spawn Vec<str> {}
+    ev_name: Vec<str> = spawn Vec<str> {}
+    ev_aux: Vec<str> = spawn Vec<str> {}
+    ev_node: Vec<int> = spawn Vec<int> {}
+    ev_path: Vec<str> = spawn Vec<str> {}
+    ev_loops: Vec<str> = spawn Vec<str> {}
+    path: str = ""
+    loops: str = ""
+    return_qual: str = "value"
+    sig_names: Vec<str> = spawn Vec<str> {}
+    sig_params: Vec<str> = spawn Vec<str> {}
+    store_callee: Vec<str> = spawn Vec<str> {}
+    store_param: Vec<int> = spawn Vec<int> {}
+    probe_arms: Vec<str> = spawn Vec<str> {}
+    guaranteed_loops: Vec<str> = spawn Vec<str> {}
+    enum_variants: Vec<str> = spawn Vec<str> {}
+}
+
+pulse loan_int_text(t: str) -> int {
+    shadow out: int = 0
+    shadow i: int = 0
+    while i < t.len() {
+        atom ch: str = str_slice(t, i, i + 1)
+        if ch >= "0" && ch <= "9" {
+            out = out * 10 + str_to_int(ch)
+        } else {
+            return out
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse loan_is_loan(ctx: ref LoanCtx, name: str) -> bool {
+    shadow i: int = 0
+    while i < ctx.loan_names.len() {
+        if ctx.loan_names.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse loan_is_placeholder(ctx: ref LoanCtx, name: str) -> bool {
+    shadow i: int = 0
+    while i < ctx.placeholders.len() {
+        if ctx.placeholders.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse loan_event(ctx: mut_ref LoanCtx, kind: str, name: str, aux: str, node: int) -> int {
+    ctx.ev_kind.push(kind)
+    ctx.ev_name.push(name)
+    ctx.ev_aux.push(aux)
+    ctx.ev_node.push(node)
+    ctx.ev_path.push(ctx.path)
+    ctx.ev_loops.push(ctx.loops)
+    return ctx.ev_kind.len() - 1
+}
+
+pulse loan_path_compatible(a: str, b: str) -> bool {
+    if a == "" || b == "" { return true }
+    atom a_parts: Vec<str> = str_split(a, ";")
+    atom b_parts: Vec<str> = str_split(b, ";")
+    shadow i: int = 0
+    while i < a_parts.len() {
+        shadow j: int = 0
+        while j < b_parts.len() {
+            atom ap: str = a_parts.get(i)
+            atom bp: str = b_parts.get(j)
+            if ap != "" && bp != "" && ap != bp {
+                atom a_id: Vec<str> = str_split(ap, ":")
+                atom b_id: Vec<str> = str_split(bp, ":")
+                if a_id.get(0) == b_id.get(0) { return false }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+pulse loan_path_dominates(a: str, b: str) -> bool {
+    if a == "" { return true }
+    atom a_parts: Vec<str> = str_split(a, ";")
+    shadow i: int = 0
+    while i < a_parts.len() {
+        atom ap: str = a_parts.get(i)
+        if ap != "" && !str_contains(b, f"{ap};") { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse loan_check_placeholder_flow(ctx: ref LoanCtx, nodes: ref Vec<Node>, expr: int, label: str, what: str, span_node: int, diags: mut_ref Vec<Diag>) -> int {
+    atom place: str = own_place_of(nodes, expr)
+    if place == "" { return 0 }
+    atom root: str = own_place_root(place)
+    if !loan_is_loan(ctx, root) { return 0 }
+    shadow origin: str = ""
+    shadow i: int = 0
+    while i < ctx.ev_kind.len() {
+        if (ctx.ev_kind.get(i) == "decl" || ctx.ev_kind.get(i) == "reassign") && ctx.ev_name.get(i) == root {
+            origin = ctx.ev_aux.get(i)
+        }
+        i += 1
+    }
+    if origin == "" { return 0 }
+    atom origin_root: str = own_place_root(origin)
+    if loan_is_placeholder(ctx, origin_root) { return 0 }
+    atom node = nodes.get(span_node)
+    diag_emit(diags, "XP3021", f"local loan of `{origin}` flows into placeholder origin `{label}` ({what}): the borrow would outlive `{origin}`, which is destroyed when this pulse returns", node.lo, node.hi)
+    return 1
+}
+
+pulse loan_walk_call(ctx: mut_ref LoanCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    shadow receiver_place: str = ""
+    shadow callee_name: str = ""
+    if callee.kind == ND_FIELD {
+        callee_name = callee.text
+        receiver_place = own_place_of(nodes, callee.a)
+        loan_walk_expr(ctx, nodes, callee.a, diags)
+    } else { if callee.kind == ND_IDENT {
+        callee_name = callee.text
+    } else {
+        loan_walk_expr(ctx, nodes, node.a, diags)
+    } }
+    shadow arg: int = node.b
+    shadow nth: int = 0
+    while arg >= 0 {
+        loan_walk_expr(ctx, nodes, arg, diags)
+        shadow si: int = 0
+        while si < ctx.store_callee.len() {
+            if ctx.store_callee.get(si) == callee_name && ctx.store_param.get(si) == nth {
+                loan_check_placeholder_flow(ctx, nodes, arg, f"stored parameter of `{callee_name}`", "call", idx, diags)
+            }
+            si += 1
+        }
+        shadow gi: int = 0
+        while gi < ctx.sig_names.len() {
+            if ctx.sig_names.get(gi) == callee_name {
+                if bc_sig_param_qual(ctx.sig_params.get(gi), nth) == "mut_ref" {
+                    atom place: str = own_place_of(nodes, arg)
+                    if place != "" {
+                        loan_event(ctx, "mutate", place, "mutating through a call", arg)
+                    }
+                }
+            }
+            gi += 1
+        }
+        arg = nodes.get(arg).c
+        nth += 1
+    }
+    if receiver_place != "" && own_is_mutating_method(callee_name) {
+        loan_event(ctx, "mutate", receiver_place, "mutating", node.a)
+    }
+    return 1
+}
+
+pulse loan_walk_expr(ctx: mut_ref LoanCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT || node.kind == ND_FIELD || node.kind == ND_INDEX {
+        atom place: str = own_place_of(nodes, idx)
+        if place != "" {
+            atom root: str = own_place_root(place)
+            if loan_is_loan(ctx, root) {
+                loan_event(ctx, "use", root, place, idx)
+            }
+        }
+        if node.kind == ND_INDEX {
+            loan_walk_expr(ctx, nodes, node.b, diags)
+        }
+        if node.kind == ND_FIELD && place == "" {
+            loan_walk_expr(ctx, nodes, node.a, diags)
+        }
+        return 1
+    }
+    if node.kind == ND_CALL { return loan_walk_call(ctx, nodes, idx, diags) }
+    if node.kind == ND_CLOSURE {
+        shadow saved_path: str = ctx.path
+        ctx.path = f"{ctx.path}{idx}:c;"
+        if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+            loan_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags)
+        } else {
+            loan_walk_expr(ctx, nodes, node.b, diags)
+        }
+        ctx.path = saved_path
+        return 1
+    }
+    if node.kind == ND_SPAWN {
+        shadow elem: int = node.a
+        while elem >= 0 {
+            atom enode = nodes.get(elem)
+            if enode.kind == ND_FIELD_DECL {
+                loan_walk_expr(ctx, nodes, enode.a, diags)
+            } else {
+                loan_walk_expr(ctx, nodes, elem, diags)
+            }
+            elem = enode.c
+        }
+        return 1
+    }
+    if node.kind == ND_BINARY {
+        loan_walk_expr(ctx, nodes, node.a, diags)
+        loan_walk_expr(ctx, nodes, node.b, diags)
+        return 1
+    }
+    if node.kind == ND_UNARY {
+        loan_walk_expr(ctx, nodes, node.a, diags)
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        loan_walk_expr(ctx, nodes, node.a, diags)
+        shadow arm_count: int = 0
+        shadow has_wildcard: bool = false
+        shadow has_true: bool = false
+        shadow has_false: bool = false
+        shadow enum_name: str = ""
+        shadow count_arm: int = node.b
+        while count_arm >= 0 {
+            arm_count += 1
+            atom pattern: str = nodes.get(count_arm).text
+            if pattern == "_" { has_wildcard = true }
+            if pattern == "true" { has_true = true }
+            if pattern == "false" { has_false = true }
+            if str_contains(pattern, ".") {
+                atom pp: Vec<str> = str_split(pattern, ".")
+                enum_name = pp.get(0)
+            }
+            count_arm = nodes.get(count_arm).c
+        }
+        if has_true && has_false { has_wildcard = true }
+        if enum_name != "" {
+            shadow evi: int = 0
+            while evi < ctx.enum_variants.len() {
+                atom spec2: Vec<str> = str_split(ctx.enum_variants.get(evi), "=")
+                if spec2.get(0) == enum_name && loan_int_text(spec2.get(1)) == arm_count {
+                    has_wildcard = true
+                }
+                evi += 1
+            }
+        }
+        if has_wildcard {
+            ctx.probe_arms.push(f"{idx}={arm_count}")
+        }
+        shadow arm: int = node.b
+        shadow arm_n: int = 0
+        while arm >= 0 {
+            shadow saved_path: str = ctx.path
+            ctx.path = f"{ctx.path}{idx}:a{arm_n};"
+            atom anode = nodes.get(arm)
+            if anode.a >= 0 {
+                if nodes.get(anode.a).kind == ND_BLOCK {
+                    loan_walk_stmt(ctx, nodes, nodes.get(anode.a).a, diags)
+                } else {
+                    loan_walk_stmt(ctx, nodes, anode.a, diags)
+                }
+            }
+            ctx.path = saved_path
+            arm = anode.c
+            arm_n += 1
+        }
+        return 1
+    }
+    return 0
+}
+
+pulse loan_walk_stmt(ctx: mut_ref LoanCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK {
+        loan_walk_stmt(ctx, nodes, node.a, diags)
+        loan_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        atom qual: str = own_qualifier(node.aux)
+        if node.a >= 0 { loan_walk_expr(ctx, nodes, node.a, diags) }
+        if (qual == "ref" || qual == "mut_ref") && node.a >= 0 {
+            atom place: str = own_place_of(nodes, node.a)
+            if place != "" {
+                ctx.loan_names.push(node.text)
+                ctx.loan_mut.push(qual == "mut_ref")
+                ctx.loan_decl.push(idx)
+                loan_event(ctx, "decl", node.text, place, idx)
+            }
+        }
+        loan_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_ASSIGN {
+        atom target_place: str = own_place_of(nodes, node.a)
+        atom target_root: str = own_place_root(target_place)
+        if node.b >= 0 { loan_walk_expr(ctx, nodes, node.b, diags) }
+        if target_place != "" && node.text == "=" && target_place == target_root && loan_is_loan(ctx, target_root) {
+            atom place: str = own_place_of(nodes, node.b)
+            loan_event(ctx, "reassign", target_root, place, idx)
+        } else { if target_place != "" {
+            if loan_is_placeholder(ctx, target_root) && node.text == "=" {
+                loan_check_placeholder_flow(ctx, nodes, node.b, f"parameter `{target_root}`", "assignment", node.b, diags)
+            }
+            shadow how: str = "mutating"
+            if node.text == "=" && target_place == target_root { how = "assigning" }
+            loan_event(ctx, "mutate", target_place, how, node.a)
+        } }
+        loan_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_RETURN {
+        loan_event(ctx, "return", "", "", idx)
+        if node.a >= 0 {
+            loan_walk_expr(ctx, nodes, node.a, diags)
+            if ctx.return_qual == "ref" || ctx.return_qual == "mut_ref" {
+                loan_check_placeholder_flow(ctx, nodes, node.a, "return", "return", idx, diags)
+            }
+        }
+        return 1
+    }
+    if node.kind == ND_IF {
+        loan_walk_expr(ctx, nodes, node.a, diags)
+        shadow saved_path: str = ctx.path
+        ctx.path = f"{ctx.path}{idx}:t;"
+        if node.b >= 0 { loan_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags) }
+        ctx.path = f"{saved_path}{idx}:e;"
+        if node.aux == "else" && node.b >= 0 {
+            atom else_block: int = nodes.get(node.b).c
+            if else_block >= 0 { loan_walk_stmt(ctx, nodes, nodes.get(else_block).a, diags) }
+        }
+        ctx.path = saved_path
+        loan_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_WHILE || node.kind == ND_FOR {
+        if node.kind == ND_WHILE && node.a >= 0 && nodes.get(node.a).kind == ND_BOOL && nodes.get(node.a).text == "true" {
+            ctx.guaranteed_loops.push(f"{idx}")
+        }
+        if node.kind == ND_FOR && node.a >= 0 && nodes.get(node.a).kind == ND_BINARY {
+            atom range_node = nodes.get(node.a)
+            if (range_node.text == ".." || range_node.text == "..=") && nodes.get(range_node.a).kind == ND_INT && nodes.get(range_node.b).kind == ND_INT {
+                if loan_int_text(nodes.get(range_node.a).text) < loan_int_text(nodes.get(range_node.b).text) {
+                    ctx.guaranteed_loops.push(f"{idx}")
+                }
+            }
+        }
+        if node.a >= 0 { loan_walk_expr(ctx, nodes, node.a, diags) }
+        shadow saved_loops: str = ctx.loops
+        ctx.loops = f"{ctx.loops}{idx};"
+        if node.b >= 0 { loan_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags) }
+        ctx.loops = saved_loops
+        loan_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_VORTEX {
+        shadow saved_path: str = ctx.path
+        ctx.path = f"{ctx.path}{idx}:t;"
+        if node.a >= 0 { loan_walk_stmt(ctx, nodes, nodes.get(node.a).a, diags) }
+        shadow part: int = node.b
+        while part >= 0 {
+            atom pnode = nodes.get(part)
+            ctx.path = f"{saved_path}{idx}:e;"
+            if pnode.kind == ND_FINALLY {
+                ctx.path = saved_path
+                if pnode.a >= 0 { loan_walk_stmt(ctx, nodes, nodes.get(pnode.a).a, diags) }
+            } else {
+                loan_walk_stmt(ctx, nodes, nodes.get(part).a, diags)
+            }
+            part = pnode.c
+        }
+        ctx.path = saved_path
+        loan_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        loan_walk_expr(ctx, nodes, idx, diags)
+        loan_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_EXPR_STMT {
+        if node.a >= 0 { loan_walk_expr(ctx, nodes, node.a, diags) }
+        loan_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_PULSE {
+        loan_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    loan_walk_stmt(ctx, nodes, node.a, diags)
+    loan_walk_stmt(ctx, nodes, node.b, diags)
+    loan_walk_stmt(ctx, nodes, node.c, diags)
+    return 1
+}
+
+pulse loan_origins_at(ctx: ref LoanCtx, loan: str, at: int) -> Vec<str> {
+    shadow origins: Vec<str> = spawn Vec<str> {}
+    atom at_path: str = ctx.ev_path.get(at)
+    shadow reset_at: int = -1
+    shadow i: int = 0
+    while i < at {
+        if ctx.ev_kind.get(i) == "reassign" && ctx.ev_name.get(i) == loan {
+            if loan_path_dominates(ctx.ev_path.get(i), at_path) {
+                reset_at = i
+            }
+        }
+        i += 1
+    }
+    shadow branch_reset: bool = false
+    i = 0
+    while i < at {
+        if ctx.ev_kind.get(i) == "reassign" && ctx.ev_name.get(i) == loan {
+            atom parts: Vec<str> = str_split(ctx.ev_path.get(i), ";")
+            shadow pi: int = 0
+            while pi < parts.len() {
+                atom part: str = parts.get(pi)
+                if part != "" {
+                    atom id_parts: Vec<str> = str_split(part, ":")
+                    atom branch_id: str = id_parts.get(0)
+                    shadow saw_t: bool = false
+                    shadow saw_e: bool = false
+                    shadow j: int = 0
+                    while j < at {
+                        if ctx.ev_kind.get(j) == "reassign" && ctx.ev_name.get(j) == loan {
+                            if str_contains(ctx.ev_path.get(j), f"{branch_id}:t;") { saw_t = true }
+                            if str_contains(ctx.ev_path.get(j), f"{branch_id}:e;") { saw_e = true }
+                        }
+                        j += 1
+                    }
+                    if saw_t && saw_e && !str_contains(at_path, f"{branch_id}:") {
+                        branch_reset = true
+                    }
+                    shadow saw_return_t: bool = false
+                    shadow saw_return_e: bool = false
+                    shadow rj: int = 0
+                    while rj < at {
+                        if ctx.ev_kind.get(rj) == "return" {
+                            if str_contains(ctx.ev_path.get(rj), f"{branch_id}:t;") { saw_return_t = true }
+                            if str_contains(ctx.ev_path.get(rj), f"{branch_id}:e;") { saw_return_e = true }
+                        }
+                        rj += 1
+                    }
+                    if ((saw_t && saw_return_e) || (saw_e && saw_return_t)) && !str_contains(at_path, f"{branch_id}:") {
+                        branch_reset = true
+                    }
+                    shadow pai: int = 0
+                    while pai < ctx.probe_arms.len() {
+                        atom spec: Vec<str> = str_split(ctx.probe_arms.get(pai), "=")
+                        if spec.get(0) == branch_id && !str_contains(at_path, f"{branch_id}:") {
+                            atom needed: int = loan_int_text(spec.get(1))
+                            shadow covered: int = 0
+                            shadow arm_i: int = 0
+                            while arm_i < needed {
+                                shadow found_arm: bool = false
+                                shadow aj: int = 0
+                                while aj < at {
+                                    if (ctx.ev_kind.get(aj) == "reassign" && ctx.ev_name.get(aj) == loan) || ctx.ev_kind.get(aj) == "return" {
+                                        if str_contains(ctx.ev_path.get(aj), f"{branch_id}:a{arm_i};") { found_arm = true }
+                                    }
+                                    aj += 1
+                                }
+                                if found_arm { covered += 1 }
+                                arm_i += 1
+                            }
+                            if covered == needed && needed > 0 { branch_reset = true }
+                        }
+                        pai += 1
+                    }
+                }
+                pi += 1
+            }
+        }
+        i += 1
+    }
+    shadow gi2: int = 0
+    while gi2 < at {
+        if ctx.ev_kind.get(gi2) == "reassign" && ctx.ev_name.get(gi2) == loan {
+            shadow gli: int = 0
+            while gli < ctx.guaranteed_loops.len() {
+                if str_contains(ctx.ev_loops.get(gi2), f"{ctx.guaranteed_loops.get(gli)};") && !str_contains(ctx.ev_loops.get(at), f"{ctx.guaranteed_loops.get(gli)};") {
+                    if loan_path_dominates(ctx.ev_path.get(gi2), at_path) || ctx.ev_path.get(gi2) == at_path {
+                        branch_reset = true
+                    }
+                }
+                gli += 1
+            }
+        }
+        gi2 += 1
+    }
+    shadow from: int = 0
+    if reset_at > from { from = reset_at }
+    i = from
+    while i < at {
+        shadow is_decl: bool = ctx.ev_kind.get(i) == "decl"
+        if branch_reset && reset_at < 0 && is_decl {
+            i += 1
+        } else {
+            if (is_decl || ctx.ev_kind.get(i) == "reassign") && ctx.ev_name.get(i) == loan {
+                if loan_path_compatible(ctx.ev_path.get(i), at_path) && ctx.ev_aux.get(i) != "" {
+                    shadow seen: bool = false
+                    shadow oi: int = 0
+                    while oi < origins.len() {
+                        if origins.get(oi) == ctx.ev_aux.get(i) { seen = true }
+                        oi += 1
+                    }
+                    if !seen { origins.push(ctx.ev_aux.get(i)) }
+                }
+            }
+            i += 1
+        }
+    }
+    return origins
+}
+
+pulse loan_live_after(ctx: ref LoanCtx, loan: str, at: int) -> bool {
+    atom at_path: str = ctx.ev_path.get(at)
+    atom at_loops: str = ctx.ev_loops.get(at)
+    shadow i: int = 0
+    while i < ctx.ev_kind.len() {
+        if ctx.ev_kind.get(i) == "use" && ctx.ev_name.get(i) == loan {
+            shadow after: bool = i > at
+            if !after && at_loops != "" && ctx.ev_loops.get(i) == at_loops {
+                after = true
+            }
+            shadow closure_isolated: bool = str_contains(at_path, ":c;") && !str_contains(ctx.ev_path.get(i), ":c;")
+            if after && !closure_isolated && loan_path_compatible(ctx.ev_path.get(i), at_path) {
+                shadow killed: bool = false
+                shadow j: int = at + 1
+                while j < i {
+                    if ctx.ev_kind.get(j) == "reassign" && ctx.ev_name.get(j) == loan {
+                        if loan_path_dominates(ctx.ev_path.get(j), ctx.ev_path.get(i)) {
+                            killed = true
+                        }
+                    }
+                    j += 1
+                }
+                if !killed { return true }
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+pulse loan_judge(ctx: ref LoanCtx, nodes: ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
+    shadow emitted: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < ctx.ev_kind.len() {
+        if ctx.ev_kind.get(i) == "mutate" {
+            atom place: str = ctx.ev_name.get(i)
+            atom root: str = own_place_root(place)
+            atom node = nodes.get(ctx.ev_node.get(i))
+            shadow li: int = 0
+            while li < ctx.loan_names.len() {
+                atom loan: str = ctx.loan_names.get(li)
+                atom key: str = f"{loan}@{node.lo}"
+                shadow already: bool = false
+                shadow ei: int = 0
+                while ei < emitted.len() {
+                    if emitted.get(ei) == key { already = true }
+                    ei += 1
+                }
+                if !already {
+                    if root == loan && ctx.loan_mut.get(li) {
+                        atom origins: Vec<str> = loan_origins_at(ctx, loan, i)
+                        shadow origin: str = ""
+                        if origins.len() > 0 { origin = origins.get(0) }
+                        if origin != "" {
+                            diag_emit(diags, "XP3020", f"mutating through local `mut_ref` loan `{loan}` would be a lost write: a local borrow binding is a snapshot, not an alias of `{origin}`", node.lo, node.hi)
+                            emitted.push(key)
+                        }
+                    } else {
+                        atom origins: Vec<str> = loan_origins_at(ctx, loan, i)
+                        shadow oi: int = 0
+                        while oi < origins.len() {
+                            if own_places_overlap(origins.get(oi), place) {
+                                if loan_live_after(ctx, loan, i) {
+                                    diag_emit(diags, "XP3020", f"{ctx.ev_aux.get(i)} `{place}` while loan `{loan}` of `{origins.get(oi)}` is still live: the loan would observe stale storage", node.lo, node.hi)
+                                    emitted.push(key)
+                                }
+                                oi = origins.len()
+                            }
+                            oi += 1
+                        }
+                    }
+                }
+                li += 1
+            }
+        }
+        i += 1
+    }
+    return emitted.len()
+}
+
+pulse loan_collect_stores(ctx: mut_ref LoanCtx, nodes: ref Vec<Node>, module: int) -> int {
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && node.b >= 0 {
+            shadow params: Vec<str> = spawn Vec<str> {}
+            shadow param: int = node.a
+            while param >= 0 {
+                params.push(nodes.get(param).text)
+                param = nodes.get(param).c
+            }
+            shadow stack: Vec<int> = spawn Vec<int> {}
+            stack.push(node.b)
+            while stack.len() > 0 {
+                atom cur: int = stack.get(stack.len() - 1)
+                stack.pop()
+                if cur >= 0 && cur < nodes.len() {
+                    atom cnode = nodes.get(cur)
+                    if cnode.kind == ND_ASSIGN && cnode.text == "=" {
+                        atom target_root: str = own_place_root(own_place_of(nodes, cnode.a))
+                        atom rhs_root: str = own_place_root(own_place_of(nodes, cnode.b))
+                        shadow ti: int = 0
+                        shadow ri: int = -1
+                        shadow target_is_param: bool = false
+                        while ti < params.len() {
+                            if params.get(ti) == rhs_root { ri = ti }
+                            if params.get(ti) == target_root { target_is_param = true }
+                            ti += 1
+                        }
+                        if target_is_param && ri >= 0 {
+                            ctx.store_callee.push(node.text)
+                            ctx.store_param.push(ri)
+                        }
+                    }
+                    if cnode.kind != ND_CLOSURE && cnode.kind != ND_PULSE {
+                        stack.push(cnode.a)
+                        stack.push(cnode.b)
+                        stack.push(cnode.c)
+                    }
+                }
+            }
+        }
+        item = node.c
+    }
+    return ctx.store_callee.len()
+}
+
+pulse loan_check_pulse(ctx: mut_ref LoanCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    shadow saved_placeholders: Vec<str> = ctx.placeholders
+    shadow saved_return: str = ctx.return_qual
+    ctx.placeholders = spawn Vec<str> {}
+    shadow param: int = node.a
+    while param >= 0 {
+        atom pnode = nodes.get(param)
+        atom qual: str = own_qualifier(pnode.aux)
+        if qual == "ref" || qual == "mut_ref" || pnode.text == "self" {
+            ctx.placeholders.push(pnode.text)
+        }
+        param = pnode.c
+    }
+    ctx.return_qual = own_qualifier(node.aux)
+    shadow saved_loans: int = ctx.loan_names.len()
+    shadow saved_events: int = ctx.ev_kind.len()
+    if node.b >= 0 {
+        loan_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags)
+    }
+    loan_judge(ctx, nodes, diags)
+    while ctx.loan_names.len() > saved_loans {
+        ctx.loan_names.pop()
+        ctx.loan_mut.pop()
+        ctx.loan_decl.pop()
+    }
+    while ctx.ev_kind.len() > saved_events {
+        ctx.ev_kind.pop()
+        ctx.ev_name.pop()
+        ctx.ev_aux.pop()
+        ctx.ev_node.pop()
+        ctx.ev_path.pop()
+        ctx.ev_loops.pop()
+    }
+    ctx.placeholders = saved_placeholders
+    ctx.return_qual = saved_return
+    return 1
+}
+
+pulse borrowck_loans_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    if module < 0 { return 0 }
+    shadow ctx: LoanCtx = spawn LoanCtx {}
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE {
+            shadow params: str = ""
+            shadow param: int = node.a
+            while param >= 0 {
+                atom qual: str = own_qualifier(nodes.get(param).aux)
+                if params == "" { params = qual } else { params = f"{params},{qual}" }
+                param = nodes.get(param).c
+            }
+            ctx.sig_names.push(node.text)
+            ctx.sig_params.push(params)
+        }
+        item = node.c
+    }
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom enode2 = nodes.get(item)
+        if enode2.kind == ND_ENUM {
+            shadow vcount: int = 0
+            shadow variant: int = enode2.a
+            while variant >= 0 {
+                vcount += 1
+                variant = nodes.get(variant).c
+            }
+            ctx.enum_variants.push(f"{enode2.text}={vcount}")
+        }
+        item = enode2.c
+    }
+    loan_collect_stores(ctx, nodes, module)
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && node.b >= 0 {
+            loan_check_pulse(ctx, nodes, item, diags)
+        } else { if node.kind == ND_IMPL || node.kind == ND_NEXUS {
+            shadow method: int = node.a
+            while method >= 0 {
+                if nodes.get(method).b >= 0 {
+                    loan_check_pulse(ctx, nodes, method, diags)
+                }
+                method = nodes.get(method).c
+            }
+        } }
+        item = node.c
+    }
+    return 1
+}
