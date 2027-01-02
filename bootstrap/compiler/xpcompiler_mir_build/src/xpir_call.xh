@@ -1,0 +1,527 @@
+// xpcompiler_mir_build/xpir_call -- XPIR call, pipeline
+// and assignment lowering: named and generic pulses,
+// receiver and associated methods, container and string
+// builtins, closure calls, cast, and the assignment
+// shapes (field/index places, compound operators, the
+// string-append fast path).
+
+pulse xpir_join(first: str, rest: str) -> str {
+    if first == "" { return rest }
+    if rest == "" { return first }
+    return f"{first} {rest}"
+}
+
+pulse xpir_generic_target(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, sig_node: int, base: str, names: ref Vec<str>, vals: ref Vec<str>, own_count: int) -> str {
+    if own_count == 0 { return base }
+    shadow args: Vec<str> = spawn Vec<str> {}
+    shadow i: int = names.len() - own_count
+    while i < names.len() {
+        if i >= vals.len() || vals.get(i) == "" {
+            xpir_fail(ctx, f"generic argument {names.get(i)} of {base}")
+            return ""
+        }
+        args.push(xpir_display_ty(ctx, vals.get(i)))
+        i += 1
+    }
+    atom mangled: str = xpir_mangle(base, args)
+    xpir_demand(ctx, "pulse", mangled, sig_node, xpir_subst_encode(names, vals), base)
+    return mangled
+}
+
+pulse xpir_own_generic_count(nodes: ref Vec<Node>, sig_node: int) -> int {
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    generics_parse(nodes.get(sig_node).generics, names, bounds)
+    return names.len()
+}
+
+pulse xpir_named_call(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, expected: str, pulse_node: int, base: str, arg_first: int, prefix: str) -> str {
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow vals: Vec<str> = spawn Vec<str> {}
+    shadow none: Vec<str> = spawn Vec<str> {}
+    xpir_infer_generics(ctx, nodes, pulse_node, nodes.get(idx), arg_first, expected, none, none, names, vals)
+    shadow params: Vec<str> = spawn Vec<str> {}
+    xpir_sig_params(ctx, nodes, pulse_node, params)
+    shadow applied: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < params.len() {
+        applied.push(xpir_apply_subst(params.get(i), names, vals))
+        i += 1
+    }
+    atom args: str = xpir_args(ctx, nodes, arg_first, applied)
+    if ctx.error != "" { return "" }
+    shadow target: str = xpir_generic_target(ctx, nodes, pulse_node, base, names, vals, xpir_own_generic_count(nodes, pulse_node))
+    if ctx.error != "" { return "" }
+    return xpir_call_line(ctx, xpir_join(prefix, args), target)
+}
+
+pulse xpir_method_call(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, expected: str, recv_idx: int, recv_ty: str, method_name: str, arg_first: int) -> str {
+    atom bare: str = xpir_strip_qual(recv_ty)
+    shadow impl_out: Vec<int> = spawn Vec<int> {}
+    atom method: int = xpir_find_method(ctx, nodes, bare, method_name, false, impl_out)
+    if method < 0 { return "" }
+    shadow base_names: Vec<str> = spawn Vec<str> {}
+    shadow base_vals: Vec<str> = spawn Vec<str> {}
+    xpir_method_subst(ctx, nodes, impl_out.get(0), bare, base_names, base_vals)
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow vals: Vec<str> = spawn Vec<str> {}
+    xpir_infer_generics(ctx, nodes, method, nodes.get(idx), arg_first, expected, base_names, base_vals, names, vals)
+    atom recv_node = nodes.get(recv_idx)
+    shadow obj_ptr: str = ""
+    shadow primitive: bool = xpir_self_slot(ctx, bare) == "%__self"
+    if primitive {
+        obj_ptr = xpir_expr(ctx, nodes, recv_idx, recv_ty)
+        if ctx.error != "" { return "" }
+    } else { if recv_node.kind == ND_FIELD {
+        shadow base: str = xpir_place_base(ctx, nodes, recv_node.a)
+        if ctx.error != "" { return "" }
+        obj_ptr = xpir_temp(ctx)
+        xpir_line(ctx, f"  {obj_ptr} = gepaddr {base} ; {recv_node.text}")
+    } else { if recv_node.kind == ND_IDENT && recv_node.text == "self" && xpir_local_index(ctx, "self") >= 0 {
+        obj_ptr = "%self"
+    } else { if recv_node.kind == ND_CALL {
+        atom obj_reg: str = xpir_expr(ctx, nodes, recv_idx, recv_ty)
+        if ctx.error != "" { return "" }
+        atom slot: str = xpir_temp(ctx)
+        xpir_line(ctx, f"  {slot} = alloca ; {xpir_display_ty(ctx, recv_ty)}")
+        xpir_line(ctx, f"  store {obj_reg} {slot} ; method_receiver_copy")
+        obj_ptr = xpir_temp(ctx)
+        xpir_line(ctx, f"  {obj_ptr} = addrof {slot}")
+    } else {
+        atom obj_reg: str = xpir_expr(ctx, nodes, recv_idx, recv_ty)
+        if ctx.error != "" { return "" }
+        obj_ptr = xpir_temp(ctx)
+        xpir_line(ctx, f"  {obj_ptr} = addrof {obj_reg}")
+    } } } }
+    shadow params: Vec<str> = spawn Vec<str> {}
+    xpir_sig_params(ctx, nodes, method, params)
+    shadow applied: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < params.len() {
+        applied.push(xpir_apply_subst(params.get(i), names, vals))
+        i += 1
+    }
+    atom args: str = xpir_args(ctx, nodes, arg_first, applied)
+    if ctx.error != "" { return "" }
+    shadow recv_args: Vec<str> = spawn Vec<str> {}
+    atom recv_head: str = xpir_type_args(bare, recv_args)
+    shadow target: str = ""
+    atom impl_node: int = impl_out.get(0)
+    if nodes.get(impl_node).generics != "" || recv_args.len() > 0 {
+        atom display: str = xpir_demand_type(ctx, nodes, bare)
+        target = f"{display}::{method_name}"
+        // A generic method on a generic receiver is its own
+        // specialisation, demanded with the full substitution.
+        if xpir_own_generic_count(nodes, method) > 0 {
+            target = xpir_generic_target(ctx, nodes, method, target, names, vals, xpir_own_generic_count(nodes, method))
+            if ctx.error != "" { return "" }
+        } else {
+            xpir_demand(ctx, "method", target, method, xpir_subst_encode(names, vals), bare)
+        }
+    } else {
+        if primitive { target = f"{bare}__{method_name}" } else { target = f"{bare}::{method_name}" }
+        if xpir_own_generic_count(nodes, method) > 0 {
+            target = xpir_generic_target(ctx, nodes, method, target, names, vals, xpir_own_generic_count(nodes, method))
+            if ctx.error != "" { return "" }
+        }
+    }
+    return xpir_call_line(ctx, xpir_join(obj_ptr, args), target)
+}
+
+pulse xpir_call(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    if callee.kind == ND_IDENT {
+        if callee.text == "cast" {
+            if node.b < 0 || nodes.get(node.b).c < 0 {
+                xpir_fail(ctx, "cast without a target type")
+                return ""
+            }
+            atom src_ty: str = xpir_expr_ty(ctx, nodes, node.b, "")
+            atom operand: str = xpir_expr(ctx, nodes, node.b, "")
+            if ctx.error != "" { return "" }
+            atom target_ty: str = xpir_norm_ty(nodes.get(nodes.get(node.b).c).text)
+            atom temp: str = xpir_temp(ctx)
+            shadow omit_from: bool = src_ty == ""
+            if nodes.get(node.b).kind == ND_IDENT {
+                atom src_local: int = xpir_local_index(ctx, nodes.get(node.b).text)
+                if src_local >= 0 {
+                    shadow pbi: int = 0
+                    while pbi < ctx.propagate_bound.len() {
+                        if ctx.propagate_bound.get(pbi) == ctx.local_slots.get(src_local) { omit_from = true }
+                        pbi += 1
+                    }
+                }
+            }
+            if omit_from {
+                xpir_line(ctx, f"  {temp} = call {operand} ; ty={target_ty} ; $cast")
+            } else {
+                xpir_line(ctx, f"  {temp} = call {operand} ; ty={target_ty} ; from={xpir_strip_qual(src_ty)} ; $cast")
+            }
+            return temp
+        }
+        if callee.text == "panic" {
+            shadow params: Vec<str> = spawn Vec<str> {}
+            params.push("str")
+            atom args: str = xpir_args(ctx, nodes, node.b, params)
+            if ctx.error != "" { return "" }
+            return xpir_call_line(ctx, args, "panic")
+        }
+        atom local: int = xpir_local_index(ctx, callee.text)
+        if local >= 0 {
+            atom fn_ty: str = ctx.local_tys.get(local)
+            shadow params: Vec<str> = spawn Vec<str> {}
+            xpir_fn_parts(fn_ty, params)
+            atom args: str = xpir_args(ctx, nodes, node.b, params)
+            if ctx.error != "" { return "" }
+            atom temp: str = xpir_temp(ctx)
+            xpir_line(ctx, f"  {temp} = callclosure {xpir_join(ctx.local_slots.get(local), args)} ; {fn_ty}")
+            return temp
+        }
+        atom pulse_node: int = defs_pulse(ctx.db, callee.text)
+        if pulse_node >= 0 {
+            return xpir_named_call(ctx, nodes, idx, expected, pulse_node, callee.text, node.b, "")
+        }
+        if ty_is_simd_name(callee.text) {
+            shadow lane_params: Vec<str> = spawn Vec<str> {}
+            shadow lane_i: int = 0
+            while lane_i < 4 {
+                lane_params.push(ty_simd_elem(callee.text))
+                lane_i += 1
+            }
+            atom lane_args: str = xpir_args(ctx, nodes, node.b, lane_params)
+            if ctx.error != "" { return "" }
+            return xpir_call_line(ctx, lane_args, callee.text)
+        }
+        xpir_fail(ctx, f"call to {callee.text}")
+        return ""
+    }
+    if callee.kind == ND_FIELD {
+        atom recv = nodes.get(callee.a)
+        if recv.kind == ND_IDENT && xpir_local_index(ctx, recv.text) < 0 && xpir_global_index(ctx, recv.text) < 0 {
+            if defs_enum(ctx.db, recv.text) >= 0 || recv.text == "Option" || recv.text == "Result" {
+                atom enum_ty: str = xpir_variant_ty(ctx, nodes, idx, expected)
+                atom display: str = xpir_demand_type(ctx, nodes, enum_ty)
+                shadow payload: Vec<str> = spawn Vec<str> {}
+                atom enum_node: int = defs_enum(ctx.db, recv.text)
+                if enum_node >= 0 {
+                    atom variant: int = defs_child(nodes, enum_node, callee.text)
+                    if variant >= 0 && nodes.get(variant).aux != "" {
+                        shadow raw: Vec<str> = spawn Vec<str> {}
+                        tc_split_payload(nodes.get(variant).aux, raw)
+                        shadow names: Vec<str> = spawn Vec<str> {}
+                        shadow bounds: Vec<str> = spawn Vec<str> {}
+                        generics_parse(nodes.get(enum_node).generics, names, bounds)
+                        shadow args: Vec<str> = spawn Vec<str> {}
+                        xpir_type_args(enum_ty, args)
+                        shadow i: int = 0
+                        while i < raw.len() {
+                            payload.push(xpir_apply_subst(xpir_ty(ctx, raw.get(i)), names, args))
+                            i += 1
+                        }
+                    }
+                }
+                atom args: str = xpir_args(ctx, nodes, node.b, payload)
+                if ctx.error != "" { return "" }
+                atom temp: str = xpir_temp(ctx)
+                if args == "" {
+                    xpir_line(ctx, f"  {temp} = spawn ; {display}::{callee.text}")
+                } else {
+                    xpir_line(ctx, f"  {temp} = spawn {args} ; {display}::{callee.text}")
+                }
+                return temp
+            }
+            if callee.assoc == 1 {
+                shadow impl_out: Vec<int> = spawn Vec<int> {}
+                atom method: int = xpir_find_method(ctx, nodes, recv.text, callee.text, true, impl_out)
+                if method >= 0 {
+                    shadow base_names: Vec<str> = spawn Vec<str> {}
+                    shadow base_vals: Vec<str> = spawn Vec<str> {}
+                    xpir_method_subst(ctx, nodes, impl_out.get(0), recv.text, base_names, base_vals)
+                    shadow names: Vec<str> = spawn Vec<str> {}
+                    shadow vals: Vec<str> = spawn Vec<str> {}
+                    xpir_infer_generics(ctx, nodes, method, node, node.b, expected, base_names, base_vals, names, vals)
+                    shadow params: Vec<str> = spawn Vec<str> {}
+                    xpir_sig_params(ctx, nodes, method, params)
+                    shadow applied: Vec<str> = spawn Vec<str> {}
+                    shadow i: int = 0
+                    while i < params.len() {
+                        applied.push(xpir_apply_subst(params.get(i), names, vals))
+                        i += 1
+                    }
+                    atom args: str = xpir_args(ctx, nodes, node.b, applied)
+                    if ctx.error != "" { return "" }
+                    shadow base: str = f"{xpir_display_ty(ctx, recv.text)}__{callee.text}"
+                    shadow recv_args: Vec<str> = spawn Vec<str> {}
+                    xpir_type_args(recv.text, recv_args)
+                    if recv_args.len() > 0 && xpir_own_generic_count(nodes, method) == 0 {
+                        xpir_demand(ctx, "assoc", base, method, xpir_subst_encode(names, vals), recv.text)
+                    }
+                    if xpir_own_generic_count(nodes, method) > 0 {
+                        base = xpir_generic_target(ctx, nodes, method, base, names, vals, xpir_own_generic_count(nodes, method))
+                        if ctx.error != "" { return "" }
+                    }
+                    return xpir_call_line(ctx, args, base)
+                }
+            }
+            xpir_fail(ctx, f"call to {recv.text}.{callee.text}")
+            return ""
+        }
+        atom recv_ty: str = xpir_expr_ty(ctx, nodes, callee.a, "")
+        atom bare: str = xpir_strip_qual(recv_ty)
+        shadow recv_args: Vec<str> = spawn Vec<str> {}
+        atom head: str = xpir_type_args(bare, recv_args)
+        if head == "Vec" || head == "Map" || head == "Set" {
+            shadow ptr_out: Vec<bool> = spawn Vec<bool> {}
+            atom recv_operand: str = xpir_coll_receiver(ctx, nodes, callee.a, recv_ty, ptr_out)
+            if ctx.error != "" { return "" }
+            shadow params: Vec<str> = spawn Vec<str> {}
+            atom args: str = xpir_args(ctx, nodes, node.b, params)
+            if ctx.error != "" { return "" }
+            shadow marker: str = "$coll:"
+            if ptr_out.get(0) { marker = "$collptr:" }
+            atom temp: str = xpir_temp(ctx)
+            xpir_line(ctx, f"  {temp} = call {xpir_join(recv_operand, args)} ; ty={xpir_norm_ty(bare)} ; {marker}{callee.text}")
+            return temp
+        }
+        if head == "str" || ty_is_extended_name(head) {
+            atom impl_result: str = xpir_method_call(ctx, nodes, idx, expected, callee.a, recv_ty, callee.text, node.b)
+            if ctx.error != "" { return "" }
+            if impl_result != "" { return impl_result }
+        }
+        if head == "str" {
+            atom recv_operand: str = xpir_expr(ctx, nodes, callee.a, "str")
+            if ctx.error != "" { return "" }
+            shadow params: Vec<str> = spawn Vec<str> {}
+            atom args: str = xpir_args(ctx, nodes, node.b, params)
+            if ctx.error != "" { return "" }
+            shadow target: str = ""
+            if callee.text == "len" { target = "xp_str_len" }
+            if callee.text == "byte_at" { target = "xp_str_byte_at" }
+            if callee.text == "char_at" { target = "xp_str_char_at" }
+            if callee.text == "char_len_at" { target = "xp_str_char_len_at" }
+            if callee.text == "slice" { target = "xp_str_slice" }
+            if target == "" {
+                xpir_fail(ctx, f"str method {callee.text}")
+                return ""
+            }
+            return xpir_call_line(ctx, xpir_join(recv_operand, args), target)
+        }
+        if ty_is_extended_name(head) {
+            atom recv_operand: str = xpir_expr(ctx, nodes, callee.a, recv_ty)
+            if ctx.error != "" { return "" }
+            shadow params: Vec<str> = spawn Vec<str> {}
+            atom args: str = xpir_args(ctx, nodes, node.b, params)
+            if ctx.error != "" { return "" }
+            atom gep_temp: str = xpir_temp(ctx)
+            xpir_line(ctx, f"  {gep_temp} = gep {recv_operand} ; {callee.text}")
+            atom temp: str = xpir_temp(ctx)
+            if args == "" {
+                xpir_line(ctx, f"  {temp} = call ; {gep_temp}")
+            } else {
+                xpir_line(ctx, f"  {temp} = call {args} ; {gep_temp}")
+            }
+            return temp
+        }
+        atom method_result: str = xpir_method_call(ctx, nodes, idx, expected, callee.a, recv_ty, callee.text, node.b)
+        if ctx.error != "" { return "" }
+        if method_result != "" { return method_result }
+        // Closure field call.
+        atom field_ty: str = xpir_expr_ty(ctx, nodes, node.a, "")
+        if str_starts_with(xpir_strip_qual(field_ty), "pulse(") {
+            atom callee_operand: str = xpir_expr(ctx, nodes, node.a, field_ty)
+            if ctx.error != "" { return "" }
+            shadow params: Vec<str> = spawn Vec<str> {}
+            xpir_fn_parts(field_ty, params)
+            atom args: str = xpir_args(ctx, nodes, node.b, params)
+            if ctx.error != "" { return "" }
+            atom temp: str = xpir_temp(ctx)
+            xpir_line(ctx, f"  {temp} = callclosure {xpir_join(callee_operand, args)} ; {field_ty}")
+            return temp
+        }
+        xpir_fail(ctx, f"method {callee.text} on {recv_ty}")
+        return ""
+    }
+    // General callee: closure value, lambda, call result.
+    atom callee_ty: str = xpir_expr_ty(ctx, nodes, node.a, "")
+    if str_starts_with(xpir_strip_qual(callee_ty), "pulse(") {
+        atom callee_operand: str = xpir_expr(ctx, nodes, node.a, callee_ty)
+        if ctx.error != "" { return "" }
+        shadow params: Vec<str> = spawn Vec<str> {}
+        xpir_fn_parts(callee_ty, params)
+        atom args: str = xpir_args(ctx, nodes, node.b, params)
+        if ctx.error != "" { return "" }
+        atom temp: str = xpir_temp(ctx)
+        if args == "" {
+            xpir_line(ctx, f"  {temp} = callclosure {callee_operand} ; {callee_ty}")
+        } else {
+            xpir_line(ctx, f"  {temp} = callclosure {callee_operand} {args} ; {callee_ty}")
+        }
+        return temp
+    }
+    xpir_fail(ctx, "call through a non-closure value")
+    return ""
+}
+
+pulse xpir_pipeline(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    atom target = nodes.get(node.b)
+    if target.kind == ND_IDENT && xpir_local_index(ctx, target.text) < 0 {
+        atom pulse_node: int = defs_pulse(ctx.db, target.text)
+        if pulse_node >= 0 {
+            atom lhs: str = xpir_expr(ctx, nodes, node.a, "")
+            if ctx.error != "" { return "" }
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow vals: Vec<str> = spawn Vec<str> {}
+            shadow none: Vec<str> = spawn Vec<str> {}
+            xpir_infer_generics(ctx, nodes, pulse_node, node, node.a, expected, none, none, names, vals)
+            atom target_name: str = xpir_generic_target(ctx, nodes, pulse_node, target.text, names, vals, xpir_own_generic_count(nodes, pulse_node))
+            if ctx.error != "" { return "" }
+            return xpir_call_line(ctx, lhs, target_name)
+        }
+    }
+    atom lhs: str = xpir_expr(ctx, nodes, node.a, "")
+    if ctx.error != "" { return "" }
+    atom target_ty: str = xpir_expr_ty(ctx, nodes, node.b, "")
+    atom callee_operand: str = xpir_expr(ctx, nodes, node.b, target_ty)
+    if ctx.error != "" { return "" }
+    atom temp: str = xpir_temp(ctx)
+    xpir_line(ctx, f"  {temp} = callclosure {callee_operand} {lhs} ; {target_ty}")
+    return temp
+}
+
+pulse xpir_pure_expr(nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 { return true }
+    atom node = nodes.get(idx)
+    if node.kind == ND_CALL || node.kind == ND_ASSIGN || node.kind == ND_AMBIENT { return false }
+    if !xpir_pure_expr(nodes, node.a) { return false }
+    if !xpir_pure_expr(nodes, node.b) { return false }
+    return true
+}
+
+pulse xpir_same_place(nodes: ref Vec<Node>, a: int, b: int) -> bool {
+    if a < 0 || b < 0 { return false }
+    atom left = nodes.get(a)
+    atom right = nodes.get(b)
+    if left.kind != right.kind { return false }
+    if left.kind == ND_IDENT { return left.text == right.text }
+    if left.kind == ND_FIELD {
+        return left.text == right.text && xpir_same_place(nodes, left.a, right.a)
+    }
+    if left.kind == ND_INDEX {
+        atom left_index = nodes.get(left.b)
+        atom right_index = nodes.get(right.b)
+        return xpir_same_place(nodes, left.a, right.a) && left_index.kind == right_index.kind && left_index.text == right_index.text && (left_index.kind == ND_IDENT || left_index.kind == ND_INT)
+    }
+    return false
+}
+
+pulse xpir_compound(ctx: mut_ref XpirCtx, op: str, cur: str, rhs: str, ty: str) -> str {
+    shadow binop: str = op.slice(0, 1)
+    if op == "<<=" { binop = "<<" }
+    if op == ">>=" { binop = ">>" }
+    shadow opcode: str = xpir_binary_op(binop)
+    if opcode == "" { opcode = "add" }
+    atom temp: str = xpir_temp(ctx)
+    shadow ty_comment: str = ""
+    if xpir_is_sized_ty(ty) && (binop == "+" || binop == "-" || binop == "*" || binop == "/" || binop == "%" || binop == "<<" || binop == ">>" || binop == "&" || binop == "|" || binop == "^") {
+        ty_comment = f"ty={xpir_strip_qual(ty)} ; "
+    }
+    xpir_line(ctx, f"  {temp} = {opcode} {cur} {rhs} ; {ty_comment}{binop}")
+    return temp
+}
+
+pulse xpir_assign(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom lhs = nodes.get(node.a)
+    shadow compound: bool = node.text.len() >= 2 && node.text.slice(node.text.len() - 1, node.text.len()) == "="
+    shadow append_rhs: int = -1
+    if node.text == "+=" {
+        append_rhs = node.b
+    } else { if node.text == "=" {
+        atom rhs = nodes.get(node.b)
+        if rhs.kind == ND_BINARY && rhs.text == "+" && xpir_same_place(nodes, node.a, rhs.a) && xpir_pure_expr(nodes, rhs.b) {
+            append_rhs = rhs.b
+        }
+    } }
+    if lhs.kind == ND_INDEX {
+        atom recv_ty: str = xpir_expr_ty(ctx, nodes, lhs.a, "")
+        shadow recv_args: Vec<str> = spawn Vec<str> {}
+        atom head: str = xpir_type_args(recv_ty, recv_args)
+        if ty_is_simd_name(head) {
+            atom rhs: str = xpir_expr(ctx, nodes, node.b, "")
+            if ctx.error != "" { return "" }
+            atom obj: str = xpir_expr(ctx, nodes, lhs.a, recv_ty)
+            if ctx.error != "" { return "" }
+            atom index: str = xpir_expr(ctx, nodes, lhs.b, "int")
+            if ctx.error != "" { return "" }
+            shadow value: str = rhs
+            if compound {
+                atom cur: str = xpir_temp(ctx)
+                xpir_line(ctx, f"  {cur} = call {obj} {index} ; ty={head} ; $simd:lane")
+                value = xpir_compound(ctx, node.text, cur, rhs, ty_simd_elem(head))
+            }
+            atom updated: str = xpir_temp(ctx)
+            xpir_line(ctx, f"  {updated} = call {obj} {index} {value} ; ty={head} ; $simd:with_lane")
+            atom place: str = xpir_place_base(ctx, nodes, lhs.a)
+            if ctx.error != "" { return "" }
+            xpir_line(ctx, f"  store {updated} {place}")
+            return value
+        }
+        if head != "Vec" {
+            xpir_fail(ctx, f"index assignment on {recv_ty}")
+            return ""
+        }
+        atom elem_ty: str = xpir_expr_ty(ctx, nodes, node.a, "")
+        shadow str_append: bool = append_rhs >= 0 && elem_ty == "str"
+        shadow rhs_idx: int = node.b
+        if str_append { rhs_idx = append_rhs }
+        atom rhs: str = xpir_expr(ctx, nodes, rhs_idx, elem_ty)
+        if ctx.error != "" { return "" }
+        shadow ptr_out: Vec<bool> = spawn Vec<bool> {}
+        atom obj: str = xpir_coll_receiver(ctx, nodes, lhs.a, recv_ty, ptr_out)
+        if ctx.error != "" { return "" }
+        atom index: str = xpir_expr(ctx, nodes, lhs.b, "int")
+        if ctx.error != "" { return "" }
+        if str_append {
+            atom temp: str = xpir_temp(ctx)
+            shadow marker: str = "$str_append_at"
+            if ptr_out.get(0) { marker = "$str_append_at_ptr" }
+            xpir_line(ctx, f"  {temp} = call {obj} {index} {rhs} ; {marker}")
+            return temp
+        }
+        shadow value: str = rhs
+        if compound {
+            atom cur: str = xpir_temp(ctx)
+            shadow marker: str = "$coll:get"
+            if ptr_out.get(0) { marker = "$collptr:get" }
+            xpir_line(ctx, f"  {cur} = call {obj} {index} ; ty={xpir_norm_ty(recv_ty)} ; {marker}")
+            value = xpir_compound(ctx, node.text, cur, rhs, elem_ty)
+        }
+        atom temp: str = xpir_temp(ctx)
+        shadow marker: str = "$coll:set"
+        if ptr_out.get(0) { marker = "$collptr:set" }
+        xpir_line(ctx, f"  {temp} = call {obj} {index} {value} ; {marker}")
+        return temp
+    }
+    atom lhs_ty: str = xpir_expr_ty(ctx, nodes, node.a, "")
+    if append_rhs >= 0 && lhs_ty == "str" && (lhs.kind == ND_IDENT || lhs.kind == ND_FIELD) {
+        atom rhs: str = xpir_expr(ctx, nodes, append_rhs, "str")
+        if ctx.error != "" { return "" }
+        atom place: str = xpir_expr(ctx, nodes, node.a, "")
+        if ctx.error != "" { return "" }
+        xpir_line(ctx, f"  store {rhs} {place} ; str_append")
+        return place
+    }
+    atom rhs: str = xpir_expr(ctx, nodes, node.b, lhs_ty)
+    if ctx.error != "" { return "" }
+    atom place: str = xpir_place(ctx, nodes, node.a)
+    if ctx.error != "" { return "" }
+    if compound {
+        shadow value: str = xpir_compound(ctx, node.text, place, rhs, lhs_ty)
+        xpir_line(ctx, f"  store {value} {place}")
+        return value
+    }
+    xpir_line(ctx, f"  store {rhs} {place}")
+    return rhs
+}
