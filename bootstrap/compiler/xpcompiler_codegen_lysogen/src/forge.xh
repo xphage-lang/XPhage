@@ -1,0 +1,834 @@
+// xpcompiler_codegen_lysogen/forge -- forge (struct-like)
+// values and the shared aggregate machinery enum.xh builds
+// on: the declaration registry, lazy validation, layout,
+// default construction, deep copy, structural equality /
+// ordering, spawn literals, field access and assignment
+// places, plus the char formatting helper.
+//
+// Representation: a forge/enum value is a heap ptr
+// (malloc, leaked like this backend's strings) to 8-byte
+// member slots -- forge field i at offset i*8, an enum's
+// tag at 0 and payload slots after it (enum.xh). Every
+// value store deep-copies the aggregate and a value
+// parameter is copied in the callee prologue, so copy
+// semantics match stage 0 exactly, nested aggregates
+// included. A ref/mut_ref parameter aliases the caller's
+// aggregate ptr: field mutation (a desugared nexus
+// method's mut_ref self included) is visible to the
+// caller, and whole-value assignment copies into the
+// caller's aggregate. Returning an aggregate hands back
+// the ptr; the caller's store copies it, as every store
+// does.
+//
+// Stack discipline: an aggregate ptr rides in rax like
+// every integer-class value. Copy/assign/compare take
+// their two operands on the expression stack (dst/rhs at
+// [rsp], src/lhs at [rsp+8] on entry) and leave the stack
+// balanced, reloading base pointers from those slots
+// after any nested evaluation, so caller-saved registers
+// never carry a value across a call. ctx.depth tracks
+// every push, keeping libc call alignment exact.
+//
+// Field defaults evaluate at each construction in
+// declaration order before spawn's named fields overwrite
+// in source order. A by-value cycle has no finite layout
+// and fails loudly with the cycle named; recursion
+// through Vec/Map/Set or a closure type names that
+// unsupported field/payload type instead.
+
+// ---- memory operands ---------------------------------------
+// mov dst, [base+disp] / mov [base+disp], src /
+// lea dst, [base+disp], 64-bit, disp8 or disp32.
+
+pulse lys_mem_operand(ctx: mut_ref LysCtx, reg: int, base: int, disp: int) -> int {
+    if disp >= -128 && disp <= 127 {
+        lys_modrm(ctx, 1, reg, base)
+        // rm=100 (rsp/r12) takes a SIB byte: no index,
+        // base as written.
+        if (base & 7) == 4 { lys_e(ctx, 36) }
+        lys_e(ctx, disp)
+    } else {
+        lys_modrm(ctx, 2, reg, base)
+        if (base & 7) == 4 { lys_e(ctx, 36) }
+        lys_e32(ctx, disp)
+    }
+    return ctx.text.len()
+}
+
+pulse lys_load_mem(ctx: mut_ref LysCtx, dst: int, base: int, disp: int) -> int {
+    lys_rex(ctx, dst, base)
+    lys_e(ctx, 139)
+    return lys_mem_operand(ctx, dst, base, disp)
+}
+
+pulse lys_store_mem(ctx: mut_ref LysCtx, src: int, base: int, disp: int) -> int {
+    lys_rex(ctx, src, base)
+    lys_e(ctx, 137)
+    return lys_mem_operand(ctx, src, base, disp)
+}
+
+// mov [base+disp], al -- one byte (the char helper's
+// UTF-8 output; a 64-bit store would clobber the next
+// bytes and run past the small buffer).
+pulse lys_store_mem_byte(ctx: mut_ref LysCtx, base: int, disp: int) -> int {
+    if base >= 8 { lys_e(ctx, 65) }
+    lys_e(ctx, 136)
+    return lys_mem_operand(ctx, 0, base, disp)
+}
+
+// add rax, imm32.
+pulse lys_add_rax_imm32(ctx: mut_ref LysCtx, value: int) -> int {
+    lys_e(ctx, 72)
+    lys_e(ctx, 5)
+    lys_e32(ctx, value)
+    return ctx.text.len()
+}
+
+// movsd xmm0, [base+disp] / movsd [base+disp], xmm0.
+pulse lys_movsd_load_mem(ctx: mut_ref LysCtx, base: int, disp: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 16)
+    return lys_mem_operand(ctx, 0, base, disp)
+}
+
+pulse lys_movsd_store_mem(ctx: mut_ref LysCtx, base: int, disp: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 17)
+    return lys_mem_operand(ctx, 0, base, disp)
+}
+
+// Discard `bytes` of expression stack (depth accounting
+// included).
+pulse lys_drop_stack(ctx: mut_ref LysCtx, bytes: int) -> int {
+    if bytes > 0 {
+        lys_add_rsp(ctx, bytes)
+        ctx.depth -= bytes
+    }
+    return ctx.depth
+}
+
+// ---- declaration registry ----------------------------------
+
+pulse lys_collect_decls(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, module: int) -> int {
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if (node.kind == ND_FORGE || node.kind == ND_ENUM) && node.generics == "" {
+            ctx.decl_name.push(node.text)
+            if node.kind == ND_FORGE {
+                ctx.decl_kind.push("forge")
+            } else {
+                ctx.decl_kind.push("enum")
+            }
+            ctx.decl_node.push(item)
+            ctx.decl_valid.push(0)
+            ctx.decl_scanned.push(0)
+        }
+        item = node.c
+    }
+    return ctx.decl_name.len()
+}
+
+pulse lys_decl_index(ctx: ref LysCtx, name: str) -> int {
+    shadow i: int = 0
+    while i < ctx.decl_name.len() {
+        if ctx.decl_name.get(i) == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+pulse lys_is_aggregate(ctx: ref LysCtx, ty: str) -> bool {
+    return lys_decl_index(ctx, ty) >= 0
+}
+
+pulse lys_is_forge(ctx: ref LysCtx, ty: str) -> bool {
+    atom index: int = lys_decl_index(ctx, ty)
+    if index < 0 { return false }
+    return ctx.decl_kind.get(index) == "forge"
+}
+
+pulse lys_is_enum(ctx: ref LysCtx, ty: str) -> bool {
+    atom index: int = lys_decl_index(ctx, ty)
+    if index < 0 { return false }
+    return ctx.decl_kind.get(index) == "enum"
+}
+
+pulse lys_type_is_ref(ty: str) -> int {
+    atom bare: str = lys_trim(ty)
+    if lys_has_prefix(bare, "ref ") { return 1 }
+    if lys_has_prefix(bare, "mut_ref ") { return 1 }
+    return 0
+}
+
+pulse lys_bare_type(ty: str) -> str {
+    shadow bare: str = lys_trim(ty)
+    if lys_has_prefix(bare, "ref ") { return lys_trim(bare.slice(4, bare.len())) }
+    if lys_has_prefix(bare, "mut_ref ") { return lys_trim(bare.slice(8, bare.len())) }
+    if lys_has_prefix(bare, "own ") { return lys_trim(bare.slice(4, bare.len())) }
+    return bare
+}
+
+// Split a payload type list on top-level commas only.
+pulse lys_split_types(text: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    if lys_trim(text) == "" { return out }
+    shadow depth: int = 0
+    shadow start: int = 0
+    shadow i: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 60 || b == 40 { depth += 1 }
+        if b == 41 { depth -= 1 }
+        if b == 62 && (i == 0 || cast(text.byte_at(i - 1), int) != 45) { depth -= 1 }
+        if b == 44 && depth == 0 {
+            out.push(lys_trim(text.slice(start, i)))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(lys_trim(text.slice(start, text.len())))
+    return out
+}
+
+// Canonical type of a declared type text in this backend
+// (scalar, char, or a forge/enum name), "" when
+// unsupported. Using an aggregate validates it.
+pulse lys_canon_ty(ctx: mut_ref LysCtx, ty: str) -> str {
+    atom scalar: str = lys_norm_ty_quiet(ty)
+    if scalar != "" { return scalar }
+    atom bare: str = lys_bare_type(ty)
+    if lys_is_aggregate(ctx, bare) {
+        lys_validate_decl(ctx, bare, "")
+        if ctx.error != "" { return "" }
+        return bare
+    }
+    return ""
+}
+
+pulse lys_forge_field_type(ctx: mut_ref LysCtx, forge_name: str, field: str) -> str {
+    atom decl: int = lys_decl_index(ctx, forge_name)
+    if decl < 0 { return "" }
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    while item >= 0 {
+        atom fnode = ctx.module_nodes.get(item)
+        if fnode.text == field {
+            if fnode.aux != "" {
+                return lys_canon_ty(ctx, fnode.aux)
+            }
+            if fnode.a >= 0 {
+                return lys_canon_ty(ctx, lys_expr_type(ctx, ctx.module_nodes, fnode.a))
+            }
+            return ""
+        }
+        item = fnode.c
+    }
+    return ""
+}
+
+pulse lys_forge_field_index(ctx: ref LysCtx, forge_name: str, field: str) -> int {
+    atom decl: int = lys_decl_index(ctx, forge_name)
+    if decl < 0 { return -1 }
+    shadow index: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    while item >= 0 {
+        if ctx.module_nodes.get(item).text == field { return index }
+        index += 1
+        item = ctx.module_nodes.get(item).c
+    }
+    return -1
+}
+
+pulse lys_forge_field_count(ctx: ref LysCtx, forge_name: str) -> int {
+    atom decl: int = lys_decl_index(ctx, forge_name)
+    if decl < 0 { return 0 }
+    shadow count: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    while item >= 0 {
+        count += 1
+        item = ctx.module_nodes.get(item).c
+    }
+    return count
+}
+
+// Validate one aggregate declaration: field/payload
+// types supported, no enum discriminants, no by-value
+// cycle. Lazy, so an unreached declaration with an
+// unsupported field is not an obligation.
+pulse lys_validate_decl(ctx: mut_ref LysCtx, name: str, path: str) -> int {
+    if ctx.error != "" { return 0 }
+    atom decl: int = lys_decl_index(ctx, name)
+    if decl < 0 {
+        lys_fail(ctx, f"type {name}")
+        return 0
+    }
+    if ctx.decl_valid.get(decl) == 1 { return 0 }
+    shadow seen: Vec<str> = spawn Vec<str> {}
+    if path != "" { seen = lys_split_params(path) }
+    shadow i: int = 0
+    while i < seen.len() {
+        if seen.get(i) == name {
+            shadow chain: str = ""
+            shadow k: int = 0
+            while k < seen.len() {
+                if chain != "" { chain = f"{chain} -> " }
+                chain = f"{chain}{seen.get(k)}"
+                k += 1
+            }
+            lys_fail(ctx, f"by-value recursive type {chain} -> {name}")
+            return 0
+        }
+        i += 1
+    }
+    shadow next_path: str = name
+    if path != "" { next_path = f"{path}\n{name}" }
+    atom node = ctx.module_nodes.get(ctx.decl_node.get(decl))
+    if ctx.decl_kind.get(decl) == "forge" {
+        shadow field: int = node.a
+        while field >= 0 {
+            atom fnode = ctx.module_nodes.get(field)
+            shadow raw: str = fnode.aux
+            if raw == "" && fnode.a >= 0 {
+                raw = lys_expr_type(ctx, ctx.module_nodes, fnode.a)
+            }
+            if raw == "" {
+                lys_fail(ctx, f"forge field {name}.{fnode.text} without a type")
+                return 0
+            }
+            atom canon: str = lys_norm_ty_quiet(raw)
+            if canon == "" || canon == "void" {
+                atom bare: str = lys_bare_type(raw)
+                if lys_is_aggregate(ctx, bare) {
+                    lys_validate_decl(ctx, bare, next_path)
+                    if ctx.error != "" { return 0 }
+                } else {
+                    lys_fail(ctx, f"type {raw} (field {name}.{fnode.text})")
+                    return 0
+                }
+            }
+            field = fnode.c
+        }
+    } else {
+        if node.a < 0 {
+            lys_fail(ctx, f"enum {name} with no variants")
+            return 0
+        }
+        shadow variant: int = node.a
+        while variant >= 0 {
+            atom vnode = ctx.module_nodes.get(variant)
+            if vnode.a >= 0 {
+                lys_fail(ctx, f"enum discriminant values ({name}.{vnode.text})")
+                return 0
+            }
+            atom payload: Vec<str> = lys_split_types(vnode.aux)
+            shadow pi: int = 0
+            while pi < payload.len() {
+                atom raw: str = payload.get(pi)
+                atom canon: str = lys_norm_ty_quiet(raw)
+                if canon == "" || canon == "void" {
+                    atom bare: str = lys_bare_type(raw)
+                    if lys_is_aggregate(ctx, bare) {
+                        lys_validate_decl(ctx, bare, next_path)
+                        if ctx.error != "" { return 0 }
+                    } else {
+                        lys_fail(ctx, f"type {raw} (payload of {name}.{vnode.text})")
+                        return 0
+                    }
+                }
+                pi += 1
+            }
+            variant = vnode.c
+        }
+    }
+    ctx.decl_valid.set(decl, 1)
+    return 0
+}
+
+// ---- allocation, member load/store -------------------------
+
+// malloc one aggregate of `slots` words (at least one, so
+// an empty forge still has a distinct value); ptr in rax.
+pulse lys_alloc(ctx: mut_ref LysCtx, slots: int) -> int {
+    shadow words: int = slots
+    if words < 1 { words = 1 }
+    lys_mov_imm32(ctx, LYS_RDI, words * 8)
+    lys_call_libc(ctx, "malloc")
+    return 0
+}
+
+// Load member `index` of the aggregate whose ptr is in
+// rax: result in rax (int/bool/char/str/aggregate) or
+// xmm0 (float).
+pulse lys_load_member(ctx: mut_ref LysCtx, ty: str, index: int) -> int {
+    if ty == "float" {
+        lys_movsd_load_mem(ctx, LYS_RAX, index * 8)
+    } else {
+        lys_load_mem(ctx, LYS_RAX, LYS_RAX, index * 8)
+    }
+    return 0
+}
+
+// Store the value in rax/xmm0 into member `index` of the
+// aggregate whose ptr is on top of the expression stack
+// (peeked, not popped), deep-copying an aggregate value
+// first. The base survives on the stack across the copy.
+pulse lys_store_member_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, index: int) -> int {
+    if lys_is_aggregate(ctx, ty) {
+        lys_copy_value(ctx, nodes, ty)
+        if ctx.error != "" { return 0 }
+    }
+    lys_load_rsp(ctx, LYS_RCX, 0)
+    if ty == "float" {
+        lys_movsd_store_mem(ctx, LYS_RCX, index * 8)
+    } else {
+        lys_store_mem(ctx, LYS_RAX, LYS_RCX, index * 8)
+    }
+    return 0
+}
+
+// Store the value in rax/xmm0 into a local slot / global,
+// deep-copying an aggregate value first.
+pulse lys_store_slot_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, slot_disp: int, glob_off: int) -> int {
+    if lys_is_aggregate(ctx, ty) {
+        lys_copy_value(ctx, nodes, ty)
+        if ctx.error != "" { return 0 }
+    }
+    if glob_off >= 0 {
+        if ty == "float" {
+            lys_movsd_store_section(ctx, 0, ".data", glob_off)
+        } else {
+            lys_store_section(ctx, LYS_RAX, ".data", glob_off)
+        }
+    } else {
+        if ty == "float" {
+            lys_movsd_store_rbp(ctx, 0, slot_disp)
+        } else {
+            lys_store_rbp(ctx, LYS_RAX, slot_disp)
+        }
+    }
+    return 0
+}
+
+// ---- default construction, copy, assign --------------------
+
+// Default value of a canonical type in rax/xmm0: scalar
+// zero, forge default-constructed field by field, enum
+// at its first variant (enum.xh). Returns the type.
+pulse lys_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> str {
+    if !lys_is_aggregate(ctx, ty) {
+        lys_load_default(ctx, ty)
+        return ty
+    }
+    lys_validate_decl(ctx, ty, "")
+    if ctx.error != "" { return "" }
+    if lys_is_enum(ctx, ty) {
+        return lys_enum_default_value(ctx, nodes, ty)
+    }
+    lys_alloc(ctx, lys_forge_field_count(ctx, ty))
+    lys_push_rax(ctx)
+    atom decl: int = lys_decl_index(ctx, ty)
+    shadow field: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    shadow index: int = 0
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = lys_forge_field_type(ctx, ty, fnode.text)
+        if fnode.a >= 0 {
+            // Field defaults live in the module arena.
+            shadow module_arena: Vec<Node> = ctx.module_nodes
+            atom value_ty: str = lys_expr(ctx, module_arena, fnode.a)
+            if ctx.error != "" { return "" }
+            lys_convert(ctx, value_ty, field_ty)
+            if ctx.error != "" { return "" }
+        } else {
+            lys_default_value(ctx, nodes, field_ty)
+            if ctx.error != "" { return "" }
+            // A fresh default aggregate is owned as it
+            // stands; store without copying again by
+            // parking the base check in the member store:
+            // aggregate defaults arrive already copied.
+            if lys_is_aggregate(ctx, field_ty) {
+                lys_load_rsp(ctx, LYS_RCX, 0)
+                lys_store_mem(ctx, LYS_RAX, LYS_RCX, index * 8)
+                index += 1
+                field = fnode.c
+                continue
+            }
+        }
+        lys_store_member_stack(ctx, nodes, field_ty, index)
+        if ctx.error != "" { return "" }
+        index += 1
+        field = fnode.c
+    }
+    lys_pop_into(ctx, LYS_RAX)
+    return ty
+}
+
+// Deep-copy the aggregate ptr in rax; copied ptr in rax.
+pulse lys_copy_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
+    if !lys_is_aggregate(ctx, ty) { return 0 }
+    lys_validate_decl(ctx, ty, "")
+    if ctx.error != "" { return 0 }
+    lys_push_rax(ctx)
+    if lys_is_enum(ctx, ty) {
+        lys_alloc(ctx, lys_enum_slots(ctx, ty) + 1)
+    } else {
+        lys_alloc(ctx, lys_forge_field_count(ctx, ty))
+    }
+    lys_push_rax(ctx)
+    lys_assign_contents_stack(ctx, nodes, ty)
+    if ctx.error != "" { return 0 }
+    lys_pop_into(ctx, LYS_RAX)
+    lys_drop_stack(ctx, 8)
+    return 0
+}
+
+// Copy contents src -> dst with dst at [rsp] and src at
+// [rsp+8] on entry; stack balanced, result unspecified.
+pulse lys_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
+    if ctx.error != "" { return 0 }
+    if lys_is_enum(ctx, ty) {
+        return lys_enum_assign_contents_stack(ctx, nodes, ty)
+    }
+    atom decl: int = lys_decl_index(ctx, ty)
+    shadow field: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    shadow index: int = 0
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = lys_forge_field_type(ctx, ty, fnode.text)
+        lys_load_rsp(ctx, LYS_RAX, 8)
+        lys_load_member(ctx, field_ty, index)
+        if lys_is_aggregate(ctx, field_ty) {
+            lys_copy_value(ctx, nodes, field_ty)
+            if ctx.error != "" { return 0 }
+        }
+        lys_load_rsp(ctx, LYS_RCX, 0)
+        if field_ty == "float" {
+            lys_movsd_store_mem(ctx, LYS_RCX, index * 8)
+        } else {
+            lys_store_mem(ctx, LYS_RAX, LYS_RCX, index * 8)
+        }
+        index += 1
+        field = fnode.c
+    }
+    return 0
+}
+
+// ---- structural comparison ---------------------------------
+// Operands on the expression stack: rhs word at [rsp],
+// lhs word at [rsp+8] (aggregate ptr / int / float bits /
+// str ptr / bool / char). Result bool in rax, stack
+// balanced. op is "==" or "<"; the caller derives the
+// other operators exactly as stage 0 defines them.
+
+pulse lys_compare_values_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, ty: str) -> int {
+    if lys_is_aggregate(ctx, ty) {
+        return lys_agg_compare_stack(ctx, nodes, op, ty)
+    }
+    lys_load_rsp(ctx, LYS_RAX, 8)
+    lys_load_rsp(ctx, LYS_RCX, 0)
+    if ty == "float" {
+        lys_movq_xmm0_rax(ctx)
+        lys_mov_rr(ctx, LYS_RAX, LYS_RCX)
+        // movq xmm1, rax
+        lys_e(ctx, 102)
+        lys_e(ctx, 72)
+        lys_e(ctx, 15)
+        lys_e(ctx, 110)
+        lys_modrm(ctx, 3, 1, LYS_RAX)
+        lys_apply_binary(ctx, op, "float")
+        return 0
+    }
+    if ty == "str" {
+        lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+        lys_mov_rr(ctx, LYS_RSI, LYS_RCX)
+        lys_apply_binary(ctx, op, "str")
+        return 0
+    }
+    lys_apply_binary(ctx, op, "int")
+    return 0
+}
+
+// Push the word form of the value in rax/xmm0 (float
+// bits move through rax).
+pulse lys_push_value_word(ctx: mut_ref LysCtx, ty: str) -> int {
+    if ty == "float" {
+        lys_movq_rax_xmm0(ctx)
+    }
+    lys_push_rax(ctx)
+    return 0
+}
+
+pulse lys_agg_compare_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, ty: str) -> int {
+    if lys_is_enum(ctx, ty) {
+        return lys_enum_compare_stack(ctx, nodes, op, ty)
+    }
+    atom result_slot: int = ctx.next_slot
+    ctx.next_slot += 1
+    if op == "==" {
+        lys_mov_imm32(ctx, LYS_RAX, 1)
+    } else {
+        lys_e(ctx, 49)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    }
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    atom merge_label: int = lys_new_label(ctx)
+    atom decl: int = lys_decl_index(ctx, ty)
+    shadow field: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    shadow index: int = 0
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = lys_forge_field_type(ctx, ty, fnode.text)
+        // lhs field word, then rhs field word.
+        lys_load_rsp(ctx, LYS_RAX, 8)
+        lys_load_member(ctx, field_ty, index)
+        lys_push_value_word(ctx, field_ty)
+        lys_load_rsp(ctx, LYS_RAX, 8)
+        lys_load_member(ctx, field_ty, index)
+        lys_push_value_word(ctx, field_ty)
+        lys_compare_values_stack(ctx, nodes, "==", field_ty)
+        if ctx.error != "" { return 0 }
+        lys_drop_stack(ctx, 16)
+        atom next_label: int = lys_new_label(ctx)
+        atom decide_label: int = lys_new_label(ctx)
+        lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+        lys_jcc(ctx, 5, next_label)
+        lys_bind_label(ctx, decide_label)
+        if op == "==" {
+            lys_e(ctx, 49)
+            lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        } else {
+            lys_load_rsp(ctx, LYS_RAX, 8)
+            lys_load_member(ctx, field_ty, index)
+            lys_push_value_word(ctx, field_ty)
+            lys_load_rsp(ctx, LYS_RAX, 8)
+            lys_load_member(ctx, field_ty, index)
+            lys_push_value_word(ctx, field_ty)
+            lys_compare_values_stack(ctx, nodes, "<", field_ty)
+            if ctx.error != "" { return 0 }
+            lys_drop_stack(ctx, 16)
+            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        }
+        lys_jmp(ctx, merge_label)
+        lys_bind_label(ctx, next_label)
+        index += 1
+        field = fnode.c
+    }
+    lys_bind_label(ctx, merge_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    return 0
+}
+
+// ---- spawn and field access --------------------------------
+
+pulse lys_spawn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    if node.text == "()" {
+        lys_fail(ctx, "tuple spawn")
+        return ""
+    }
+    if node.text == "[]" {
+        lys_fail(ctx, "list literal spawn")
+        return ""
+    }
+    if !lys_is_forge(ctx, node.text) {
+        lys_fail(ctx, f"spawn {node.text}")
+        return ""
+    }
+    lys_default_value(ctx, nodes, node.text)
+    if ctx.error != "" { return "" }
+    lys_push_rax(ctx)
+    shadow field: int = node.a
+    while field >= 0 {
+        atom fnode = nodes.get(field)
+        if fnode.text == "" {
+            lys_fail(ctx, f"positional spawn field in {node.text}")
+            return ""
+        }
+        atom index: int = lys_forge_field_index(ctx, node.text, fnode.text)
+        if index < 0 {
+            lys_fail(ctx, f"spawn field {node.text}.{fnode.text}")
+            return ""
+        }
+        atom field_ty: str = lys_forge_field_type(ctx, node.text, fnode.text)
+        atom value_ty: str = lys_expr(ctx, nodes, fnode.a)
+        if ctx.error != "" { return "" }
+        lys_convert(ctx, value_ty, field_ty)
+        if ctx.error != "" { return "" }
+        lys_store_member_stack(ctx, nodes, field_ty, index)
+        if ctx.error != "" { return "" }
+        field = fnode.c
+    }
+    lys_pop_into(ctx, LYS_RAX)
+    return node.text
+}
+
+pulse lys_field_access(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom base_ty: str = lys_expr_type(ctx, nodes, node.a)
+    if !lys_is_forge(ctx, base_ty) {
+        lys_fail(ctx, f"field access .{node.text} on {base_ty}")
+        return ""
+    }
+    atom index: int = lys_forge_field_index(ctx, base_ty, node.text)
+    if index < 0 {
+        lys_fail(ctx, f"field {base_ty}.{node.text}")
+        return ""
+    }
+    lys_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return "" }
+    atom field_ty: str = lys_forge_field_type(ctx, base_ty, node.text)
+    lys_load_member(ctx, field_ty, index)
+    return field_ty
+}
+
+// ---- char formatting helper --------------------------------
+// __xp_lysogen_fmt_char(cp) -> malloc'd UTF-8 text, for
+// beam and f-string interpolation of a char scalar.
+
+pulse lys_emit_fmt_char_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_fmt_char)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_mov_imm32(ctx, LYS_RDI, 5)
+    lys_call_extern(ctx, "malloc")
+    lys_mov_rr(ctx, 12, LYS_RAX)
+    // if cp < 128: one byte.
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 61)
+    lys_e32(ctx, 128)
+    atom len2_label: int = lys_new_label(ctx)
+    atom done_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 3, len2_label)
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_store_mem_byte(ctx, 12, 0)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_mem_byte(ctx, 12, 1)
+    lys_jmp(ctx, done_label)
+    // cp < 2048: two bytes, else three/four through the
+    // same shifts lys_push_utf8 encodes at compile time.
+    lys_bind_label(ctx, len2_label)
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 61)
+    lys_e32(ctx, 2048)
+    atom len3_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 3, len3_label)
+    // buf[0] = 192 + cp/64, buf[1] = 128 + cp%64
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, LYS_RAX)
+    lys_e(ctx, 6)
+    lys_add_rax_imm32(ctx, 192)
+    lys_store_mem_byte(ctx, 12, 0)
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 4, LYS_RAX)
+    lys_e(ctx, 63)
+    lys_add_rax_imm32(ctx, 128)
+    lys_store_mem_byte(ctx, 12, 1)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_mem_byte(ctx, 12, 2)
+    lys_jmp(ctx, done_label)
+    lys_bind_label(ctx, len3_label)
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 61)
+    lys_e32(ctx, 65536)
+    atom len4_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 3, len4_label)
+    // buf[0] = 224 + cp/4096
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, LYS_RAX)
+    lys_e(ctx, 12)
+    lys_add_rax_imm32(ctx, 224)
+    lys_store_mem_byte(ctx, 12, 0)
+    // buf[1] = 128 + (cp/64)%64
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, LYS_RAX)
+    lys_e(ctx, 6)
+    lys_e(ctx, 72)
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 4, LYS_RAX)
+    lys_e(ctx, 63)
+    lys_add_rax_imm32(ctx, 128)
+    lys_store_mem_byte(ctx, 12, 1)
+    // buf[2] = 128 + cp%64
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 4, LYS_RAX)
+    lys_e(ctx, 63)
+    lys_add_rax_imm32(ctx, 128)
+    lys_store_mem_byte(ctx, 12, 2)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_mem_byte(ctx, 12, 3)
+    lys_jmp(ctx, done_label)
+    lys_bind_label(ctx, len4_label)
+    // buf[0] = 240 + cp/262144
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, LYS_RAX)
+    lys_e(ctx, 18)
+    lys_add_rax_imm32(ctx, 240)
+    lys_store_mem_byte(ctx, 12, 0)
+    // buf[1] = 128 + (cp/4096)%64
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, LYS_RAX)
+    lys_e(ctx, 12)
+    lys_e(ctx, 72)
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 4, LYS_RAX)
+    lys_e(ctx, 63)
+    lys_add_rax_imm32(ctx, 128)
+    lys_store_mem_byte(ctx, 12, 1)
+    // buf[2] = 128 + (cp/64)%64
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, LYS_RAX)
+    lys_e(ctx, 6)
+    lys_e(ctx, 72)
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 4, LYS_RAX)
+    lys_e(ctx, 63)
+    lys_add_rax_imm32(ctx, 128)
+    lys_store_mem_byte(ctx, 12, 2)
+    // buf[3] = 128 + cp%64
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 4, LYS_RAX)
+    lys_e(ctx, 63)
+    lys_add_rax_imm32(ctx, 128)
+    lys_store_mem_byte(ctx, 12, 3)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_mem_byte(ctx, 12, 4)
+    lys_bind_label(ctx, done_label)
+    lys_mov_rr(ctx, LYS_RAX, 12)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_fmt_char)
+    return 0
+}
