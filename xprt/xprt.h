@@ -753,6 +753,11 @@ void    xprt_vk_target_free(int64_t handle);
 // ── GC / arena (Phase 8+) ────────────────────────────────────
 void    xprt_gc_collect(void);
 
+// ── Extended numeric types (decimal / bigint / SIMD) ─────────
+// Declarations live in xprt_numeric.h, included here so a
+// consumer of the runtime header sees the whole surface.
+#include "xprt_numeric.h"
+
 #ifdef __cplusplus
 }
 #endif
