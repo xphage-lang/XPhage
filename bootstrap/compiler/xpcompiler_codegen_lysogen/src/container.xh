@@ -114,7 +114,7 @@ pulse lys_container_words(ty: str) -> int {
 // key-supported (its expansion never bottoms out).
 pulse lys_key_supported(ctx: ref LysCtx, ty: str, path: str) -> bool {
     atom canon: str = lys_normalize_type(ty)
-    if canon == "int" || canon == "bool" || canon == "char" || canon == "str" {
+    if lys_is_int_like(canon) || canon == "str" {
         return true
     }
     if !lys_is_aggregate(ctx, canon) { return false }
@@ -374,7 +374,7 @@ pulse lys_cont_encode_word(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -
         lys_copy_value(ctx, nodes, ty)
         if ctx.error != "" { return 0 }
     }
-    if ty == "float" {
+    if ty == "float" || ty == "f32" {
         lys_movq_rax_xmm0(ctx)
     }
     return 0
@@ -384,7 +384,7 @@ pulse lys_cont_encode_word(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -
 // in rax/xmm0, aliasing the stored heap value.
 pulse lys_cont_load_elem(ctx: mut_ref LysCtx, ty: str, header_slot: int, index_slot: int, part: int, part_ty: str) -> int {
     lys_cont_load_word(ctx, ty, header_slot, index_slot, part)
-    if part_ty == "float" {
+    if part_ty == "float" || part_ty == "f32" {
         lys_movq_xmm0_rax(ctx)
     }
     return 0
