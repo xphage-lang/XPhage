@@ -462,25 +462,52 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    stdio JSON-RPC); `--emit=cpp`, `--emit=ast`,
    `--backend=xil` and `--message-format=json` match
    stage 0, other backends fail loudly by name.
-3. **Backends** (first chunk landed): `xpcompiler_codegen_llvm`
-   emits LLVM IR text (`--emit=llvm`, `build --backend=llvm`
-   via clang) and `xpcompiler_codegen_lysogen` is an own
-   x86_64 machine-code emitter writing ELF64 relocatable
-   objects directly (`--emit=obj`, `build --backend=lysogen`
+3. **Backends**: `xpcompiler_codegen_llvm` emits LLVM IR
+   text (`--emit=llvm`, `build --backend=llvm` via clang)
+   and `xpcompiler_codegen_lysogen` is an own x86_64
+   machine-code emitter writing ELF64 relocatable objects
+   directly (`--emit=obj`, `build --backend=lysogen`
    linked with the system cc) -- no assembler, LLVM or C++
    intermediate in the Lysogen path. Both cover the scalar
-   subset today (int/float/bool/str, pulses, globals,
+   subset (int/float/bool/char/str, pulses, globals,
    if/while/for-range, calls, beam, f-strings, generic
-   scalar monomorphisation, div-by-zero panic contract),
-   emit only main-reachable pulses, and fail loudly by name
-   on everything else (Vec/Map/Set, forge/enum, closures,
-   probe/vortex, extern runtime signatures in the LLVM
-   backend). Gate: examples 01/02 and scalar gate programs
+   monomorphisation, div-by-zero panic contract) plus
+   forge and enum values with probe/diverge: spawn with
+   named fields and defaults, field access/assignment,
+   unit/payload/multi-field variant construction, probe
+   arm tests with payload bindings and wildcard/literal
+   arms, break/continue/return arms, nested and generic
+   (monomorphised) forge/enum mixes, realm-qualified
+   types, method impls on forges, and structural
+   equality/ordering with stage 0's derived-operator
+   semantics (NaN behaviour included). An aggregate is a
+   heap ptr (leaked, like these backends' strings; no
+   owner tracking in this subset) and every value store
+   deep-copies it, so copy semantics match stage 0
+   exactly; a ref/mut_ref parameter aliases the caller's
+   aggregate. Both backends emit only main-reachable
+   pulses, validate a declaration lazily at first
+   reachable use, and fail loudly by name on everything
+   else (Vec/Map/Set, closures, vortex/catch, `?`,
+   indexing, tuple/positional spawn, enum discriminants,
+   by-value recursive types with the cycle named, extern
+   aggregate parameters/returns, extern runtime
+   signatures in the LLVM backend). Gate: examples
+   01/02/03 and forge/enum/probe/generic/mix gate programs
    byte-identical stdout/stderr/exit against stage 0 on
-   both backends. Still to port: the XIL backend's wider
-   coverage in both backends, the Lysogen XCU format and
-   own linker (`--emit=xcu` fails loudly), AArch64, and
-   `--target=`.
+   both backends, examples 04-10 failing loudly by name,
+   and the same gate passing under the stage-2 binary.
+   Stage-0 limits not reproduced: a default enum is the
+   first variant here (stage 0 leaves a no-initialiser
+   local enum's tag undefined), aggregate globals
+   default-construct (stage 0 segfaults on a typed global
+   with no initialiser), and field defaults evaluate at
+   construction (a default calling a user pulse leaks a
+   C++ error in stage 0). Still to port: the XIL
+   backend's wider coverage in both backends
+   (Vec/Map/Set, closures, vortex/catch, `?`, extern),
+   the Lysogen XCU format and own linker (`--emit=xcu`
+   fails loudly), AArch64, and `--target=`.
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
    The quadratics that blocked self-emission are fixed
    (trail-based inference snapshot/rollback, sparse
