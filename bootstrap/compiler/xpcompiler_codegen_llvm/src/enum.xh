@@ -236,7 +236,7 @@ pulse llvm_enum_construct(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, enum_name:
     shadow values: Vec<LlvmVal> = spawn Vec<LlvmVal> {}
     shadow i: int = 0
     while i < arg_nodes.len() {
-        atom value: LlvmVal = llvm_expr(ctx, nodes, arg_nodes.get(i))
+        atom value: LlvmVal = llvm_expr_exp(ctx, nodes, arg_nodes.get(i), payload.get(i))
         if ctx.error != "" { return llvm_val(enum_name, "null") }
         values.push(value)
         i += 1
