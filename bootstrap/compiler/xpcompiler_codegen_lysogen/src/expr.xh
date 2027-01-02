@@ -7,11 +7,13 @@
 // evaluates, so side effects keep source order.
 //
 // Types are the canonical scalars (int, float, bool,
-// char, str, void), forge/enum aggregate names (forge.xh
-// / enum.xh), Vec/Map/Set container types
-// (container.xh) and closure types (closure.xh, with the
-// `?` operator in try.xh). Anything else -- sized
-// integers, f32, raw pointers, a scalar reference -- is a
+// char, str, void), the sized integers and f32, forge/
+// enum aggregate names (forge.xh / enum.xh), Vec/Map/Set
+// container types (container.xh), closure types
+// (closure.xh, with the `?` operator in try.xh) and the
+// extended numeric types (numeric.xh: decimal, bigint,
+// f32x4/f64x2/i32x4/i64x2 as heap objects over the xprt
+// numeric runtime). Anything else is a
 // loud error naming the type or construct, never a silent
 // wrong value. Numeric conversions follow stage 0:
 // int/bool/float/char convert among themselves (float to
@@ -36,6 +38,8 @@ pulse lys_norm_ty_quiet(ty: str) -> str {
     if bare == "float" || bare == "f64" { return "float" }
     if bare == "f32" { return "f32" }
     if bare == "bool" { return "bool" }
+    if bare == "decimal" || bare == "bigint" { return bare }
+    if bare == "f32x4" || bare == "f64x2" || bare == "i32x4" || bare == "i64x2" { return bare }
     if bare == "char" { return "char" }
     if bare == "str" { return "str" }
     if bare == "void" || bare == "" { return "void" }
@@ -153,6 +157,11 @@ pulse lys_wrap_value(value: int, ty: str) -> int {
 // f32 wins over integer types, float over f32, and a
 // shift keeps its left type.
 pulse lys_binary_common(op: str, left_ty: str, right_ty: str) -> str {
+    if op == "<<" || op == ">>" {
+        if lys_is_extended(left_ty) { return left_ty }
+    }
+    if lys_is_extended(left_ty) { return left_ty }
+    if lys_is_extended(right_ty) { return right_ty }
     if left_ty == "str" || right_ty == "str" {
         if left_ty == "str" && right_ty == "str" { return "str" }
         return ""
@@ -335,11 +344,14 @@ pulse lys_expr_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
     if idx < 0 || idx >= nodes.len() { return "" }
     atom node = nodes.get(idx)
     if node.kind == ND_INT {
+        atom suffix: str = lys_literal_suffix(node.text)
+        if suffix == "decimal" || suffix == "bigint" { return suffix }
         atom lit: LysIntLit = lys_parse_int_literal(node.text)
         if lit.ok == 1 { return lit.ty }
         return ""
     }
     if node.kind == ND_FLOAT {
+        if lys_literal_suffix(node.text) == "decimal" { return "decimal" }
         atom bits: LysFloatBits = lys_parse_float_literal(node.text)
         if bits.ok == 1 { return bits.ty }
         return ""
@@ -435,6 +447,10 @@ pulse lys_expr_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
                 if qsig >= 0 { return lys_norm_ty_quiet(ctx.sig_ret.get(qsig)) }
             }
             atom recv_ty: str = lys_expr_type(ctx, nodes, callee.a)
+            if lys_is_extended(recv_ty) {
+                atom numeric_ty: str = lys_numeric_method_type(recv_ty, callee.text)
+                if numeric_ty != "" { return numeric_ty }
+            }
             atom method_ty: str = lys_container_method_type(recv_ty, callee.text)
             if method_ty != "" { return method_ty }
             if recv_ty == "str" {
@@ -465,11 +481,17 @@ pulse lys_expr_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
             if sig >= 0 {
                 return lys_normalize_type(ctx.sig_ret.get(sig))
             }
+            if lys_is_extended(callee.text) && lys_var_type(ctx, callee.text) == "" {
+                return callee.text
+            }
         }
         return ""
     }
     if node.kind == ND_INDEX {
         atom recv_ty: str = lys_expr_type(ctx, nodes, node.a)
+        if lys_is_simd(recv_ty) {
+            return lys_simd_elem(recv_ty)
+        }
         if lys_container_kind(recv_ty) == "Vec" {
             return lys_container_elems(recv_ty).get(0)
         }
@@ -692,6 +714,10 @@ pulse lys_convert(ctx: mut_ref LysCtx, from_ty: str, to_ty: str) -> int {
         return 0
     }
     if from_ty == to_ty { return 0 }
+    if lys_is_extended(from_ty) || lys_is_extended(to_ty) {
+        lys_fail(ctx, f"conversion from {from_ty} to {to_ty}")
+        return 0
+    }
     // Raw pointers cross to/from integer types and each
     // other as the bare address; str is a C string ptr.
     if lys_is_ptr_ty(to_ty) {
@@ -788,6 +814,10 @@ pulse lys_convert(ctx: mut_ref LysCtx, from_ty: str, to_ty: str) -> int {
 
 // Load the default value of a type (0 / 0.0 / false / "").
 pulse lys_load_default(ctx: mut_ref LysCtx, ty: str) -> int {
+    if lys_is_extended(ty) {
+        lys_numeric_default(ctx, ty)
+        return 0
+    }
     if ty == "float" || ty == "f32" {
         // xorps xmm0, xmm0
         lys_e(ctx, 15)
@@ -1275,10 +1305,12 @@ pulse lys_emit_fstring(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, text: str) -> 
                     lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
                     ctx.need_fmt_char = 1
                     lys_call_helper(ctx, ctx.fn_fmt_char)
+                } else { if lys_is_extended(interp_ty) {
+                    lys_numeric_to_str(ctx, interp_ty)
                 } else { if interp_ty != "str" {
                     lys_fail(ctx, f"f-string interpolation of {interp_ty}")
                     return ""
-                } } } } } }
+                } } } } } } }
                 if started == 1 {
                     lys_mov_rr(ctx, LYS_RSI, LYS_RAX)
                     lys_pop_into(ctx, LYS_RDI)
@@ -1344,6 +1376,9 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
             return ""
         }
         atom recv_ty: str = lys_expr_type(ctx, nodes, callee.a)
+        if lys_is_extended(recv_ty) {
+            return lys_numeric_method(ctx, nodes, idx, recv_ty)
+        }
         if lys_is_container(recv_ty) {
             atom canon: str = lys_validate_type(ctx, recv_ty, "", 0)
             if canon == "" {
@@ -1442,6 +1477,9 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
             lys_fail(ctx, f"cast to {nodes.get(args.get(1)).text}")
             return ""
         }
+        if lys_is_extended(to_ty) || lys_is_extended(from_ty) {
+            return lys_numeric_cast(ctx, to_ty, from_ty)
+        }
         if from_ty == "str" && to_ty != "str" && !lys_is_ptr_ty(to_ty) {
             lys_fail(ctx, f"cast from str to {nodes.get(args.get(1)).text}")
             return ""
@@ -1470,6 +1508,9 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
             lys_call_libc(ctx, "exit")
         }
         return "void"
+    }
+    if lys_is_extended(name) && lys_sig_index(ctx, name) < 0 && lys_var_type(ctx, name) == "" {
+        return lys_numeric_construct(ctx, nodes, idx, name)
     }
     if lys_var_type(ctx, name) != "" {
         lys_fail(ctx, f"call through binding {name} of type {lys_var_type(ctx, name)}")
@@ -1972,6 +2013,10 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
     }
     atom node = nodes.get(idx)
     if node.kind == ND_INT {
+        atom suffix: str = lys_literal_suffix(node.text)
+        if suffix == "decimal" || suffix == "bigint" {
+            return lys_numeric_literal(ctx, node.text, 0)
+        }
         atom lit: LysIntLit = lys_parse_int_literal(node.text)
         if lit.ok == 0 {
             lys_fail(ctx, f"integer literal {node.text}")
@@ -1981,6 +2026,9 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         return lit.ty
     }
     if node.kind == ND_FLOAT {
+        if lys_literal_suffix(node.text) == "decimal" {
+            return lys_numeric_literal(ctx, node.text, 1)
+        }
         atom bits: LysFloatBits = lys_parse_float_literal(node.text)
         if bits.ok == 0 {
             lys_fail(ctx, f"float literal {node.text}")
@@ -2060,6 +2108,9 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         }
         atom operand_ty: str = lys_expr(ctx, nodes, node.a)
         if ctx.error != "" { return "" }
+        if lys_is_extended(operand_ty) && (node.text == "-" || node.text == "~") {
+            return lys_numeric_unary(ctx, node.text, operand_ty)
+        }
         if node.text == "!" {
             lys_convert(ctx, operand_ty, "bool")
             if ctx.error != "" { return "" }
@@ -2148,6 +2199,9 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         }
         atom left_ty: str = lys_expr_type(ctx, nodes, node.a)
         atom right_ty: str = lys_expr_type(ctx, nodes, node.b)
+        if lys_is_extended(left_ty) || lys_is_extended(right_ty) {
+            return lys_numeric_binary_expr(ctx, nodes, idx, left_ty, right_ty)
+        }
         if lys_is_heap(ctx, left_ty) || lys_is_heap(ctx, right_ty) {
             shadow is_compare: int = 0
             if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
@@ -2223,6 +2277,10 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         return lys_spawn(ctx, nodes, idx)
     }
     if node.kind == ND_INDEX {
+        atom recv_ty: str = lys_expr_type(ctx, nodes, node.a)
+        if lys_is_simd(recv_ty) {
+            return lys_numeric_index(ctx, nodes, idx, recv_ty)
+        }
         return lys_cont_index(ctx, nodes, idx)
     }
     if node.kind == ND_CLOSURE {
@@ -2386,6 +2444,22 @@ pulse lys_emit_assign_index(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int)
         return 0
     }
     atom op: str = node.text.slice(0, node.text.len() - 1)
+    if lys_is_extended(elem_ty) {
+        shadow out_slot: Vec<int> = spawn Vec<int> {}
+        atom rhs_ty: str = lys_numeric_compound_rhs(ctx, nodes, idx, elem_ty, out_slot)
+        if ctx.error != "" { return 0 }
+        lys_load_rsp(ctx, LYS_RCX, 0)
+        lys_load_mem(ctx, LYS_RAX, LYS_RCX, 0)
+        atom current_slot: int = lys_new_slot(ctx)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(current_slot))
+        atom result_ty: str = lys_numeric_apply(ctx, nodes, op, elem_ty, current_slot, out_slot.get(0), rhs_ty)
+        if ctx.error != "" { return 0 }
+        lys_cont_encode_word(ctx, nodes, elem_ty)
+        if ctx.error != "" { return 0 }
+        lys_pop_into(ctx, LYS_RCX)
+        lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+        return 0
+    }
     atom right_ty: str = lys_expr_type(ctx, nodes, node.b)
     atom common: str = lys_common_type(ctx, op, elem_ty, right_ty)
     if ctx.error != "" { return 0 }
@@ -2446,6 +2520,9 @@ pulse lys_emit_assign_index(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int)
 // deep-copies into the slot/field.
 pulse lys_emit_assign(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
     atom node = nodes.get(idx)
+    if lys_is_lane_assign(ctx, nodes, node.a) {
+        return lys_lane_assign(ctx, nodes, idx)
+    }
     if node.a < 0 {
         lys_fail(ctx, "assignment to a non-name target")
         return 0
@@ -2502,6 +2579,21 @@ pulse lys_emit_assign(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> in
             return 0
         }
         atom op: str = node.text.slice(0, node.text.len() - 1)
+        if lys_is_extended(field_ty) {
+            shadow out_slot: Vec<int> = spawn Vec<int> {}
+            atom rhs_ty: str = lys_numeric_compound_rhs(ctx, nodes, idx, field_ty, out_slot)
+            if ctx.error != "" { return 0 }
+            lys_load_rsp(ctx, LYS_RAX, 0)
+            lys_load_member(ctx, field_ty, field_index)
+            atom current_slot: int = lys_new_slot(ctx)
+            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(current_slot))
+            atom result_ty: str = lys_numeric_apply(ctx, nodes, op, field_ty, current_slot, out_slot.get(0), rhs_ty)
+            if ctx.error != "" { return 0 }
+            lys_store_member_stack(ctx, nodes, field_ty, field_index)
+            if ctx.error != "" { return 0 }
+            lys_drop_stack(ctx, 8)
+            return 0
+        }
         atom right_ty: str = lys_expr_type(ctx, nodes, node.b)
         atom common: str = lys_common_type(ctx, op, field_ty, right_ty)
         if ctx.error != "" { return 0 }
@@ -2579,6 +2671,29 @@ pulse lys_emit_assign(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> in
         return 0
     }
     atom op: str = node.text.slice(0, node.text.len() - 1)
+    if lys_is_extended(target_ty) {
+        shadow out_slot: Vec<int> = spawn Vec<int> {}
+        atom rhs_ty: str = lys_numeric_compound_rhs(ctx, nodes, idx, target_ty, out_slot)
+        if ctx.error != "" { return 0 }
+        atom loaded_ty: str = lys_load_var(ctx, name)
+        if ctx.error != "" { return 0 }
+        atom current_slot: int = lys_new_slot(ctx)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(current_slot))
+        atom result_ty: str = lys_numeric_apply(ctx, nodes, op, target_ty, current_slot, out_slot.get(0), rhs_ty)
+        if ctx.error != "" { return 0 }
+        atom local: int = lys_local_index(ctx, name)
+        if local >= 0 && local < ctx.loc_ref.len() && ctx.loc_ref.get(local) == 1 {
+            lys_push_rax(ctx)
+            lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(ctx.loc_slot.get(local)))
+            lys_push_rax(ctx)
+            lys_assign_contents_stack(ctx, nodes, target_ty)
+            if ctx.error != "" { return 0 }
+            lys_drop_stack(ctx, 16)
+            return 0
+        }
+        lys_store_var(ctx, nodes, name)
+        return 0
+    }
     atom right_ty: str = lys_expr_type(ctx, nodes, node.b)
     atom common: str = lys_common_type(ctx, op, target_ty, right_ty)
     if ctx.error != "" { return 0 }
@@ -2629,6 +2744,14 @@ pulse lys_emit_beam(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, expr_idx: int) ->
     }
     atom ty: str = lys_expr(ctx, nodes, expr_idx)
     if ctx.error != "" { return 0 }
+    if lys_is_extended(ty) {
+        lys_numeric_to_str(ctx, ty)
+        if ctx.error != "" { return 0 }
+        lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+        ctx.need_beam_str = 1
+        lys_call_helper(ctx, ctx.fn_beam_str)
+        return 0
+    }
     if ty == "u64" {
         lys_mov_rr(ctx, LYS_RSI, LYS_RAX)
         lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "%llu\n"))
