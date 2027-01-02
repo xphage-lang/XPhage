@@ -1,0 +1,256 @@
+// xpcompiler_linker/elf_reloc -- ELF64 relocatable (.o)
+// reader, the linker's interop input: the xprt runtime
+// archive, C objects and xpcompiler's own --emit=obj
+// output all arrive this way. Alloc sections map onto the
+// XCU section kinds, symbols keep bind/object/TLS/common,
+// and .rela entries map onto the architecture-neutral XCU
+// relocation numbering, so the rest of the linker treats
+// ELF and XCU inputs identically -- stage 0's reader
+// (compiler/xphage_lysogen/src/linker.cpp) is the spec.
+//
+// One deliberate divergence from stage 0's table: ELF
+// R_X86_64_GOTPCREL is 9 and R_X86_64_GOTTPOFF is 22
+// (elf.h); stage 0 maps 9 to the TLSIE type and rejects
+// 22, which mislinks an ordinary GOT load of a libc
+// global (stderr/stdout, exactly what xpcompiler's
+// Lysogen emitter produces). This reader maps both to
+// their true XCU types; a stage-0 bug is not reproduced.
+
+// ELF relocation type -> XCU type, 0 = unsupported.
+pulse lnk_map_elf_reloc(arch: int, rtype: int) -> int {
+    if arch == LNK_ARCH_X86_64 {
+        if rtype == 1 { return LNK_R_ABS64 }
+        if rtype == 2 { return LNK_R_PC32 }
+        if rtype == 4 { return LNK_R_PLT32 }
+        if rtype == 9 { return LNK_R_GOTPCREL }
+        if rtype == 41 || rtype == 42 { return LNK_R_GOTPCREL }
+        if rtype == 10 { return LNK_R_ABS32 }
+        if rtype == 11 { return LNK_R_ABS32S }
+        if rtype == 22 { return LNK_R_TLSIE_GOTPCREL }
+        if rtype == 23 { return LNK_R_TPOFF32 }
+        if rtype == 24 { return LNK_R_PC32 }
+        return 0
+    }
+    if rtype == 257 { return LNK_R_ABS64 }
+    if rtype == 258 { return LNK_R_ABS32 }
+    if rtype == 261 { return LNK_R_PREL32 }
+    if rtype == 275 { return LNK_R_ADR_PG_HI21 }
+    if rtype == 277 { return LNK_R_ADD_LO12 }
+    if rtype == 278 { return LNK_R_LDST8_LO12 }
+    if rtype == 282 { return LNK_R_JUMP26 }
+    if rtype == 283 { return LNK_R_CALL26 }
+    if rtype == 284 { return LNK_R_LDST16_LO12 }
+    if rtype == 285 { return LNK_R_LDST32_LO12 }
+    if rtype == 286 { return LNK_R_LDST64_LO12 }
+    if rtype == 299 { return LNK_R_LDST128_LO12 }
+    if rtype == 311 { return LNK_R_GOT_PAGE }
+    if rtype == 312 { return LNK_R_GOT_LO12 }
+    if rtype == 541 { return LNK_R_TLSIE_GOT_PAGE }
+    if rtype == 542 { return LNK_R_TLSIE_GOT_LO12 }
+    if rtype == 549 { return LNK_R_TPREL_HI12 }
+    if rtype == 551 { return LNK_R_TPREL_LO12 }
+    if rtype == 552 { return LNK_R_TPREL_LDST8_LO12 }
+    if rtype == 554 { return LNK_R_TPREL_LDST16_LO12 }
+    if rtype == 556 { return LNK_R_TPREL_LDST32_LO12 }
+    if rtype == 558 { return LNK_R_TPREL_LDST64_LO12 }
+    return 0
+}
+
+pulse lnk_read_elf_reloc(bytes: ref str, origin: str) -> LinkObject {
+    shadow obj: LinkObject = spawn LinkObject {}
+    obj.origin = origin
+    if bytes.len() < 64 || lnk_byte(bytes, 0) != 127 || bytes.slice(1, 4) != "ELF" || lnk_byte(bytes, 4) != 2 || lnk_byte(bytes, 5) != 1 {
+        obj.error = f"{origin}: not an ELF64 little-endian object"
+        return obj
+    }
+    atom elf_type: int = lnk_u16(bytes, 16)
+    atom machine: int = lnk_u16(bytes, 18)
+    if elf_type != 1 {
+        obj.error = f"{origin}: ELF is not relocatable (ET_REL)"
+        return obj
+    }
+    if machine != 62 && machine != 183 {
+        obj.error = f"{origin}: ELF e_machine {machine} is not x86_64 (62) or AArch64 (183)"
+        return obj
+    }
+    if machine == 183 { obj.arch = LNK_ARCH_AARCH64 }
+    atom shoff: int = lnk_i64(bytes, 40)
+    atom shentsize: int = lnk_u16(bytes, 58)
+    atom shnum: int = lnk_u16(bytes, 60)
+    atom shstrndx: int = lnk_u16(bytes, 62)
+    if shentsize < 64 && shnum > 0 {
+        obj.error = f"{origin}: ELF section header entry size {shentsize} is too small"
+        return obj
+    }
+    // Section headers as parallel columns.
+    shadow sh_name_off: Vec<int> = spawn Vec<int> {}
+    shadow sh_type: Vec<int> = spawn Vec<int> {}
+    shadow sh_flags: Vec<int> = spawn Vec<int> {}
+    shadow sh_off: Vec<int> = spawn Vec<int> {}
+    shadow sh_size: Vec<int> = spawn Vec<int> {}
+    shadow sh_link: Vec<int> = spawn Vec<int> {}
+    shadow sh_info: Vec<int> = spawn Vec<int> {}
+    shadow sh_align: Vec<int> = spawn Vec<int> {}
+    shadow sh_entsize: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < shnum {
+        atom at: int = shoff + i * shentsize
+        sh_name_off.push(lnk_u32(bytes, at))
+        sh_type.push(lnk_u32(bytes, at + 4))
+        sh_flags.push(lnk_i64(bytes, at + 8))
+        sh_off.push(lnk_i64(bytes, at + 24))
+        sh_size.push(lnk_i64(bytes, at + 32))
+        sh_link.push(lnk_u32(bytes, at + 40))
+        sh_info.push(lnk_u32(bytes, at + 44))
+        sh_align.push(lnk_i64(bytes, at + 48))
+        sh_entsize.push(lnk_i64(bytes, at + 56))
+        i += 1
+    }
+    shadow sec_names: Vec<str> = spawn Vec<str> {}
+    i = 0
+    while i < shnum {
+        shadow name: str = ""
+        if shstrndx < shnum {
+            name = lnk_str_at(bytes, sh_off.get(shstrndx), sh_size.get(shstrndx), sh_name_off.get(i))
+        }
+        sec_names.push(name)
+        i += 1
+    }
+    // ELF section index -> linker section index (-1 dropped).
+    shadow sec_map: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < shnum {
+        sec_map.push(-1)
+        atom flags: int = sh_flags.get(i)
+        if flags & 2 != 0 {
+            atom tls: bool = flags & 1024 != 0
+            atom write: bool = flags & 1 != 0
+            atom exec: bool = flags & 4 != 0
+            shadow kind: int = 0
+            shadow name: str = sec_names.get(i)
+            if sh_type.get(i) == 8 {
+                if tls { kind = LNK_SEC_TBSS } else { kind = LNK_SEC_BSS }
+            } else { if sh_type.get(i) == 1 {
+                if tls { kind = LNK_SEC_TDATA } else { if exec { kind = LNK_SEC_TEXT } else { if write { kind = LNK_SEC_DATA } else { kind = LNK_SEC_RODATA } } }
+            } else { if sh_type.get(i) == 14 || sh_type.get(i) == 15 {
+                // INIT_ARRAY / FINI_ARRAY keep as data; the
+                // linker emits the array bounds around them
+                // and the synthesized walkers run them.
+                kind = LNK_SEC_DATA
+                if sh_type.get(i) == 14 { name = ".init_array" } else { name = ".fini_array" }
+            } } }
+            if kind != 0 {
+                if kind != LNK_SEC_BSS && kind != LNK_SEC_TBSS {
+                    if sh_off.get(i) < 0 || sh_size.get(i) < 0 || sh_off.get(i) + sh_size.get(i) > bytes.len() {
+                        obj.error = f"{origin}: section {name} out of bounds"
+                        return obj
+                    }
+                }
+                sec_map.set(i, obj.sec_name.len())
+                obj.sec_name.push(name)
+                obj.sec_kind.push(kind)
+                obj.sec_align.push(lnk_max(sh_align.get(i), 1))
+                if kind == LNK_SEC_BSS || kind == LNK_SEC_TBSS {
+                    shadow empty: Vec<int> = spawn Vec<int> {}
+                    obj.sec_data.push(empty)
+                    obj.sec_bss.push(sh_size.get(i))
+                } else {
+                    obj.sec_data.push(lnk_bytes_slice(bytes, sh_off.get(i), sh_size.get(i)))
+                    obj.sec_bss.push(0)
+                }
+            }
+        }
+        i += 1
+    }
+    // Symbols from the first SHT_SYMTAB.
+    shadow sym_map: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < shnum && sym_map.len() == 0 {
+        if sh_type.get(i) == 2 {
+            atom strsh: int = sh_link.get(i)
+            shadow count: int = 0
+            if sh_entsize.get(i) > 0 { count = sh_size.get(i) / sh_entsize.get(i) }
+            shadow k: int = 0
+            while k < count {
+                atom at: int = sh_off.get(i) + k * 24
+                atom info: int = lnk_byte(bytes, at + 4)
+                atom shndx: int = lnk_u16(bytes, at + 6)
+                shadow name: str = ""
+                if strsh < shnum {
+                    name = lnk_str_at(bytes, sh_off.get(strsh), sh_size.get(strsh), lnk_u32(bytes, at))
+                }
+                shadow value: int = lnk_i64(bytes, at + 8)
+                shadow flags: int = 0
+                if info & 15 == 1 { flags = flags | LNK_SYM_OBJECT }
+                if info & 15 == 6 { flags = flags | LNK_SYM_TLS }
+                shadow sec: int = -2
+                if shndx == 0 {
+                    sec = -1
+                } else { if shndx == 65522 {
+                    sec = -1
+                    flags = flags | LNK_SYM_COMMON
+                } else { if shndx < shnum && sec_map.get(shndx) >= 0 {
+                    sec = sec_map.get(shndx)
+                } else { if info & 15 == 3 && shndx < shnum {
+                    // Section symbol for a dropped section:
+                    // placeholder; its relocations drop with
+                    // the section below.
+                    sec = -2
+                    name = sec_names.get(shndx)
+                } } } }
+                if info & 15 == 3 && shndx < shnum && sec_map.get(shndx) >= 0 {
+                    name = sec_names.get(shndx)
+                    value = 0
+                }
+                shadow bind: int = LNK_BIND_LOCAL
+                if info / 16 == 1 { bind = LNK_BIND_GLOBAL }
+                if info / 16 == 2 { bind = LNK_BIND_WEAK }
+                sym_map.push(obj.sym_name.len())
+                obj.sym_name.push(name)
+                obj.sym_sec.push(sec)
+                obj.sym_value.push(value)
+                obj.sym_size.push(lnk_i64(bytes, at + 16))
+                obj.sym_bind.push(bind)
+                obj.sym_flags.push(flags)
+                k += 1
+            }
+        }
+        i += 1
+    }
+    // Relocations (.rela only; .rel is not used on
+    // x86_64/AArch64).
+    i = 0
+    while i < shnum {
+        if sh_type.get(i) == 4 {
+            atom target: int = sh_info.get(i)
+            if target < shnum && sec_map.get(target) >= 0 {
+                shadow count: int = 0
+                if sh_entsize.get(i) > 0 { count = sh_size.get(i) / sh_entsize.get(i) }
+                shadow k: int = 0
+                while k < count {
+                    atom at: int = sh_off.get(i) + k * 24
+                    atom info: int = lnk_i64(bytes, at + 8)
+                    atom sym_idx: int = info / 4294967296
+                    atom rtype: int = info & 4294967295
+                    if sym_idx >= 0 && sym_idx < sym_map.len() {
+                        atom mapped: int = lnk_map_elf_reloc(obj.arch, rtype)
+                        if mapped == 0 {
+                            shadow arch_name: str = "x86_64"
+                            if obj.arch == LNK_ARCH_AARCH64 { arch_name = "AArch64" }
+                            obj.error = f"{origin}: unsupported {arch_name} relocation type {rtype} in {sec_names.get(target)}"
+                            return obj
+                        }
+                        obj.rel_sec.push(sec_map.get(target))
+                        obj.rel_type.push(mapped)
+                        obj.rel_off.push(lnk_i64(bytes, at))
+                        obj.rel_sym.push(sym_map.get(sym_idx))
+                        obj.rel_add.push(lnk_i64(bytes, at + 16))
+                    }
+                    k += 1
+                }
+            }
+        }
+        i += 1
+    }
+    return obj
+}
