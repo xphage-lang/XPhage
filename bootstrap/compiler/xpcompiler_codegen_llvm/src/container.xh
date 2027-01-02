@@ -67,7 +67,7 @@ pulse llvm_is_container(ty: str) -> bool {
 // a closure box. All ride as a ptr and copy on every
 // value store (a closure copy shares its environment).
 pulse llvm_is_heap(ctx: ref LlvmCtx, ty: str) -> bool {
-    return llvm_is_aggregate(ctx, ty) || llvm_is_container(ty) || llvm_is_closure_type(ty)
+    return llvm_is_aggregate(ctx, ty) || llvm_is_container(ty) || llvm_is_closure_type(ty) || llvm_is_extended(ty)
 }
 
 // Raw argument type texts of a container type (one for
@@ -128,6 +128,7 @@ pulse llvm_container_words(ty: str) -> int {
 // type met again on its own walk is not a key.
 pulse llvm_key_supported(ctx: mut_ref LlvmCtx, ty: str, visiting: str) -> bool {
     if llvm_is_int_like(ty) || ty == "str" { return true }
+    if llvm_is_extended(ty) { return true }
     if !llvm_is_aggregate(ctx, ty) { return false }
     shadow seen: Vec<str> = spawn Vec<str> {}
     if visiting != "" { seen = str_split(visiting, "\n") }
