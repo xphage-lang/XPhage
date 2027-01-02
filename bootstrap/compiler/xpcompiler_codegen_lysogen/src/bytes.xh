@@ -32,9 +32,12 @@
 // on every value store so copy semantics hold) and
 // Vec/Map/Set containers (container.xh /
 // container_method.xh: a heap header over element words,
-// deep-copied the same way) and closures (closure.xh: a
+// deep-copied the same way), closures (closure.xh: a
 // heap box { fn, env } over snapshot captures, with the
-// `?` propagate operator in try.xh); pulses
+// `?` propagate operator in try.xh) and the extended
+// numeric types (numeric.xh: decimal/bigint and the
+// f32x4/f64x2/i32x4/i64x2 lane vectors as heap objects
+// over the xprt numeric runtime); pulses
 // with scalar/str parameters and returns under the System V
 // AMD64 ABI, recursion, explicit main() -> int and implicit
 // main, globals with constant initialisers in .data/.rodata
