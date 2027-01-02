@@ -1,18 +1,25 @@
-// xpcompiler_codegen_lysogen/x86 -- x86_64 instruction
+// xpcompiler_codegen_lysogen/x86 -- the encoding layer
+// the shared Lysogen emitter speaks: x86_64 instruction
 // encoding, written from the instruction set architecture
 // (REX prefixes, ModRM/SIB, SSE2 scalar double ops) for the
-// small instruction subset the emitter needs. Every helper
-// appends to ctx.text; branch and call displacements are
-// recorded as patches and resolved once all offsets are
-// known, and references out of the object (libc calls,
-// .rodata/.data, the stderr/stdout globals) are recorded
-// as ELF relocations for elf.xh to write.
+// small instruction subset the emitter needs, with each
+// helper dispatching to the AArch64 encoding in arm64.xh
+// when ctx.arch names that target. Every helper appends
+// to ctx.text; branch and call displacements are recorded
+// as patches and resolved once all offsets are known, and
+// references out of the object (libc calls, .rodata/.data,
+// the stderr/stdout globals) are recorded as ELF
+// relocations for elf.xh to write.
 //
-// Register numbers are the hardware encoding: rax 0, rcx 1,
-// rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7, r8-r15 8-15.
-// Expression results live in rax (int/bool/str pointer) or
-// xmm0 (float); the second operand of a binary operation is
-// arranged into rcx / xmm1 by expr.xh.
+// Register numbers are the x86_64 hardware encoding, used
+// as virtual registers on both targets: rax 0, rcx 1,
+// rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7, r8-r15 8-15,
+// plus 16/17 for the AArch64-only x6/x7 argument registers
+// and 18 for its x8 indirect-result register (arm64.xh
+// carries the full mapping). Expression results live in
+// rax (int/bool/str pointer) or xmm0 (float); the second
+// operand of a binary operation is arranged into rcx /
+// xmm1 by expr.xh.
 
 atom LYS_RAX: int = 0
 atom LYS_RCX: int = 1
@@ -28,6 +35,32 @@ atom LYS_R_64: int = 1
 atom LYS_R_PC32: int = 2
 atom LYS_R_PLT32: int = 4
 atom LYS_R_GOTPCREL: int = 9
+
+// The integer argument registers in order, and how many
+// there are: SysV rdi/rsi/rdx/rcx/r8/r9, AAPCS64 x0-x7
+// (the virtual registers arm_reg maps onto them). Float
+// arguments are xmm0-xmm7 / v0-v7 on both. The call,
+// closure and prologue classifiers all ask here, so the
+// two ABIs cannot drift apart site by site.
+pulse lys_int_arg_regs(ctx: ref LysCtx) -> Vec<int> {
+    shadow regs: Vec<int> = spawn Vec<int> {}
+    regs.push(7)
+    regs.push(6)
+    regs.push(2)
+    regs.push(1)
+    regs.push(8)
+    regs.push(9)
+    if ctx.arch == 1 {
+        regs.push(16)
+        regs.push(17)
+    }
+    return regs
+}
+
+pulse lys_int_arg_limit(ctx: ref LysCtx) -> int {
+    if ctx.arch == 1 { return 8 }
+    return 6
+}
 
 pulse lys_e(ctx: mut_ref LysCtx, byte: int) -> int {
     ctx.text.push(byte & 255)
@@ -55,6 +88,20 @@ pulse lys_modrm(ctx: mut_ref LysCtx, mode: int, reg: int, rm: int) -> int {
 // Register-register ALU/move: opcode with ModRM mod=3,
 // reg=src, rm=dst (the 0x89/0x01/0x29/... direction).
 pulse lys_rr(ctx: mut_ref LysCtx, opcode: int, dst: int, src: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(dst)
+        atom m: int = arm_reg(src)
+        if opcode == 1 { return arm_w(ctx, 0x8B000000 | (m << 16) | (d << 5) | d) }
+        if opcode == 41 { return arm_w(ctx, 0xCB000000 | (m << 16) | (d << 5) | d) }
+        if opcode == 33 { return arm_w(ctx, 0x8A000000 | (m << 16) | (d << 5) | d) }
+        if opcode == 9 { return arm_w(ctx, 0xAA000000 | (m << 16) | (d << 5) | d) }
+        if opcode == 49 { return arm_w(ctx, 0xCA000000 | (m << 16) | (d << 5) | d) }
+        if opcode == 57 { return arm_w(ctx, 0xEB00001F | (m << 16) | (d << 5)) }
+        if opcode == 133 { return arm_w(ctx, 0xEA00001F | (m << 16) | (d << 5)) }
+        if opcode == 137 { return arm_mov_reg(ctx, d, m) }
+        lys_fail(ctx, f"internal: register operation {opcode}")
+        return 0
+    }
     lys_rex(ctx, src, dst)
     lys_e(ctx, opcode)
     lys_modrm(ctx, 3, src, dst)
@@ -62,12 +109,22 @@ pulse lys_rr(ctx: mut_ref LysCtx, opcode: int, dst: int, src: int) -> int {
 }
 
 pulse lys_mov_rr(ctx: mut_ref LysCtx, dst: int, src: int) -> int {
+    if ctx.arch == 1 {
+        // mov rbp, rsp in a helper prologue names the real
+        // stack pointer (the saved x29/x30 pair sits there),
+        // not the x28 expression stack.
+        if dst == LYS_RBP && src == LYS_RSP {
+            return arm_w(ctx, 0x910003FD)
+        }
+        return arm_mov_reg(ctx, arm_reg(dst), arm_reg(src))
+    }
     if dst == src { return ctx.text.len() }
     return lys_rr(ctx, 137, dst, src)
 }
 
 // mov dst, imm64 (exact for every i64 pattern).
 pulse lys_mov_imm(ctx: mut_ref LysCtx, dst: int, value: int) -> int {
+    if ctx.arch == 1 { return arm_mov_imm64(ctx, arm_reg(dst), value) }
     if dst >= 8 {
         lys_e(ctx, 73)
         lys_e(ctx, 184 + dst - 8)
@@ -82,18 +139,53 @@ pulse lys_mov_imm(ctx: mut_ref LysCtx, dst: int, value: int) -> int {
 // mov edi/esi, imm32 (small libc arguments: sizes, exit
 // codes). Zero-extends, as the ABI expects for int args.
 pulse lys_mov_imm32(ctx: mut_ref LysCtx, dst: int, value: int) -> int {
+    if ctx.arch == 1 {
+        // mov wdst, imm32 (zero-extends, as mov edi does).
+        atom d: int = arm_reg(dst)
+        arm_w(ctx, 0x52800000 | ((value & 65535) << 5) | d)
+        if value & -65536 != 0 {
+            arm_w(ctx, 0x72A00000 | (((value >> 16) & 65535) << 5) | d)
+        }
+        return ctx.text.len()
+    }
     lys_e(ctx, 184 + dst)
     lys_e32(ctx, value)
     return ctx.text.len()
 }
 
 pulse lys_push_reg(ctx: mut_ref LysCtx, reg: int) -> int {
+    if ctx.arch == 1 {
+        if reg == LYS_RBP {
+            // stp x29, x30, [sp, #-16]! -- a helper prologue
+            // saves the return address with the frame ptr.
+            // The saved pair sits in the expression stack's
+            // top 16 bytes, so x28 steps below it: later
+            // pushes must not overwrite the pair.
+            arm_w(ctx, 0xA9BF7BFD)
+            return arm_w(ctx, 0xD100439C)
+        }
+        // str reg, [x28, #-8]!
+        return arm_w(ctx, 0xF8000C00 | (504 << 12) | (28 << 5) | arm_reg(reg))
+    }
     if reg >= 8 { lys_e(ctx, 65) }
     lys_e(ctx, 80 + (reg & 7))
     return ctx.text.len()
 }
 
 pulse lys_pop_reg(ctx: mut_ref LysCtx, reg: int) -> int {
+    if ctx.arch == 1 {
+        if reg == LYS_RBP {
+            // add x28, x28, #16 (undo the prologue step);
+            // mov sp, x29 (calls left sp at the expression
+            // stack, below the saved pair); ldp x29, x30,
+            // [sp], #16
+            arm_w(ctx, 0x9100439C)
+            arm_w(ctx, 0x910003BF)
+            return arm_w(ctx, 0xA8C17BFD)
+        }
+        // ldr reg, [x28], #8
+        return arm_w(ctx, 0xF8400400 | (8 << 12) | (28 << 5) | arm_reg(reg))
+    }
     if reg >= 8 { lys_e(ctx, 65) }
     lys_e(ctx, 88 + (reg & 7))
     return ctx.text.len()
@@ -129,6 +221,7 @@ pulse lys_rbp_operand(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
 
 // mov reg, [rbp+disp] / mov [rbp+disp], reg.
 pulse lys_load_rbp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_load64(ctx, arm_reg(reg), 29, disp) }
     lys_rex(ctx, reg, 0)
     lys_e(ctx, 139)
     lys_rbp_operand(ctx, reg, disp)
@@ -136,6 +229,7 @@ pulse lys_load_rbp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
 }
 
 pulse lys_store_rbp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_store64(ctx, arm_reg(reg), 29, disp) }
     lys_rex(ctx, reg, 0)
     lys_e(ctx, 137)
     lys_rbp_operand(ctx, reg, disp)
@@ -161,6 +255,7 @@ pulse lys_rsp_operand(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
 }
 
 pulse lys_load_rsp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_load64(ctx, arm_reg(reg), 28, disp) }
     lys_rex(ctx, reg, 0)
     lys_e(ctx, 139)
     lys_rsp_operand(ctx, reg, disp)
@@ -168,6 +263,7 @@ pulse lys_load_rsp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
 }
 
 pulse lys_store_rsp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_store64(ctx, arm_reg(reg), 28, disp) }
     lys_rex(ctx, reg, 0)
     lys_e(ctx, 137)
     lys_rsp_operand(ctx, reg, disp)
@@ -189,6 +285,14 @@ pulse lys_reloc_here(ctx: mut_ref LysCtx, rel_type: int, sym: str, addend: int) 
 // computes S + A - P and the displacement is measured from
 // the end of the field.
 pulse lys_lea_section(ctx: mut_ref LysCtx, reg: int, section: str, off: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(reg)
+        lys_reloc_here(ctx, 275, section, off)
+        arm_w(ctx, 0x90000000 | d)
+        lys_reloc_here(ctx, 277, section, off)
+        arm_w(ctx, 0x91000000 | (d << 5) | d)
+        return ctx.text.len()
+    }
     lys_rex(ctx, reg, 0)
     lys_e(ctx, 141)
     lys_modrm(ctx, 0, reg, LYS_RBP)
@@ -200,6 +304,14 @@ pulse lys_lea_section(ctx: mut_ref LysCtx, reg: int, section: str, off: int) -> 
 // mov reg, [rip+disp32] / mov [rip+disp32], reg against a
 // section symbol (global load/store).
 pulse lys_load_section(ctx: mut_ref LysCtx, reg: int, section: str, off: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(reg)
+        lys_reloc_here(ctx, 275, section, off)
+        arm_w(ctx, 0x90000000 | d)
+        lys_reloc_here(ctx, 286, section, off)
+        arm_w(ctx, 0xF9400000 | (d << 5) | d)
+        return ctx.text.len()
+    }
     lys_rex(ctx, reg, 0)
     lys_e(ctx, 139)
     lys_modrm(ctx, 0, reg, LYS_RBP)
@@ -209,6 +321,17 @@ pulse lys_load_section(ctx: mut_ref LysCtx, reg: int, section: str, off: int) ->
 }
 
 pulse lys_store_section(ctx: mut_ref LysCtx, reg: int, section: str, off: int) -> int {
+    if ctx.arch == 1 {
+        // The value register is the adrp scratch only when
+        // it is not the value itself: adrp into x16, then
+        // store through it.
+        atom d: int = arm_reg(reg)
+        lys_reloc_here(ctx, 275, section, off)
+        arm_w(ctx, 0x90000010)
+        lys_reloc_here(ctx, 286, section, off)
+        arm_w(ctx, 0xF9000000 | (16 << 5) | d)
+        return ctx.text.len()
+    }
     lys_rex(ctx, reg, 0)
     lys_e(ctx, 137)
     lys_modrm(ctx, 0, reg, LYS_RBP)
@@ -222,6 +345,15 @@ pulse lys_store_section(ctx: mut_ref LysCtx, reg: int, section: str, off: int) -
 // GOT entry holds the global's address and the value (a
 // FILE*) is one dereference further.
 pulse lys_load_got(ctx: mut_ref LysCtx, reg: int, sym: str) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(reg)
+        lys_reloc_here(ctx, 311, sym, 0)
+        arm_w(ctx, 0x90000000 | d)
+        lys_reloc_here(ctx, 312, sym, 0)
+        arm_w(ctx, 0xF9400000 | (d << 5) | d)
+        arm_w(ctx, 0xF9400000 | (d << 5) | d)
+        return ctx.text.len()
+    }
     lys_rex(ctx, reg, 0)
     lys_e(ctx, 139)
     lys_modrm(ctx, 0, reg, LYS_RBP)
@@ -237,6 +369,7 @@ pulse lys_load_got(ctx: mut_ref LysCtx, reg: int, sym: str) -> int {
 // add/sub rsp, imm (frame and call-area adjustment).
 pulse lys_add_rsp(ctx: mut_ref LysCtx, amount: int) -> int {
     if amount == 0 { return ctx.text.len() }
+    if ctx.arch == 1 { return arm_add_imm(ctx, 28, 28, amount) }
     lys_e(ctx, 72)
     if amount >= -128 && amount <= 127 {
         lys_e(ctx, 131)
@@ -252,6 +385,7 @@ pulse lys_add_rsp(ctx: mut_ref LysCtx, amount: int) -> int {
 
 pulse lys_sub_rsp(ctx: mut_ref LysCtx, amount: int) -> int {
     if amount == 0 { return ctx.text.len() }
+    if ctx.arch == 1 { return arm_add_imm(ctx, 28, 28, 0 - amount) }
     lys_e(ctx, 72)
     if amount >= -128 && amount <= 127 {
         lys_e(ctx, 131)
@@ -279,9 +413,17 @@ pulse lys_bind_label(ctx: mut_ref LysCtx, label: int) -> int {
 
 // jmp label (rel32, patched).
 pulse lys_jmp(ctx: mut_ref LysCtx, label: int) -> int {
+    if ctx.arch == 1 {
+        ctx.patch_off.push(ctx.text.len())
+        ctx.patch_label.push(label)
+        ctx.patch_kind.push(1)
+        arm_w(ctx, 0x14000000)
+        return ctx.text.len()
+    }
     lys_e(ctx, 233)
     ctx.patch_off.push(ctx.text.len())
     ctx.patch_label.push(label)
+    ctx.patch_kind.push(0)
     lys_e32(ctx, 0)
     return ctx.text.len()
 }
@@ -290,10 +432,18 @@ pulse lys_jmp(ctx: mut_ref LysCtx, label: int) -> int {
 // 0F 8x opcode (e=4, ne=5, b=2, be=6, a=7, ae=3, l=12,
 // le=14, g=15, ge=13).
 pulse lys_jcc(ctx: mut_ref LysCtx, cond: int, label: int) -> int {
+    if ctx.arch == 1 {
+        ctx.patch_off.push(ctx.text.len())
+        ctx.patch_label.push(label)
+        ctx.patch_kind.push(2)
+        arm_w(ctx, 0x54000000 | arm_cond(cond))
+        return ctx.text.len()
+    }
     lys_e(ctx, 15)
     lys_e(ctx, 128 + cond)
     ctx.patch_off.push(ctx.text.len())
     ctx.patch_label.push(label)
+    ctx.patch_kind.push(0)
     lys_e32(ctx, 0)
     return ctx.text.len()
 }
@@ -301,9 +451,18 @@ pulse lys_jcc(ctx: mut_ref LysCtx, cond: int, label: int) -> int {
 // call to a function in this object (rel32, patched once
 // its offset is known).
 pulse lys_call_fn(ctx: mut_ref LysCtx, fn_index: int) -> int {
+    if ctx.arch == 1 {
+        arm_sync_sp(ctx)
+        ctx.call_patch_off.push(ctx.text.len())
+        ctx.call_patch_fn.push(fn_index)
+        ctx.call_patch_kind.push(1)
+        arm_w(ctx, 0x94000000)
+        return ctx.text.len()
+    }
     lys_e(ctx, 232)
     ctx.call_patch_off.push(ctx.text.len())
     ctx.call_patch_fn.push(fn_index)
+    ctx.call_patch_kind.push(0)
     lys_e32(ctx, 0)
     return ctx.text.len()
 }
@@ -312,6 +471,12 @@ pulse lys_call_fn(ctx: mut_ref LysCtx, fn_index: int) -> int {
 // owns stack alignment (see lys_call_libc for the common
 // case); addend -4 is the PLT32 convention.
 pulse lys_call_extern(ctx: mut_ref LysCtx, sym: str) -> int {
+    if ctx.arch == 1 {
+        arm_sync_sp(ctx)
+        lys_reloc_here(ctx, 283, sym, 0)
+        arm_w(ctx, 0x94000000)
+        return ctx.text.len()
+    }
     lys_e(ctx, 232)
     lys_reloc_here(ctx, LYS_R_PLT32, sym, -4)
     lys_e32(ctx, 0)
@@ -351,6 +516,7 @@ pulse lys_call_helper(ctx: mut_ref LysCtx, fn_index: int) -> int {
 // setcc al; movzx eax, al -- materialise the flags as a
 // 0/1 bool in rax. `cond` is the 0F 9x low nibble.
 pulse lys_setcc_rax(ctx: mut_ref LysCtx, cond: int) -> int {
+    if ctx.arch == 1 { return arm_cset(ctx, 0, cond) }
     lys_e(ctx, 15)
     lys_e(ctx, 144 + cond)
     lys_modrm(ctx, 3, 0, LYS_RAX)
@@ -378,6 +544,7 @@ pulse lys_normalise_bool(ctx: mut_ref LysCtx, invert: int) -> int {
 
 // movsd xmm_dst, xmm_src.
 pulse lys_movsd_xx(ctx: mut_ref LysCtx, dst: int, src: int) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x1E604000 | (src << 5) | dst) }
     lys_e(ctx, 242)
     lys_e(ctx, 15)
     lys_e(ctx, 16)
@@ -387,6 +554,7 @@ pulse lys_movsd_xx(ctx: mut_ref LysCtx, dst: int, src: int) -> int {
 
 // movsd xmm, [rbp+disp] / movsd [rbp+disp], xmm.
 pulse lys_movsd_load_rbp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_load_f64(ctx, xmm, 29, disp) }
     lys_e(ctx, 242)
     lys_e(ctx, 15)
     lys_e(ctx, 16)
@@ -395,6 +563,7 @@ pulse lys_movsd_load_rbp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
 }
 
 pulse lys_movsd_store_rbp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_store_f64(ctx, xmm, 29, disp) }
     lys_e(ctx, 242)
     lys_e(ctx, 15)
     lys_e(ctx, 17)
@@ -405,6 +574,7 @@ pulse lys_movsd_store_rbp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
 // movsd xmm, [rsp+disp] / movsd [rsp+disp], xmm (call
 // argument slots).
 pulse lys_movsd_load_rsp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_load_f64(ctx, xmm, 28, disp) }
     lys_e(ctx, 242)
     lys_e(ctx, 15)
     lys_e(ctx, 16)
@@ -413,6 +583,7 @@ pulse lys_movsd_load_rsp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
 }
 
 pulse lys_movsd_store_rsp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_store_f64(ctx, xmm, 28, disp) }
     lys_e(ctx, 242)
     lys_e(ctx, 15)
     lys_e(ctx, 17)
@@ -423,6 +594,13 @@ pulse lys_movsd_store_rsp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
 // movsd xmm, [rip+disp32] / movsd [rip+disp32], xmm
 // against a section symbol (float constants, globals).
 pulse lys_movsd_load_section(ctx: mut_ref LysCtx, xmm: int, section: str, off: int) -> int {
+    if ctx.arch == 1 {
+        lys_reloc_here(ctx, 275, section, off)
+        arm_w(ctx, 0x90000010)
+        lys_reloc_here(ctx, 286, section, off)
+        arm_w(ctx, 0xFD400000 | (16 << 5) | xmm)
+        return ctx.text.len()
+    }
     lys_e(ctx, 242)
     lys_e(ctx, 15)
     lys_e(ctx, 16)
@@ -433,6 +611,13 @@ pulse lys_movsd_load_section(ctx: mut_ref LysCtx, xmm: int, section: str, off: i
 }
 
 pulse lys_movsd_store_section(ctx: mut_ref LysCtx, xmm: int, section: str, off: int) -> int {
+    if ctx.arch == 1 {
+        lys_reloc_here(ctx, 275, section, off)
+        arm_w(ctx, 0x90000010)
+        lys_reloc_here(ctx, 286, section, off)
+        arm_w(ctx, 0xFD000000 | (16 << 5) | xmm)
+        return ctx.text.len()
+    }
     lys_e(ctx, 242)
     lys_e(ctx, 15)
     lys_e(ctx, 17)
@@ -445,6 +630,7 @@ pulse lys_movsd_store_section(ctx: mut_ref LysCtx, xmm: int, section: str, off: 
 // movq rax, xmm0 / movq xmm0, rax (bit-preserving moves
 // for the expression stack and float negation).
 pulse lys_movq_rax_xmm0(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x9E660000) }
     lys_e(ctx, 102)
     lys_e(ctx, 72)
     lys_e(ctx, 15)
@@ -454,6 +640,7 @@ pulse lys_movq_rax_xmm0(ctx: mut_ref LysCtx) -> int {
 }
 
 pulse lys_movq_xmm0_rax(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x9E670000) }
     lys_e(ctx, 102)
     lys_e(ctx, 72)
     lys_e(ctx, 15)
@@ -464,6 +651,14 @@ pulse lys_movq_xmm0_rax(ctx: mut_ref LysCtx) -> int {
 
 // addsd/subsd/mulsd/divsd xmm0, xmm1 (opcode 58/5C/59/5E).
 pulse lys_sse_op(ctx: mut_ref LysCtx, opcode: int) -> int {
+    if ctx.arch == 1 {
+        // fadd/fsub/fmul/fdiv d0, d0, d1.
+        shadow base: int = 0x1E612800
+        if opcode == 92 { base = 0x1E613800 }
+        if opcode == 89 { base = 0x1E610800 }
+        if opcode == 94 { base = 0x1E611800 }
+        return arm_w(ctx, base | (1 << 16))
+    }
     lys_e(ctx, 242)
     lys_e(ctx, 15)
     lys_e(ctx, opcode)
@@ -477,6 +672,22 @@ pulse lys_sse_op(ctx: mut_ref LysCtx, opcode: int) -> int {
 // 0 evaluate them. The second setcc writes cl, which is
 // dead at this point in every caller.
 pulse lys_float_cmp(ctx: mut_ref LysCtx, cond: int, unordered_true: int) -> int {
+    if ctx.arch == 1 {
+        // fcmp d0, d1; cset x0, cond; then mask the
+        // unordered case (V set) exactly as the x86_64
+        // PF mask does: ordered comparisons and == are
+        // false for NaN, != is true.
+        arm_w(ctx, 0x1E612000 | (1 << 16))
+        arm_cset(ctx, 0, cond)
+        if unordered_true == 1 {
+            arm_cset(ctx, 3, 10)
+            arm_w(ctx, 0xAA000000 | (3 << 16))
+        } else {
+            arm_cset(ctx, 3, 11)
+            arm_w(ctx, 0x8A000000 | (3 << 16))
+        }
+        return ctx.text.len()
+    }
     lys_e(ctx, 102)
     lys_e(ctx, 15)
     lys_e(ctx, 46)
@@ -518,6 +729,11 @@ pulse lys_register_fn(ctx: mut_ref LysCtx, sym: str, is_global: int) -> int {
 // Begin emitting a function: record its offset, align the
 // entry to 16 bytes with int3 padding.
 pulse lys_begin_fn(ctx: mut_ref LysCtx, fn_index: int) -> int {
+    if ctx.arch == 1 {
+        while ctx.text.len() % 16 != 0 { arm_w(ctx, 0xD503201F) }
+        ctx.fn_off.set(fn_index, ctx.text.len())
+        return fn_index
+    }
     while ctx.text.len() % 16 != 0 { lys_e(ctx, 204) }
     ctx.fn_off.set(fn_index, ctx.text.len())
     return fn_index
@@ -529,8 +745,25 @@ pulse lys_end_fn(ctx: mut_ref LysCtx, fn_index: int) -> int {
 }
 
 // Standard prologue with a patchable frame size:
-// push rbp; mov rbp, rsp; sub rsp, imm32.
+// push rbp; mov rbp, rsp; sub rsp, imm32. AArch64:
+// stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp,
+// #frame (two imm12 halves, patched together); then
+// the caller's x28 saved under the frame and x28 set
+// to the frame bottom, the expression stack top.
 pulse lys_prologue(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 {
+        arm_w(ctx, 0xA9BF7BFD)
+        arm_w(ctx, 0x910003FD)
+        ctx.frame_patch = ctx.text.len()
+        arm_w(ctx, 0xD10003FF)
+        arm_w(ctx, 0xD10003FF)
+        // str x28, [sp, #-16]!; mov x28, sp
+        arm_w(ctx, 0xF81F0FFC)
+        arm_w(ctx, 0x910003FC)
+        ctx.next_slot = 0
+        ctx.depth = 0
+        return ctx.frame_patch
+    }
     lys_push_reg(ctx, LYS_RBP)
     lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
     lys_e(ctx, 72)
@@ -544,14 +777,33 @@ pulse lys_prologue(ctx: mut_ref LysCtx) -> int {
 }
 
 // leave; ret, patching the frame size to the slots used.
+// AArch64 restores the caller's x28 from under the
+// frame, then mov sp, x29; ldp x29, x30, [sp], #16; ret.
 pulse lys_epilogue(ctx: mut_ref LysCtx) -> int {
     shadow frame: int = ctx.next_slot * 8
     if frame % 16 != 0 { frame += 8 }
+    if ctx.arch == 1 {
+        if ctx.frame_patch >= 0 {
+            shadow lo: int = frame % 4096
+            shadow hi: int = frame / 4096
+            lys_set32(ctx.text, ctx.frame_patch, 0xD10003FF | (lo << 10))
+            if hi > 0 {
+                lys_set32(ctx.text, ctx.frame_patch + 4, 0xD14003FF | (hi << 10))
+            }
+        }
+        // ldr x28, [x29, #-(frame+16)] through x16.
+        arm_add_imm(ctx, 16, 29, 0 - frame - 16)
+        arm_w(ctx, 0xF9400000 | (16 << 5) | 28)
+        arm_w(ctx, 0x910003BF)
+        arm_w(ctx, 0xA8C17BFD)
+        arm_w(ctx, 0xD65F03C0)
+        return ctx.text.len()
+    }
     if ctx.frame_patch >= 0 {
         lys_set32(ctx.text, ctx.frame_patch, frame)
     }
     lys_e(ctx, 201)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     return ctx.text.len()
 }
 
@@ -562,6 +814,7 @@ pulse lys_epilogue(ctx: mut_ref LysCtx) -> int {
 
 // lea reg, [base+disp], disp8.
 pulse lys_lea_mem(ctx: mut_ref LysCtx, reg: int, base: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_add_imm(ctx, arm_reg(reg), arm_reg(base), disp) }
     lys_rex(ctx, reg, base)
     lys_e(ctx, 141)
     lys_modrm(ctx, 1, reg, base)
@@ -593,10 +846,14 @@ pulse lys_emit_strcat_helper(ctx: mut_ref LysCtx) -> int {
     lys_rr(ctx, 1, LYS_RDI, 14)
     lys_alu_reg_imm32(ctx, 0, LYS_RDI, 9)
     lys_call_extern(ctx, "malloc")
+    // Through r10: on AArch64 rax and rdi are both x0,
+    // and the malloc result must survive building the
+    // length in rdi.
+    lys_mov_rr(ctx, 10, LYS_RAX)
     lys_mov_rr(ctx, LYS_RDI, 13)
     lys_rr(ctx, 1, LYS_RDI, 14)
-    lys_store_mem(ctx, LYS_RDI, LYS_RAX, 0)
-    lys_lea_mem(ctx, 13, LYS_RAX, 8)
+    lys_store_mem(ctx, LYS_RDI, 10, 0)
+    lys_lea_mem(ctx, 13, 10, 8)
     lys_mov_rr(ctx, LYS_RDI, 13)
     lys_mov_rr(ctx, LYS_RSI, LYS_RBX)
     lys_load_mem(ctx, LYS_RDX, LYS_RBX, -8)
@@ -611,16 +868,14 @@ pulse lys_emit_strcat_helper(ctx: mut_ref LysCtx) -> int {
     lys_rr(ctx, 1, LYS_RAX, 14)
     lys_load_mem(ctx, LYS_RDX, LYS_RBX, -8)
     lys_rr(ctx, 1, LYS_RAX, LYS_RDX)
-    lys_e(ctx, 198)
-    lys_modrm(ctx, 0, 0, LYS_RAX)
-    lys_e(ctx, 0)
+    lys_store_byte_imm(ctx, LYS_RAX, 0, 0)
     lys_mov_rr(ctx, LYS_RAX, 13)
     lys_pop_reg(ctx, 14)
     lys_pop_reg(ctx, 13)
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_strcat)
     return 0
 }
@@ -643,15 +898,14 @@ pulse lys_emit_fmt_int_helper(ctx: mut_ref LysCtx) -> int {
     lys_lea_section(ctx, LYS_RDX, ".rodata", lys_pool_text(ctx, "%lld"))
     lys_mov_rr(ctx, LYS_RCX, 12)
     // xor eax, eax: no vector arguments for snprintf.
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_variadic_al(ctx, 0)
     lys_call_extern(ctx, "snprintf")
     lys_store_mem(ctx, LYS_RAX, LYS_RBX, 0)
     lys_lea_mem(ctx, LYS_RAX, LYS_RBX, 8)
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_fmt_int)
     return 0
 }
@@ -674,17 +928,19 @@ pulse lys_emit_fmt_float_helper(ctx: mut_ref LysCtx) -> int {
     lys_lea_mem(ctx, LYS_RDI, LYS_RBX, 8)
     lys_mov_imm32(ctx, LYS_RSI, 64)
     lys_lea_section(ctx, LYS_RDX, ".rodata", lys_pool_text(ctx, "%g"))
-    lys_mov_rr(ctx, LYS_RAX, 12)
-    lys_movq_xmm0_rax(ctx)
+    // Through rcx, not rax: on AArch64 rax and rdi are
+    // both x0, and rdi already holds the buffer.
+    lys_mov_rr(ctx, LYS_RCX, 12)
+    lys_movq_xmm_reg(ctx, 0, LYS_RCX)
     // mov eax, 1: one vector argument for snprintf.
-    lys_mov_imm32(ctx, LYS_RAX, 1)
+    lys_variadic_al(ctx, 1)
     lys_call_extern(ctx, "snprintf")
     lys_store_mem(ctx, LYS_RAX, LYS_RBX, 0)
     lys_lea_mem(ctx, LYS_RAX, LYS_RBX, 8)
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_fmt_float)
     return 0
 }
@@ -702,13 +958,16 @@ pulse lys_emit_panic_helper(ctx: mut_ref LysCtx) -> int {
     lys_call_extern(ctx, "fflush")
     lys_load_got(ctx, LYS_RDI, "stderr")
     lys_lea_section(ctx, LYS_RSI, ".rodata", lys_pool_text(ctx, "panic: division by zero\n"))
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_variadic_al(ctx, 0)
     lys_call_extern(ctx, "fprintf")
     lys_mov_imm32(ctx, LYS_RDI, 101)
     lys_call_extern(ctx, "exit")
-    lys_e(ctx, 201)
-    lys_e(ctx, 195)
+    if ctx.arch == 1 {
+        lys_pop_reg(ctx, LYS_RBP)
+    } else {
+        lys_e(ctx, 201)
+    }
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_panic)
     return 0
 }
@@ -745,7 +1004,7 @@ pulse lys_emit_panic_msg_helper(ctx: mut_ref LysCtx) -> int {
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_panic_msg)
     return 0
 }
@@ -756,6 +1015,7 @@ pulse lys_emit_panic_msg_helper(ctx: mut_ref LysCtx) -> int {
 // register, and a byte load through base+index.
 
 pulse lys_mov32(ctx: mut_ref LysCtx, dst: int, value: int) -> int {
+    if ctx.arch == 1 { return lys_mov_imm32(ctx, dst, value) }
     if dst >= 8 {
         lys_e(ctx, 65)
         lys_e(ctx, 184 + dst - 8)
@@ -768,6 +1028,15 @@ pulse lys_mov32(ctx: mut_ref LysCtx, dst: int, value: int) -> int {
 
 // cmp/and/add reg, imm32 (48 81 /7, /4, /0).
 pulse lys_alu_reg_imm32(ctx: mut_ref LysCtx, digit: int, reg: int, value: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(reg)
+        arm_mov_imm64(ctx, 16, value)
+        if digit == 0 { return arm_w(ctx, 0x8B000000 | (16 << 16) | (d << 5) | d) }
+        if digit == 4 { return arm_w(ctx, 0x8A000000 | (16 << 16) | (d << 5) | d) }
+        if digit == 7 { return arm_w(ctx, 0xEB00001F | (16 << 16) | (d << 5)) }
+        lys_fail(ctx, f"internal: immediate operation {digit}")
+        return 0
+    }
     lys_rex(ctx, 0, reg)
     lys_e(ctx, 129)
     lys_modrm(ctx, 3, digit, reg)
@@ -777,6 +1046,11 @@ pulse lys_alu_reg_imm32(ctx: mut_ref LysCtx, digit: int, reg: int, value: int) -
 
 // shl reg, imm8 (48 C1 /4).
 pulse lys_shl_reg(ctx: mut_ref LysCtx, reg: int, bits: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(reg)
+        if bits == 0 { return ctx.text.len() }
+        return arm_w(ctx, 0xD3400000 | (((64 - bits) & 63) << 16) | ((63 - bits) << 10) | (d << 5) | d)
+    }
     lys_rex(ctx, 0, reg)
     lys_e(ctx, 193)
     lys_modrm(ctx, 3, 4, reg)
@@ -787,6 +1061,10 @@ pulse lys_shl_reg(ctx: mut_ref LysCtx, reg: int, bits: int) -> int {
 // movzx eax, byte [base+index] (base is never rbp/r13,
 // whose mod=0 form would mean a disp32 follows).
 pulse lys_load_byte_index(ctx: mut_ref LysCtx, base: int, index: int) -> int {
+    if ctx.arch == 1 {
+        // ldrb w0, [base, index]
+        return arm_w(ctx, 0x38606800 | (arm_reg(index) << 16) | (arm_reg(base) << 5))
+    }
     shadow rex: int = 64
     if index >= 8 { rex += 2 }
     if base >= 8 { rex += 1 }
@@ -814,15 +1092,14 @@ pulse lys_emit_fmt_uint_helper(ctx: mut_ref LysCtx) -> int {
     lys_mov_imm32(ctx, LYS_RSI, 32)
     lys_lea_section(ctx, LYS_RDX, ".rodata", lys_pool_text(ctx, "%llu"))
     lys_mov_rr(ctx, LYS_RCX, 12)
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_variadic_al(ctx, 0)
     lys_call_extern(ctx, "snprintf")
     lys_store_mem(ctx, LYS_RAX, LYS_RBX, 0)
     lys_lea_mem(ctx, LYS_RAX, LYS_RBX, 8)
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_fmt_uint)
     return 0
 }
@@ -874,16 +1151,14 @@ pulse lys_emit_str_dup_helper(ctx: mut_ref LysCtx) -> int {
     lys_call_extern(ctx, "memcpy")
     lys_lea_mem(ctx, LYS_RAX, 13, 0)
     lys_rr(ctx, 1, LYS_RAX, 12)
-    lys_e(ctx, 198)
-    lys_modrm(ctx, 0, 0, LYS_RAX)
-    lys_e(ctx, 0)
+    lys_store_byte_imm(ctx, LYS_RAX, 0, 0)
     lys_mov_rr(ctx, LYS_RAX, 13)
     lys_add_rsp(ctx, 8)
     lys_pop_reg(ctx, 13)
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_str_dup)
     return 0
 }
@@ -910,8 +1185,7 @@ pulse lys_emit_str_oob_helper(ctx: mut_ref LysCtx) -> int {
     lys_mov_rr(ctx, LYS_RDX, LYS_RBX)
     lys_mov_rr(ctx, LYS_RCX, 12)
     lys_mov_rr(ctx, 8, 13)
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_variadic_al(ctx, 0)
     lys_call_extern(ctx, "fprintf")
     lys_mov_imm32(ctx, LYS_RDI, 101)
     lys_call_extern(ctx, "exit")
@@ -920,7 +1194,7 @@ pulse lys_emit_str_oob_helper(ctx: mut_ref LysCtx) -> int {
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_str_oob)
     return 0
 }
@@ -949,7 +1223,7 @@ pulse lys_str_method_epilogue(ctx: mut_ref LysCtx) -> int {
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     return 0
 }
 
@@ -985,24 +1259,15 @@ pulse lys_utf8_lead_len(ctx: mut_ref LysCtx) -> int {
     atom three_label: int = lys_new_label(ctx)
     atom four_label: int = lys_new_label(ctx)
     lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
-    lys_e(ctx, 72)
-    lys_e(ctx, 193)
-    lys_modrm(ctx, 3, 5, LYS_RCX)
-    lys_e(ctx, 5)
+    lys_shr_reg_imm(ctx, LYS_RCX, 5)
     lys_alu_reg_imm32(ctx, 7, LYS_RCX, 6)
     lys_jcc(ctx, 4, two_label)
     lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
-    lys_e(ctx, 72)
-    lys_e(ctx, 193)
-    lys_modrm(ctx, 3, 5, LYS_RCX)
-    lys_e(ctx, 4)
+    lys_shr_reg_imm(ctx, LYS_RCX, 4)
     lys_alu_reg_imm32(ctx, 7, LYS_RCX, 14)
     lys_jcc(ctx, 4, three_label)
     lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
-    lys_e(ctx, 72)
-    lys_e(ctx, 193)
-    lys_modrm(ctx, 3, 5, LYS_RCX)
-    lys_e(ctx, 3)
+    lys_shr_reg_imm(ctx, LYS_RCX, 3)
     lys_alu_reg_imm32(ctx, 7, LYS_RCX, 30)
     lys_jcc(ctx, 4, four_label)
     lys_mov32(ctx, LYS_RAX, 1)
@@ -1028,10 +1293,7 @@ pulse lys_emit_str_char_len_at_helper(ctx: mut_ref LysCtx) -> int {
     lys_load_byte_index(ctx, LYS_RBX, 12)
     lys_utf8_lead_len(ctx)
     // lea rcx, [r12+rax]; cmp rcx, r13; jbe done
-    lys_e(ctx, 74)
-    lys_e(ctx, 141)
-    lys_modrm(ctx, 0, LYS_RCX, LYS_RSP)
-    lys_e(ctx, 32)
+    lys_lea_index(ctx, LYS_RCX, 12, LYS_RAX)
     lys_rr(ctx, 57, LYS_RCX, 13)
     atom done_label: int = lys_new_label(ctx)
     lys_jcc(ctx, 6, done_label)
@@ -1064,10 +1326,7 @@ pulse lys_emit_str_char_at_helper(ctx: mut_ref LysCtx) -> int {
     lys_alu_reg_imm32(ctx, 7, 14, 1)
     lys_jcc(ctx, 4, bad_label)
     // lea rcx, [r12+r14]; cmp rcx, r13; ja bad
-    lys_e(ctx, 75)
-    lys_e(ctx, 141)
-    lys_modrm(ctx, 0, LYS_RCX, LYS_RSP)
-    lys_e(ctx, 52)
+    lys_lea_index(ctx, LYS_RCX, 12, 14)
     lys_rr(ctx, 57, LYS_RCX, 13)
     lys_jcc(ctx, 7, bad_label)
     // cp = b0 & mask(len): 31 / 15 / 7.
@@ -1198,18 +1457,13 @@ pulse lys_emit_str_slice_helper(ctx: mut_ref LysCtx) -> int {
     lys_push_reg(ctx, LYS_RAX)
     lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
     // lea rsi, [rbx+r12]
-    lys_e(ctx, 74)
-    lys_e(ctx, 141)
-    lys_modrm(ctx, 0, LYS_RSI, LYS_RSP)
-    lys_e(ctx, 35)
+    lys_lea_index(ctx, LYS_RSI, LYS_RBX, 12)
     lys_mov_rr(ctx, LYS_RDX, 14)
     lys_call_extern(ctx, "memcpy")
     lys_pop_reg(ctx, LYS_RAX)
     lys_push_reg(ctx, LYS_RAX)
     lys_rr(ctx, 1, LYS_RAX, 14)
-    lys_e(ctx, 198)
-    lys_modrm(ctx, 0, 0, LYS_RAX)
-    lys_e(ctx, 0)
+    lys_store_byte_imm(ctx, LYS_RAX, 0, 0)
     lys_pop_reg(ctx, LYS_RAX)
     lys_add_rsp(ctx, 16)
     lys_pop_reg(ctx, 14)
@@ -1217,7 +1471,7 @@ pulse lys_emit_str_slice_helper(ctx: mut_ref LysCtx) -> int {
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_str_slice)
     return 0
 }
@@ -1263,7 +1517,7 @@ pulse lys_emit_str_cmp_helper(ctx: mut_ref LysCtx) -> int {
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_str_cmp)
     return 0
 }
@@ -1289,7 +1543,553 @@ pulse lys_emit_beam_str_helper(ctx: mut_ref LysCtx) -> int {
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_beam_str)
     return 0
+}
+
+// ---- semantic operations ------------------------------------
+// One operation the shared emitter needs, both encodings:
+// the construct-level files (expr/forge/container/closure/
+// enum/numeric/vortex/extern) call these instead of
+// spelling x86_64 bytes, so a construct emits on AArch64
+// with the same semantics by construction. Anything not
+// listed here goes through the helpers above.
+
+// xor reg, reg (zero a register, flags set on x86_64).
+pulse lys_zero_reg(ctx: mut_ref LysCtx, reg: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(reg)
+        return arm_w(ctx, 0xAA0003E0 | (31 << 16) | d)
+    }
+    if reg >= 8 { lys_e(ctx, 73) }
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, reg, reg)
+    return ctx.text.len()
+}
+
+// ret.
+pulse lys_ret(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0xD65F03C0) }
+    return lys_e(ctx, 195)
+}
+
+// call reg / jmp reg (indirect through a register).
+pulse lys_call_reg(ctx: mut_ref LysCtx, reg: int) -> int {
+    if ctx.arch == 1 {
+        arm_sync_sp(ctx)
+        return arm_w(ctx, 0xD63F0000 | (arm_reg(reg) << 5))
+    }
+    if reg >= 8 { lys_e(ctx, 65) }
+    lys_e(ctx, 255)
+    lys_modrm(ctx, 3, 2, reg)
+    return ctx.text.len()
+}
+
+pulse lys_jmp_reg(ctx: mut_ref LysCtx, reg: int) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0xD61F0000 | (arm_reg(reg) << 5)) }
+    if reg >= 8 { lys_e(ctx, 65) }
+    lys_e(ctx, 255)
+    lys_modrm(ctx, 3, 4, reg)
+    return ctx.text.len()
+}
+
+// al = the number of vector registers, for a variadic
+// libc call (SysV only; AAPCS64 variadic arguments ride
+// the ordinary registers, and rax is argument 1 there,
+// so this must not touch it).
+pulse lys_variadic_al(ctx: mut_ref LysCtx, count: int) -> int {
+    if ctx.arch == 1 { return ctx.text.len() }
+    if count == 0 { return lys_zero_reg(ctx, LYS_RAX) }
+    return lys_mov_imm32(ctx, LYS_RAX, count)
+}
+
+// cmp rax, imm32.
+pulse lys_cmp_rax_imm32(ctx: mut_ref LysCtx, value: int) -> int {
+    if ctx.arch == 1 {
+        arm_mov_imm64(ctx, 16, value)
+        return arm_w(ctx, 0xEB10001F)
+    }
+    lys_e(ctx, 72)
+    lys_e(ctx, 61)
+    lys_e32(ctx, value)
+    return ctx.text.len()
+}
+
+// imul rax, rax, imm32.
+pulse lys_imul_rax_imm32(ctx: mut_ref LysCtx, value: int) -> int {
+    if ctx.arch == 1 {
+        arm_mov_imm64(ctx, 16, value)
+        return arm_w(ctx, 0x9B107C00)
+    }
+    lys_e(ctx, 72)
+    lys_e(ctx, 105)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_e32(ctx, value)
+    return ctx.text.len()
+}
+
+// shl/shr reg, imm8 (logical; sar is lys_sar_reg_imm).
+pulse lys_shl_rax(ctx: mut_ref LysCtx, bits: int) -> int {
+    return lys_shl_reg(ctx, LYS_RAX, bits)
+}
+
+pulse lys_shr_reg_imm(ctx: mut_ref LysCtx, reg: int, bits: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(reg)
+        if bits == 0 { return ctx.text.len() }
+        return arm_w(ctx, 0xD340FC00 | (bits << 16) | (d << 5) | d)
+    }
+    lys_rex(ctx, 0, reg)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, reg)
+    lys_e(ctx, bits)
+    return ctx.text.len()
+}
+
+// and reg, imm8 / cmp reg, imm8 (sign-extended byte).
+pulse lys_and_reg_imm8(ctx: mut_ref LysCtx, reg: int, value: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(reg)
+        arm_mov_imm64(ctx, 16, value)
+        return arm_w(ctx, 0x8A100000 | (d << 5) | d)
+    }
+    if reg >= 8 { lys_e(ctx, 73) } else { lys_e(ctx, 72) }
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 4, reg)
+    lys_e(ctx, value)
+    return ctx.text.len()
+}
+
+pulse lys_cmp_reg_imm8(ctx: mut_ref LysCtx, reg: int, value: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(reg)
+        arm_mov_imm64(ctx, 16, value)
+        return arm_w(ctx, 0xEB10001F | (d << 5))
+    }
+    if reg >= 8 { lys_e(ctx, 73) } else { lys_e(ctx, 72) }
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 7, reg)
+    lys_e(ctx, value)
+    return ctx.text.len()
+}
+
+// cmp eax, imm8 (32-bit compare, the str_cmp result).
+pulse lys_cmp_eax_imm8(ctx: mut_ref LysCtx, value: int) -> int {
+    if ctx.arch == 1 {
+        arm_mov_imm64(ctx, 16, value)
+        return arm_w(ctx, 0x6B10001F)
+    }
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 7, LYS_RAX)
+    lys_e(ctx, value)
+    return ctx.text.len()
+}
+
+// add rax, 1 (the for-range step).
+pulse lys_inc_rax(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x91000400) }
+    lys_e(ctx, 72)
+    lys_e(ctx, 131)
+    lys_modrm(ctx, 3, 0, LYS_RAX)
+    lys_e(ctx, 1)
+    return ctx.text.len()
+}
+
+// btc/bts rax, bit (float sign flip / set the top bit).
+pulse lys_btc_rax(ctx: mut_ref LysCtx, bit: int) -> int {
+    if ctx.arch == 1 {
+        arm_mov_imm64(ctx, 16, 1)
+        arm_w(ctx, 0xD3400000 | (((64 - bit) & 63) << 16) | ((63 - bit) << 10) | (16 << 5) | 16)
+        return arm_w(ctx, 0xCA100000)
+    }
+    lys_e(ctx, 72)
+    lys_e(ctx, 15)
+    lys_e(ctx, 186)
+    lys_modrm(ctx, 3, 7, LYS_RAX)
+    lys_e(ctx, bit)
+    return ctx.text.len()
+}
+
+pulse lys_bts_rax(ctx: mut_ref LysCtx, bit: int) -> int {
+    if ctx.arch == 1 {
+        arm_mov_imm64(ctx, 16, 1)
+        arm_w(ctx, 0xD3400000 | (((64 - bit) & 63) << 16) | ((63 - bit) << 10) | (16 << 5) | 16)
+        return arm_w(ctx, 0xAA100000)
+    }
+    lys_e(ctx, 72)
+    lys_e(ctx, 15)
+    lys_e(ctx, 186)
+    lys_modrm(ctx, 3, 5, LYS_RAX)
+    lys_e(ctx, bit)
+    return ctx.text.len()
+}
+
+// neg rax / not rax.
+pulse lys_neg_rax(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0xCB0003E0) }
+    lys_e(ctx, 72)
+    lys_e(ctx, 247)
+    lys_modrm(ctx, 3, 3, LYS_RAX)
+    return ctx.text.len()
+}
+
+pulse lys_not_rax(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0xAA2003E0) }
+    lys_e(ctx, 72)
+    lys_e(ctx, 247)
+    lys_modrm(ctx, 3, 2, LYS_RAX)
+    return ctx.text.len()
+}
+
+// mov eax, eax (zero-extend the low 32 bits).
+pulse lys_zero_extend32_rax(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x2A0003E0) }
+    lys_e(ctx, 137)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    return ctx.text.len()
+}
+
+// Re-normalise rax to a sized width: sign-extend a
+// signed width, zero-extend an unsigned one.
+pulse lys_extend_rax(ctx: mut_ref LysCtx, ty: str) -> int {
+    if ctx.arch == 1 {
+        if ty == "u8" { return arm_w(ctx, 0x53001C00) }
+        if ty == "u16" { return arm_w(ctx, 0x53003C00) }
+        if ty == "u32" { return arm_w(ctx, 0x2A0003E0) }
+        if ty == "i8" { return arm_w(ctx, 0x93401C00) }
+        if ty == "i16" { return arm_w(ctx, 0x93403C00) }
+        if ty == "i32" { return arm_w(ctx, 0x93407C00) }
+        return ctx.text.len()
+    }
+    if ty == "u8" {
+        lys_e(ctx, 15)
+        lys_e(ctx, 182)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    } elif ty == "u16" {
+        lys_e(ctx, 15)
+        lys_e(ctx, 183)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    } elif ty == "u32" {
+        lys_e(ctx, 137)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    } elif ty == "i8" {
+        lys_e(ctx, 72)
+        lys_e(ctx, 15)
+        lys_e(ctx, 190)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    } elif ty == "i16" {
+        lys_e(ctx, 72)
+        lys_e(ctx, 15)
+        lys_e(ctx, 191)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    } elif ty == "i32" {
+        lys_e(ctx, 72)
+        lys_e(ctx, 99)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    }
+    return ctx.text.len()
+}
+
+// movd xmm0, eax / movq xmm, reg / movq reg, xmm
+// (bit-preserving moves between the classes).
+pulse lys_movd_xmm0_eax(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x1E270000) }
+    lys_e(ctx, 102)
+    lys_e(ctx, 15)
+    lys_e(ctx, 110)
+    lys_modrm(ctx, 3, 0, LYS_RAX)
+    return ctx.text.len()
+}
+
+pulse lys_movq_xmm_reg(ctx: mut_ref LysCtx, xmm: int, reg: int) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x9E670000 | (arm_reg(reg) << 5) | xmm) }
+    lys_e(ctx, 102)
+    lys_rex(ctx, xmm, reg)
+    lys_e(ctx, 15)
+    lys_e(ctx, 110)
+    lys_modrm(ctx, 3, xmm, reg)
+    return ctx.text.len()
+}
+
+pulse lys_movq_reg_xmm(ctx: mut_ref LysCtx, reg: int, xmm: int) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x9E660000 | (xmm << 5) | arm_reg(reg)) }
+    lys_e(ctx, 102)
+    lys_rex(ctx, xmm, reg)
+    lys_e(ctx, 15)
+    lys_e(ctx, 126)
+    lys_modrm(ctx, 3, xmm, reg)
+    return ctx.text.len()
+}
+
+// addss/subss/mulss/divss xmm0, xmm1 (the f32 forms of
+// lys_sse_op's opcodes).
+pulse lys_sse_op_f32(ctx: mut_ref LysCtx, opcode: int) -> int {
+    if ctx.arch == 1 {
+        shadow base: int = 0x1E212800
+        if opcode == 92 { base = 0x1E213800 }
+        if opcode == 89 { base = 0x1E210800 }
+        if opcode == 94 { base = 0x1E211800 }
+        return arm_w(ctx, base | (1 << 16))
+    }
+    lys_e(ctx, 243)
+    lys_e(ctx, 15)
+    lys_e(ctx, opcode)
+    lys_modrm(ctx, 3, 0, 1)
+    return ctx.text.len()
+}
+
+// ucomisd/ucomiss xmm0, xmm{src}: set the flags for a
+// float comparison (unordered sets PF / V).
+pulse lys_fcmp_regs(ctx: mut_ref LysCtx, is_f32: int, src: int) -> int {
+    if ctx.arch == 1 {
+        if is_f32 == 1 { return arm_w(ctx, 0x1E212000 | (src << 16)) }
+        return arm_w(ctx, 0x1E612000 | (src << 16))
+    }
+    if is_f32 == 1 {
+        lys_e(ctx, 15)
+        lys_e(ctx, 46)
+        lys_modrm(ctx, 3, 0, src)
+    } else {
+        lys_e(ctx, 102)
+        lys_e(ctx, 15)
+        lys_e(ctx, 46)
+        lys_modrm(ctx, 3, 0, src)
+    }
+    return ctx.text.len()
+}
+
+// cvtsi2sd/ss xmm{dst}, reg (signed integer to float).
+pulse lys_cvtsi2fp(ctx: mut_ref LysCtx, dst: int, reg: int, is_f32: int) -> int {
+    if ctx.arch == 1 {
+        if is_f32 == 1 { return arm_w(ctx, 0x9E220000 | (arm_reg(reg) << 5) | dst) }
+        return arm_w(ctx, 0x9E620000 | (arm_reg(reg) << 5) | dst)
+    }
+    if is_f32 == 1 { lys_e(ctx, 243) } else { lys_e(ctx, 242) }
+    lys_rex(ctx, dst, reg)
+    lys_e(ctx, 15)
+    lys_e(ctx, 42)
+    lys_modrm(ctx, 3, dst, reg)
+    return ctx.text.len()
+}
+
+// cvttsd2si rax, xmm0 (truncating; the caller has
+// already saturated the range, so no indefinite value).
+pulse lys_cvttsd2si_rax(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x9E780000) }
+    lys_e(ctx, 242)
+    lys_e(ctx, 72)
+    lys_e(ctx, 15)
+    lys_e(ctx, 44)
+    lys_modrm(ctx, 3, 0, LYS_RAX)
+    return ctx.text.len()
+}
+
+// cvtss2sd / cvtsd2ss xmm0, xmm0.
+pulse lys_cvt_f32_to_f64(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x1E22C000) }
+    lys_e(ctx, 243)
+    lys_e(ctx, 15)
+    lys_e(ctx, 90)
+    lys_modrm(ctx, 3, 0, 0)
+    return ctx.text.len()
+}
+
+pulse lys_cvt_f64_to_f32(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x1E624000) }
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 90)
+    lys_modrm(ctx, 3, 0, 0)
+    return ctx.text.len()
+}
+
+// maxsd/minsd xmm0, xmm1 (the float-to-int clamp; NaN
+// has already been excluded by the caller).
+pulse lys_maxsd_xmm0_xmm1(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x1E614800 | (1 << 16)) }
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 95)
+    lys_modrm(ctx, 3, 0, 1)
+    return ctx.text.len()
+}
+
+pulse lys_minsd_xmm0_xmm1(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x1E615800 | (1 << 16)) }
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 93)
+    lys_modrm(ctx, 3, 0, 1)
+    return ctx.text.len()
+}
+
+// xorps xmm, xmm (a float zero).
+pulse lys_xorps(ctx: mut_ref LysCtx, xmm: int) -> int {
+    if ctx.arch == 1 {
+        // fmov d{xmm}, xzr
+        return arm_w(ctx, 0x9E670000 | (31 << 5) | xmm)
+    }
+    lys_e(ctx, 15)
+    lys_e(ctx, 87)
+    lys_modrm(ctx, 3, xmm, xmm)
+    return ctx.text.len()
+}
+
+// imul rax, rcx.
+pulse lys_imul_rax_rcx(ctx: mut_ref LysCtx) -> int {
+    if ctx.arch == 1 { return arm_w(ctx, 0x9B037C00) }
+    lys_e(ctx, 72)
+    lys_e(ctx, 15)
+    lys_e(ctx, 175)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RCX)
+    return ctx.text.len()
+}
+
+// Divide rax by rcx: quotient in rax, remainder in rdx,
+// signed (idiv) or unsigned (div). The caller has
+// already excluded a zero divisor (the named panic) and
+// the INT64_MIN / -1 trap shape.
+pulse lys_div_rcx(ctx: mut_ref LysCtx, signed: int) -> int {
+    if ctx.arch == 1 {
+        if signed == 1 {
+            arm_w(ctx, 0x9AC30C10)
+        } else {
+            arm_w(ctx, 0x9AC30810)
+        }
+        // msub x2, x16, x3, x0 (remainder), mov x0, x16.
+        arm_w(ctx, 0x9B038202)
+        return arm_w(ctx, 0xAA1003E0)
+    }
+    if signed == 1 {
+        lys_e(ctx, 72)
+        lys_e(ctx, 153)
+        lys_e(ctx, 72)
+        lys_e(ctx, 247)
+        lys_modrm(ctx, 3, 7, LYS_RCX)
+    } else {
+        lys_zero_reg(ctx, LYS_RDX)
+        lys_e(ctx, 72)
+        lys_e(ctx, 247)
+        lys_modrm(ctx, 3, 6, LYS_RCX)
+    }
+    return ctx.text.len()
+}
+
+// Shift rax by cl: kind 4 = shl, 5 = shr, 7 = sar. The
+// caller masked the count to the operand width.
+pulse lys_shift_rax_cl(ctx: mut_ref LysCtx, kind: int) -> int {
+    if ctx.arch == 1 {
+        if kind == 4 { return arm_w(ctx, 0x9AC32000) }
+        if kind == 5 { return arm_w(ctx, 0x9AC32400) }
+        return arm_w(ctx, 0x9AC32800)
+    }
+    lys_e(ctx, 72)
+    lys_e(ctx, 211)
+    lys_modrm(ctx, 3, kind, LYS_RAX)
+    return ctx.text.len()
+}
+
+// cmovne dst, src (flags already set by the caller).
+pulse lys_cmovne(ctx: mut_ref LysCtx, dst: int, src: int) -> int {
+    if ctx.arch == 1 {
+        atom d: int = arm_reg(dst)
+        return arm_w(ctx, 0x9A800000 | (d << 16) | (1 << 12) | (arm_reg(src) << 5) | d)
+    }
+    lys_rex(ctx, dst, src)
+    lys_e(ctx, 15)
+    lys_e(ctx, 69)
+    lys_modrm(ctx, 3, dst, src)
+    return ctx.text.len()
+}
+
+// lea reg, [rbp+disp].
+pulse lys_lea_rbp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    if ctx.arch == 1 { return arm_add_imm(ctx, arm_reg(reg), 29, disp) }
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 141)
+    lys_rbp_operand(ctx, reg, disp)
+    return ctx.text.len()
+}
+
+// lea dst, [base+index].
+pulse lys_lea_index(ctx: mut_ref LysCtx, dst: int, base: int, index: int) -> int {
+    if ctx.arch == 1 {
+        return arm_w(ctx, 0x8B000000 | (arm_reg(index) << 16) | (arm_reg(base) << 5) | arm_reg(dst))
+    }
+    shadow rex: int = 72
+    if index >= 8 { rex += 2 }
+    if base >= 8 { rex += 1 }
+    if dst >= 8 { rex += 4 }
+    lys_e(ctx, rex)
+    lys_e(ctx, 141)
+    lys_modrm(ctx, 0, dst, LYS_RSP)
+    lys_e(ctx, (index & 7) * 8 + (base & 7))
+    return ctx.text.len()
+}
+
+// mov byte [base+disp], imm8.
+pulse lys_store_byte_imm(ctx: mut_ref LysCtx, base: int, disp: int, imm: int) -> int {
+    if ctx.arch == 1 {
+        arm_mov_imm64(ctx, 16, imm)
+        return arm_store_width(ctx, 16, arm_reg(base), disp, 1)
+    }
+    if base >= 8 { lys_e(ctx, 65) }
+    lys_e(ctx, 198)
+    lys_mem_operand(ctx, 0, base, disp)
+    lys_e(ctx, imm)
+    return ctx.text.len()
+}
+
+// cmp qword [base+disp], imm8 (flags only).
+pulse lys_cmp_mem_imm8(ctx: mut_ref LysCtx, base: int, disp: int, imm: int) -> int {
+    if ctx.arch == 1 {
+        arm_load64(ctx, 16, arm_reg(base), disp)
+        arm_mov_imm64(ctx, 17, imm)
+        return arm_w(ctx, 0xEB11021F)
+    }
+    lys_e(ctx, 72)
+    lys_e(ctx, 131)
+    lys_mem_operand(ctx, 7, base, disp)
+    lys_e(ctx, imm)
+    return ctx.text.len()
+}
+
+// ucomiss xmm0, xmm1 then setcc with the unordered (NaN)
+// case masked out, lys_float_cmp's f32 twin.
+pulse lys_float_cmp_f32(ctx: mut_ref LysCtx, cond: int, unordered_true: int) -> int {
+    if ctx.arch == 1 {
+        arm_w(ctx, 0x1E212000 | (1 << 16))
+        arm_cset(ctx, 0, cond)
+        if unordered_true == 1 {
+            arm_cset(ctx, 3, 10)
+            arm_w(ctx, 0xAA000000 | (3 << 16))
+        } else {
+            arm_cset(ctx, 3, 11)
+            arm_w(ctx, 0x8A000000 | (3 << 16))
+        }
+        return ctx.text.len()
+    }
+    lys_e(ctx, 15)
+    lys_e(ctx, 46)
+    lys_modrm(ctx, 3, 0, 1)
+    lys_e(ctx, 15)
+    lys_e(ctx, 144 + cond)
+    lys_modrm(ctx, 3, 0, LYS_RAX)
+    lys_e(ctx, 15)
+    if unordered_true == 1 {
+        lys_e(ctx, 154)
+        lys_modrm(ctx, 3, 0, LYS_RCX)
+        lys_e(ctx, 8)
+        lys_modrm(ctx, 3, LYS_RCX, LYS_RAX)
+    } else {
+        lys_e(ctx, 155)
+        lys_modrm(ctx, 3, 0, LYS_RCX)
+        lys_e(ctx, 32)
+        lys_modrm(ctx, 3, LYS_RCX, LYS_RAX)
+    }
+    lys_e(ctx, 15)
+    lys_e(ctx, 182)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    return ctx.text.len()
 }
