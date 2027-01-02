@@ -18,10 +18,11 @@ pulse bc_walk_call(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diags
             atom binding: int = bc_lookup(ctx, root)
             if own_is_mutating_method(callee.text) {
                 if binding >= 0 && ctx.quals.get(binding) == "ref" {
-                    diag_emit(diags, "XP3003", f"cannot call mutating method `{callee.text}` through `{root}`, as it is a read-only `ref`", callee.lo, callee.hi)
+                    atom inner: str = own_strip_qualifier(ctx.types.get(binding))
+                    diag_emit_help(diags, "XP3003", f"cannot call mutating method `{callee.text}` through `{root}`, as it is a read-only `ref`", callee.lo + 1, callee.hi, callee.text.len(), f"declare the parameter `mut_ref {inner}` if this pulse should change the caller's value, or bind a copy with `shadow` and mutate that")
                 }
                 if bc_iterated(ctx, place) {
-                    diag_emit(diags, "XP3008", f"cannot mutate `{root}` while iterating `{root}`: changing a container during iteration invalidates the iteration", callee.lo, callee.hi)
+                    diag_emit_help(diags, "XP3008", f"cannot mutate `{place}` while iterating `{place}`: changing a container during iteration invalidates the iteration", callee.lo + 1, callee.hi, place.len(), f"collect the changes and apply them after the loop, iterate a snapshot copy (`shadow snapshot = {place}`), or build a new container")
                 }
             }
         } else {
@@ -62,8 +63,9 @@ pulse bc_walk_call(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diags
                         shadow inner_borrow: bool = inner_qual != "value"
                         if (outer_mut && inner_borrow) || (inner_mut && outer_borrow) {
                             atom inner_node = nodes.get(inner)
-                            atom root: str = own_place_root(inner_place)
-                            diag_emit(diags, "XP3002", f"cannot borrow `{root}` as `{inner_qual}` because `{root}` is already borrowed as `{outer_qual}` in this call", inner_node.lo, inner_node.hi)
+                            shadow mutable_qual: str = outer_qual
+                            if outer_qual == "ref" { mutable_qual = inner_qual }
+                            diag_emit_help(diags, "XP3002", f"cannot borrow `{inner_place}` as `{inner_qual}` because `{outer_place}` is already borrowed as `{outer_qual}` in this call", inner_node.lo, inner_node.hi, inner_place.len(), f"`{outer_place}` and `{inner_place}` are the same place, so the two borrows alias: a write through the `{mutable_qual}` borrow is visible through the other mid-call; split the call into two steps, or bind a copy for one side (`shadow copy = {outer_place}`) and pass that instead")
                         }
                     }
                     inner = nodes.get(inner).c
