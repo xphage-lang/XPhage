@@ -17,23 +17,28 @@
 forge LysIntLit {
     ok: int = 0
     value: int = 0
+    ty: str = "int"
 }
 
 forge LysFloatBits {
     ok: int = 0
     hi: int = 0
     lo: int = 0
+    ty: str = "float"
 }
 
 // Integer literal: decimal, 0x hex, 0b binary, 0o octal,
-// underscores anywhere between digits. A type suffix
-// (i32, u8, decimal, ...) is not ok: sized integers are
-// outside this backend's subset and fail loudly by name at
-// the use site. Decimal values above the i64 maximum are
-// not ok either (stage 0 widens those; the one spelling
-// that must work, -9223372036854775808, is recognised by
-// the unary-minus path). Hex/binary/octal patterns wrap
-// modulo 2^64, so 0xFFFFFFFFFFFFFFFF is -1.
+// underscores anywhere between digits, with an optional
+// sized type suffix (i8..i64, u8..u64, isize/usize/byte)
+// whose canonical type rides in the result; the value
+// wraps at that type's width at the use site. A decimal
+// or bigint suffix is not ok and fails loudly by name.
+// Decimal values above the type maximum are not ok either
+// (the front end range-checks suffixed literals; the one
+// unsuffixed spelling past the i64 maximum that must work,
+// -9223372036854775808, is recognised by the unary-minus
+// path). Hex/binary/octal patterns wrap modulo 2^64, so
+// 0xFFFFFFFFFFFFFFFF is -1.
 pulse lys_parse_int_literal(text: str) -> LysIntLit {
     shadow result: LysIntLit = spawn LysIntLit {}
     shadow base: int = 10
@@ -54,7 +59,7 @@ pulse lys_parse_int_literal(text: str) -> LysIntLit {
             i += 1
         } else {
             atom digit: int = lys_hex_value(byte)
-            if digit < 0 || digit >= base { return result }
+            if digit < 0 || digit >= base { break }
             value = value * base + digit
             digits += 1
             if significant != "" || digit != 0 {
@@ -64,10 +69,25 @@ pulse lys_parse_int_literal(text: str) -> LysIntLit {
         }
     }
     if digits == 0 { return result }
-    if base == 10 {
-        if significant.len() > 19 { return result }
-        if significant.len() == 19 && significant > "9223372036854775807" {
+    atom suffix: str = text.slice(i, text.len())
+    if suffix != "" {
+        atom canon: str = lys_norm_ty_quiet(suffix)
+        if canon == "" || canon == "float" || canon == "f32" || canon == "bool" || canon == "char" || canon == "str" || canon == "void" {
             return result
+        }
+        result.ty = canon
+    }
+    if base == 10 {
+        if result.ty == "u64" {
+            if significant.len() > 20 { return result }
+            if significant.len() == 20 && significant > "18446744073709551615" {
+                return result
+            }
+        } else {
+            if significant.len() > 19 { return result }
+            if significant.len() == 19 && significant > "9223372036854775807" {
+                return result
+            }
         }
     }
     if base == 16 && significant.len() > 16 { return result }
@@ -270,15 +290,29 @@ pulse lys_big_to_int(a: ref Vec<int>) -> int {
     return value
 }
 
-// Float literal to exact double bits. Forms: digits with an
-// optional fraction and exponent (1.5, 1e10, 1.5e-3, 5.),
-// optional f64 suffix. An f32/decimal suffix or any other
-// trailing text is not ok and fails loudly at the use site.
+// Float literal to exact IEEE-754 bits. Forms: digits
+// with an optional fraction and exponent (1.5, 1e10,
+// 1.5e-3, 5.), optional f64 suffix (double bits in hi/lo)
+// or f32 suffix (single bits in hi, correctly rounded at
+// 24-bit precision, not through the double). A decimal
+// suffix or any other trailing text is not ok and fails
+// loudly at the use site.
 pulse lys_parse_float_literal(text: str) -> LysFloatBits {
     shadow result: LysFloatBits = spawn LysFloatBits {}
     shadow body: str = text
     if lys_has_suffix(body, "f64") {
         body = body.slice(0, body.len() - 3)
+    } elif lys_has_suffix(body, "f32") {
+        body = body.slice(0, body.len() - 3)
+        result.ty = "f32"
+    }
+    shadow prec: int = 53
+    shadow emin: int = -1022
+    shadow emax: int = 1023
+    if result.ty == "f32" {
+        prec = 24
+        emin = -126
+        emax = 127
     }
     shadow digits: str = ""
     shadow frac_len: int = 0
@@ -357,12 +391,20 @@ pulse lys_parse_float_literal(text: str) -> LysFloatBits {
     atom ndigits: int = digits.len()
     // Magnitude gates: value is in [10^(ndigits-1+e10),
     // 10^(ndigits+e10)).
-    if ndigits - 1 + e10 >= 309 {
+    shadow over_gate: int = 309
+    shadow under_gate: int = -324
+    shadow inf_hi: int = 2146435072
+    if result.ty == "f32" {
+        over_gate = 39
+        under_gate = -46
+        inf_hi = 2139095040
+    }
+    if ndigits - 1 + e10 >= over_gate {
         result.ok = 1
-        result.hi = 2146435072
+        result.hi = inf_hi
         return result
     }
-    if ndigits + e10 <= -324 {
+    if ndigits + e10 <= under_gate {
         result.ok = 1
         return result
     }
@@ -385,9 +427,10 @@ pulse lys_parse_float_literal(text: str) -> LysFloatBits {
     }
     if below == 1 { e -= 1 }
     // Mantissa integer M = round(value * 2^k): k normalises
-    // to 53 bits, or to the subnormal quantum 2^-1074.
-    shadow k: int = 52 - e
-    if e < -1022 { k = 1074 }
+    // to prec bits, or to the subnormal quantum
+    // 2^(emin-prec+1) (2^-1074 double, 2^-149 single).
+    shadow k: int = prec - 1 - e
+    if e < emin { k = prec - 1 - emin }
     shadow num: Vec<int> = p
     shadow den: Vec<int> = q
     if k >= 0 {
@@ -404,24 +447,40 @@ pulse lys_parse_float_literal(text: str) -> LysFloatBits {
         mantissa += 1
     }
     result.ok = 1
-    if e < -1022 {
+    shadow top: int = 1
+    shadow ti: int = 0
+    while ti < prec {
+        top = top * 2
+        ti += 1
+    }
+    if e < emin {
         // Subnormal (or rounded up to the smallest normal,
-        // whose bit pattern is exactly 2^52): the mantissa
-        // integer is the bit pattern.
+        // whose bit pattern is exactly 2^(prec-1)): the
+        // mantissa integer is the bit pattern.
+        if result.ty == "f32" {
+            result.hi = mantissa
+            result.lo = 0
+            return result
+        }
         result.hi = mantissa / 4294967296
         result.lo = mantissa % 4294967296
         return result
     }
-    if mantissa == 9007199254740992 {
-        mantissa = 4503599627370496
+    if mantissa == top {
+        mantissa = top / 2
         e += 1
     }
-    if e > 1023 {
-        result.hi = 2146435072
+    if e > emax {
+        result.hi = inf_hi
         result.lo = 0
         return result
     }
-    atom fraction: int = mantissa - 4503599627370496
+    atom fraction: int = mantissa - top / 2
+    if result.ty == "f32" {
+        result.hi = (e + 127) * 8388608 + fraction
+        result.lo = 0
+        return result
+    }
     result.hi = (e + 1023) * 1048576 + fraction / 4294967296
     result.lo = fraction % 4294967296
     return result
