@@ -58,6 +58,22 @@ of the release notes, not an afterthought.
   both backends (examples 01-04 included), with closures,
   vortex/catch, the `?` operator and extern heap values
   still failing loudly by name.
+- xpcompiler's LLVM and Lysogen backends now compile
+  closures and the `?` propagate operator with the XIL
+  backend's semantics -- snapshot captures in a shared
+  heap environment (mutated captures persist and are
+  shared between copies, globals/flux live), named
+  pulses as values, calls through locals, parameters,
+  forge fields, Vec index/get, call results and
+  immediate lambdas, the empty-closure and
+  fall-off-the-end panics with stage 0's exact messages
+  and exit 101, untyped parameters from the expected
+  type, and shape-based `?` (Ok/Err or Some/None, custom
+  Result-like enums included) returning the failure
+  rebuilt in the enclosing return enum with the payload
+  unchanged -- gated byte-identical against the main
+  compiler on both backends, with vortex/catch/finally
+  and extern still failing loudly by name.
 
 - xpcompiler gained `repl` and `lsp` commands plus
   `--emit=cpp`, `--emit=ast`, `--backend=xil` and
