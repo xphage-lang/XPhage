@@ -43,6 +43,21 @@ of the release notes, not an afterthought.
   closures, vortex/catch and extern aggregates still
   failing loudly by name. The Lysogen backend also gained
   `char`.
+- xpcompiler's LLVM and Lysogen backends now compile
+  Vec/Map/Set containers with the XIL backend's
+  semantics -- the full method sets, bounds-checked
+  indexing and index assignment, for-in over a Vec,
+  insertion-ordered Map/Set entries, order-independent
+  Map/Set equality and sorted-entry ordering, nested
+  containers, forge fields and enum payloads holding
+  containers, generic container specializations,
+  recursion through a container, copy semantics through
+  per-type copy helpers, and the main compiler's exact
+  bounds/empty/missing-key panic messages with exit 101
+  -- gated byte-identical against the main compiler on
+  both backends (examples 01-04 included), with closures,
+  vortex/catch, the `?` operator and extern heap values
+  still failing loudly by name.
 
 - xpcompiler gained `repl` and `lsp` commands plus
   `--emit=cpp`, `--emit=ast`, `--backend=xil` and
