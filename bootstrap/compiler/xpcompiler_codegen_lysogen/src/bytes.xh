@@ -26,7 +26,10 @@
 // Supported subset (anything else reachable from main is a
 // loud error naming the construct; unreached declarations
 // are ignored, as stage 0's Lysogen does): int (i64), float
-// (f64, SSE2), bool, str (C string pointer), void; pulses
+// (f64, SSE2), bool, char (Unicode scalar in rax), str (C
+// string pointer), void, and forge/enum values (forge.xh /
+// enum.xh: a heap ptr to 8-byte member slots, deep-copied
+// on every value store so copy semantics hold); pulses
 // with scalar/str parameters and returns under the System V
 // AMD64 ABI, recursion, explicit main() -> int and implicit
 // main, globals with constant initialisers in .data/.rodata
@@ -129,6 +132,26 @@ forge LysCtx {
     loc_name: Vec<str>
     loc_ty: Vec<str>
     loc_slot: Vec<int>
+    // 1 when the binding is a ref/mut_ref aggregate
+    // parameter: its slot holds the caller's aggregate
+    // ptr itself (forge.xh).
+    loc_ref: Vec<int>
+    // Forge/enum declarations of the concrete module:
+    // name, kind ("forge"/"enum"), declaration node index,
+    // validated flag (lazy, like the LLVM backend), and
+    // whether field-default reachability was scanned.
+    decl_name: Vec<str>
+    decl_kind: Vec<str>
+    decl_node: Vec<int>
+    decl_valid: Vec<int>
+    decl_scanned: Vec<int>
+    // Type names referenced by reachable code, for
+    // field-default reachability scanning.
+    type_refs: Vec<str>
+    // The concrete module arena (declaration nodes and
+    // field defaults index into it even from an f-string
+    // interpolation arena).
+    module_nodes: Vec<Node>
     next_slot: int = 0
     // Bytes pushed by expression evaluation beyond the
     // frame, tracked so call sites can keep rsp 16-byte
@@ -144,10 +167,12 @@ forge LysCtx {
     need_strcat: int = 0
     need_fmt_int: int = 0
     need_fmt_float: int = 0
+    need_fmt_char: int = 0
     need_panic: int = 0
     fn_strcat: int = -1
     fn_fmt_int: int = -1
     fn_fmt_float: int = -1
+    fn_fmt_char: int = -1
     fn_panic: int = -1
     fn_init: int = -1
     fn_wrap: int = -1
