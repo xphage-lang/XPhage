@@ -107,6 +107,15 @@ forge XilCtx {
     // Inside an f-string interpolation being emitted: `?`
     // is rejected there (stage 0 XP2045), never emitted.
     in_fstring: int = 0
+    // The concrete module arena. F-string interpolations
+    // parse into a small fresh arena, but declaration
+    // indices (type_decls) and MIR statement expression
+    // indices name nodes of this arena -- type questions
+    // about a binding or a forge/enum declaration must
+    // read it here, never the interpolation arena (an
+    // inferred SIMD binding read through the wrong arena
+    // typed as int, and its method call failed loudly).
+    module_nodes: Vec<Node>
 }
 
 // Element type of a Vec<T> type text ("" when not a Vec).
@@ -293,12 +302,22 @@ pulse xil_cpp_type(ty: str) -> str {
 }
 
 
+// A module-arena node by index (declaration and MIR
+// statement indices name this arena even while an
+// f-string interpolation arena is being emitted).
+pulse xil_module_node(ctx: ref XilCtx, nodes: ref Vec<Node>, idx: int) -> Node {
+    if ctx.module_nodes.len() > 0 && idx >= 0 && idx < ctx.module_nodes.len() {
+        return ctx.module_nodes.get(idx)
+    }
+    return nodes.get(idx)
+}
+
 // Declaration index of the forge/enum named `name`, -1 if none.
 pulse xil_find_type(ctx: ref XilCtx, nodes: ref Vec<Node>, name: str) -> int {
     shadow i: int = 0
     while i < ctx.type_decls.len() {
         atom decl: int = ctx.type_decls.get(i)
-        if decl >= 0 && decl < nodes.len() && nodes.get(decl).text == name { return decl }
+        if decl >= 0 && xil_module_node(ctx, nodes, decl).text == name { return decl }
         i += 1
     }
     return -1
@@ -307,13 +326,13 @@ pulse xil_find_type(ctx: ref XilCtx, nodes: ref Vec<Node>, name: str) -> int {
 pulse xil_is_forge(ctx: ref XilCtx, nodes: ref Vec<Node>, name: str) -> bool {
     atom decl: int = xil_find_type(ctx, nodes, name)
     if decl < 0 { return false }
-    return nodes.get(decl).kind == ND_FORGE
+    return xil_module_node(ctx, nodes, decl).kind == ND_FORGE
 }
 
 pulse xil_is_enum(ctx: ref XilCtx, nodes: ref Vec<Node>, name: str) -> bool {
     atom decl: int = xil_find_type(ctx, nodes, name)
     if decl < 0 { return false }
-    return nodes.get(decl).kind == ND_ENUM
+    return xil_module_node(ctx, nodes, decl).kind == ND_ENUM
 }
 
 // Strip an ownership qualifier for type-shape questions.
@@ -431,11 +450,11 @@ pulse xil_variant_index(ctx: ref XilCtx, nodes: ref Vec<Node>, enum_name: str, v
     atom decl: int = xil_find_type(ctx, nodes, enum_name)
     if decl < 0 { return -1 }
     shadow index: int = 0
-    shadow item: int = nodes.get(decl).a
+    shadow item: int = xil_module_node(ctx, nodes, decl).a
     while item >= 0 {
-        if nodes.get(item).text == variant { return index }
+        if xil_module_node(ctx, nodes, item).text == variant { return index }
         index += 1
-        item = nodes.get(item).c
+        item = xil_module_node(ctx, nodes, item).c
     }
     return -1
 }
@@ -444,12 +463,12 @@ pulse xil_variant_payload(ctx: ref XilCtx, nodes: ref Vec<Node>, enum_name: str,
     shadow out: Vec<str> = spawn Vec<str> {}
     atom decl: int = xil_find_type(ctx, nodes, enum_name)
     if decl < 0 { return out }
-    shadow item: int = nodes.get(decl).a
+    shadow item: int = xil_module_node(ctx, nodes, decl).a
     while item >= 0 {
-        if nodes.get(item).text == variant {
-            return xil_split_types(nodes.get(item).aux)
+        if xil_module_node(ctx, nodes, item).text == variant {
+            return xil_split_types(xil_module_node(ctx, nodes, item).aux)
         }
-        item = nodes.get(item).c
+        item = xil_module_node(ctx, nodes, item).c
     }
     return out
 }
@@ -458,10 +477,10 @@ pulse xil_variant_payload(ctx: ref XilCtx, nodes: ref Vec<Node>, enum_name: str,
 pulse xil_forge_field_type(ctx: ref XilCtx, nodes: ref Vec<Node>, forge_name: str, field: str) -> str {
     atom decl: int = xil_find_type(ctx, nodes, forge_name)
     if decl < 0 { return "" }
-    shadow item: int = nodes.get(decl).a
+    shadow item: int = xil_module_node(ctx, nodes, decl).a
     while item >= 0 {
-        if nodes.get(item).text == field { return nodes.get(item).aux }
-        item = nodes.get(item).c
+        if xil_module_node(ctx, nodes, item).text == field { return xil_module_node(ctx, nodes, item).aux }
+        item = xil_module_node(ctx, nodes, item).c
     }
     return ""
 }
@@ -817,8 +836,8 @@ pulse xil_assoc_path(nodes: ref Vec<Node>, idx: int) -> str {
 
 // Payload type bound by a MIR bind statement ("" if unknown).
 pulse xil_bind_type(ctx: ref XilCtx, nodes: ref Vec<Node>, stmt: MirStmt) -> str {
-    if stmt.expr < 0 || stmt.expr >= nodes.len() { return "" }
-    atom pattern: str = nodes.get(stmt.expr).text
+    if stmt.expr < 0 { return "" }
+    atom pattern: str = xil_module_node(ctx, nodes, stmt.expr).text
     atom payload: Vec<str> = xil_variant_payload(ctx, nodes, xil_pattern_enum(pattern), xil_pattern_variant(pattern))
     if stmt.target >= 0 && stmt.target < payload.len() {
         return payload.get(stmt.target)
@@ -848,9 +867,12 @@ pulse xil_binding_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody,
             atom ty: str = xil_bind_type(ctx, nodes, stmt)
             if ty != "" { return ty }
         }
-        if stmt.dest == name && (stmt.kind == "let" || stmt.kind == "probe") && stmt.expr >= 0 && stmt.expr < nodes.len() {
-            if nodes.get(stmt.expr).kind == ND_IDENT && nodes.get(stmt.expr).text == name {
+        if stmt.dest == name && (stmt.kind == "let" || stmt.kind == "probe") && stmt.expr >= 0 {
+            if xil_module_node(ctx, nodes, stmt.expr).kind == ND_IDENT && xil_module_node(ctx, nodes, stmt.expr).text == name {
                 return "int"
+            }
+            if ctx.module_nodes.len() > 0 {
+                return xil_bare_type(xil_expr_type(ctx, ctx.module_nodes, body, stmt.expr))
             }
             return xil_bare_type(xil_expr_type(ctx, nodes, body, stmt.expr))
         }
@@ -1562,10 +1584,10 @@ pulse xil_spawn_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
 pulse xil_forge_has_field(ctx: ref XilCtx, nodes: ref Vec<Node>, forge_name: str, field: str) -> bool {
     atom decl: int = xil_find_type(ctx, nodes, forge_name)
     if decl < 0 { return false }
-    shadow item: int = nodes.get(decl).a
+    shadow item: int = xil_module_node(ctx, nodes, decl).a
     while item >= 0 {
-        if nodes.get(item).text == field { return true }
-        item = nodes.get(item).c
+        if xil_module_node(ctx, nodes, item).text == field { return true }
+        item = xil_module_node(ctx, nodes, item).c
     }
     return false
 }
@@ -2179,6 +2201,7 @@ pulse xil_is_libm_pulse(name: str) -> bool {
 pulse xil_emit_concrete_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> XilResult {
     shadow result: XilResult = spawn XilResult {}
     shadow ctx: XilCtx = spawn XilCtx {}
+    ctx.module_nodes = nodes
     atom flow: MirDataflow = mir_dataflow(nodes, body)
     shadow item: int = nodes.get(module).a
     shadow has_main: int = 0
