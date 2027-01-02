@@ -203,6 +203,12 @@ pulse xil_closure_type_text(params: ref Vec<str>, ret: str) -> str {
 // same mangling monomorphisation applies to a generic
 // specialization of a realm type.
 pulse xil_cpp_name(name: str) -> str {
+    // C++ keywords that are ordinary XPhage identifiers
+    // (a field named `mutable`) get a trailing underscore,
+    // as stage 0's transpiler escapes them.
+    if name == "mutable" || name == "class" || name == "template" || name == "typename" || name == "namespace" || name == "operator" || name == "virtual" || name == "friend" || name == "explicit" || name == "constexpr" || name == "register" || name == "volatile" || name == "signed" || name == "unsigned" || name == "this" || name == "new" || name == "delete" || name == "default" || name == "private" || name == "public" || name == "protected" {
+        return f"{name}_"
+    }
     shadow out: str = ""
     shadow i: int = 0
     while i < name.len() {
@@ -292,7 +298,7 @@ pulse xil_find_type(ctx: ref XilCtx, nodes: ref Vec<Node>, name: str) -> int {
     shadow i: int = 0
     while i < ctx.type_decls.len() {
         atom decl: int = ctx.type_decls.get(i)
-        if nodes.get(decl).text == name { return decl }
+        if decl >= 0 && decl < nodes.len() && nodes.get(decl).text == name { return decl }
         i += 1
     }
     return -1
@@ -586,14 +592,8 @@ pulse xil_renamed(ctx: ref XilCtx, name: str) -> str {
 // opposed to a pulse/type name.
 pulse xil_is_bound_name(ctx: ref XilCtx, body: ref MirBody, name: str) -> bool {
     if xil_scope_type(ctx, name) != "" { return true }
-    shadow i: int = 0
-    while i < body.locals.len() {
-        atom local = body.locals.get(i)
-        if local.name == name && (local.owner == ctx.owner || local.owner == "") {
-            return true
-        }
-        i += 1
-    }
+    if body.local_index.has(f"{ctx.owner}\n{name}") { return true }
+    if body.local_index.has(f"\n{name}") { return true }
     return false
 }
 
@@ -817,7 +817,7 @@ pulse xil_assoc_path(nodes: ref Vec<Node>, idx: int) -> str {
 
 // Payload type bound by a MIR bind statement ("" if unknown).
 pulse xil_bind_type(ctx: ref XilCtx, nodes: ref Vec<Node>, stmt: MirStmt) -> str {
-    if stmt.expr < 0 { return "" }
+    if stmt.expr < 0 || stmt.expr >= nodes.len() { return "" }
     atom pattern: str = nodes.get(stmt.expr).text
     atom payload: Vec<str> = xil_variant_payload(ctx, nodes, xil_pattern_enum(pattern), xil_pattern_variant(pattern))
     if stmt.target >= 0 && stmt.target < payload.len() {
@@ -848,7 +848,7 @@ pulse xil_binding_type(ctx: ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody,
             atom ty: str = xil_bind_type(ctx, nodes, stmt)
             if ty != "" { return ty }
         }
-        if stmt.dest == name && (stmt.kind == "let" || stmt.kind == "probe") && stmt.expr >= 0 {
+        if stmt.dest == name && (stmt.kind == "let" || stmt.kind == "probe") && stmt.expr >= 0 && stmt.expr < nodes.len() {
             if nodes.get(stmt.expr).kind == ND_IDENT && nodes.get(stmt.expr).text == name {
                 return "int"
             }
@@ -885,28 +885,57 @@ pulse xil_string_literal(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref Mi
             shadow depth: int = 1
             shadow j: int = i + 1
             while j < inner.len() && depth > 0 {
-                if cast(inner.byte_at(j), int) == 123 { depth += 1 }
-                if cast(inner.byte_at(j), int) == 125 { depth -= 1 }
+                atom byte: int = cast(inner.byte_at(j), int)
+                if byte == 34 || byte == 39 {
+                    // Skip a string/char literal: braces
+                    // inside it do not nest the interpolation.
+                    // Its quotes are escaped in the f-string
+                    // source (\"), so a backslash-quote pair
+                    // closes it.
+                    j += 1
+                    shadow closed: bool = false
+                    while j < inner.len() && !closed {
+                        atom inner_byte: int = cast(inner.byte_at(j), int)
+                        if inner_byte == 92 && j + 1 < inner.len() && cast(inner.byte_at(j + 1), int) == byte {
+                            j += 1
+                            closed = true
+                        } else { if inner_byte == byte {
+                            closed = true
+                        } else { if inner_byte == 92 {
+                            j += 1
+                        } } }
+                        j += 1
+                    }
+                    j -= 1
+                } else {
+                    if byte == 123 { depth += 1 }
+                    if byte == 125 { depth -= 1 }
+                }
                 j += 1
             }
-            atom expr_src: str = inner.slice(i + 1, j - 1)
-            shadow arena: Vec<Node> = nodes
+            atom expr_src: str = str_replace(inner.slice(i + 1, j - 1), "\\\"", "\"")
+            // Parse into a small fresh arena: copying the
+            // whole module arena per interpolation is
+            // quadratic on a merged module. Names resolve
+            // through ctx signatures and MIR locals, which
+            // is all an interpolation expression needs.
+            shadow xil_fstring_arena: Vec<Node> = spawn Vec<Node> {}
             shadow toks: Vec<Token> = spawn Vec<Token> {}
             shadow diags: Vec<Diag> = spawn Vec<Diag> {}
             lex(expr_src, toks, diags)
             shadow parser: Parser = spawn Parser { pos: 0 }
-            atom expr_idx: int = p_parse_expr(parser, toks, arena, diags, 0)
+            atom expr_idx: int = p_parse_expr(parser, toks, xil_fstring_arena, diags, 0)
             if diags.len() > 0 || expr_idx < 0 {
                 ctx.error = "f-string interpolation " + expr_src
                 return "\"\""
             }
-            atom interp_ty: str = xil_bare_type(xil_expr_type(ctx, arena, body, expr_idx))
-            if xil_vec_elem(interp_ty) != "" || xil_map_args(interp_ty).len() == 2 || xil_set_elem(interp_ty) != "" || xil_find_type(ctx, arena, interp_ty) >= 0 || xil_is_closure_type(interp_ty) {
+            atom interp_ty: str = xil_bare_type(xil_expr_type(ctx, xil_fstring_arena, body, expr_idx))
+            if xil_vec_elem(interp_ty) != "" || xil_map_args(interp_ty).len() == 2 || xil_set_elem(interp_ty) != "" || xil_find_type(ctx, xil_fstring_arena, interp_ty) >= 0 || xil_is_closure_type(interp_ty) {
                 ctx.error = f"f-string interpolation of {interp_ty}"
                 return "\"\""
             }
             ctx.in_fstring += 1
-            atom interp_code: str = xil_expr(ctx, arena, body, expr_idx)
+            atom interp_code: str = xil_expr(ctx, xil_fstring_arena, body, expr_idx)
             ctx.in_fstring -= 1
             out = f"{out}_xp_s += xp_str({interp_code}); "
             i = j
@@ -1248,7 +1277,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
             return f"{xil_cpp_name(enum_name)}::make_{node.text}()"
         }
         atom base: str = xil_expr(ctx, nodes, body, node.a)
-        return f"{base}.{node.text}"
+        return f"{base}.{xil_cpp_name(node.text)}"
     }
     if node.kind == ND_SPAWN {
         return xil_spawn_expr(ctx, nodes, body, idx)
@@ -1330,7 +1359,19 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_bare_type(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) == "str" && (nodes.get(node.a).text == "byte_at" || nodes.get(node.a).text == "char_at" || nodes.get(node.a).text == "char_len_at" || nodes.get(node.a).text == "slice") {
             return xil_str_method(ctx, nodes, body, idx)
         }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && (nodes.get(node.a).text == "byte_at" || nodes.get(node.a).text == "char_at" || nodes.get(node.a).text == "char_len_at" || nodes.get(node.a).text == "slice") {
+            // These names are str builtins only; a receiver
+            // whose type inference lost (renamed parameter)
+            // still dispatches to the str helper.
+            return xil_str_method(ctx, nodes, body, idx)
+        }
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_vec_elem(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)) != "" {
+            return xil_vec_method(ctx, nodes, body, idx)
+        }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_expr_type(ctx, nodes, body, nodes.get(node.a).a) == "int" && (nodes.get(node.a).text == "push" || nodes.get(node.a).text == "pop" || nodes.get(node.a).text == "get" || nodes.get(node.a).text == "set") {
+            // Receiver type lost (renamed/inferred binding):
+            // these are container methods; Vec is the
+            // receiver shape the merged compiler uses here.
             return xil_vec_method(ctx, nodes, body, idx)
         }
         if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && nodes.get(node.a).a >= 0 && xil_map_args(xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)).len() == 2 {
@@ -1390,7 +1431,7 @@ pulse xil_expr(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, idx
         if node.a < 0 || nodes.get(node.a).kind != ND_IDENT || xil_is_bound_name(ctx, body, nodes.get(node.a).text) {
             shadow what: str = "method call"
             if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
-                what = f"method call {nodes.get(node.a).text}"
+                what = f"method call {nodes.get(node.a).text} on {xil_expr_type(ctx, nodes, body, nodes.get(node.a).a)} owner {ctx.owner}"
             }
             if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
                 what = f"call of {nodes.get(node.a).text}"
@@ -1594,7 +1635,7 @@ pulse xil_lvalue(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, i
     if node.kind == ND_IDENT { return xil_renamed(ctx, node.text) }
     if node.kind == ND_FIELD {
         atom base: str = xil_lvalue(ctx, nodes, body, node.a)
-        return f"{base}.{node.text}"
+        return f"{base}.{xil_cpp_name(node.text)}"
     }
     if node.kind == ND_INDEX && xil_vec_elem(xil_expr_type(ctx, nodes, body, node.a)) != "" {
         atom recv: str = xil_expr(ctx, nodes, body, node.a)
@@ -1628,7 +1669,7 @@ pulse xil_stmt(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBody, stm
         return f"    {xil_cpp_name(stmt.dest)} = {xil_bind_expr(ctx, nodes, stmt)};\n"
     }
     if stmt.kind == "let" {
-        if stmt.expr < 0 { return "" }
+        if stmt.expr < 0 || stmt.expr >= nodes.len() { return "" }
         shadow declared: str = mir_local_ty(body, ctx.owner, stmt.dest)
         if declared == "" { declared = mir_local_ty(body, "", stmt.dest) }
         return f"    {xil_cpp_name(stmt.dest)} = {xil_expr_exp(ctx, nodes, body, stmt.expr, declared)};\n"
@@ -1696,7 +1737,7 @@ pulse xil_pulse_signature(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, idx: int, n
         shadow ty: str = p.aux
         if ty == "" { ty = "int" }
         xil_check_type(ctx, nodes, ty)
-        out = f"{out}{xil_cpp_type(ty)} {p.text}"
+        out = f"{out}{xil_cpp_type(ty)} {xil_cpp_name(p.text)}"
         param = p.c
     }
     return f"{out})"
@@ -1880,7 +1921,7 @@ pulse xil_emit_forge(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
             return ""
         }
         xil_check_type(ctx, nodes, ty)
-        out = f"{out}    {xil_cpp_type(ty)} {fnode.text}"
+        out = f"{out}    {xil_cpp_type(ty)} {xil_cpp_name(fnode.text)}"
         if fnode.a >= 0 {
             out = f"{out} = {xil_expr_exp(ctx, nodes, body, fnode.a, ty)}"
         } else {
@@ -1908,7 +1949,7 @@ pulse xil_emit_forge(ctx: mut_ref XilCtx, nodes: ref Vec<Node>, body: ref MirBod
     shadow lt_body: str = ""
     field = node.a
     while field >= 0 {
-        atom fname: str = nodes.get(field).text
+        atom fname: str = xil_cpp_name(nodes.get(field).text)
         if eq == "true" {
             eq = f"{fname} == o.{fname}"
         } else {
