@@ -201,9 +201,35 @@ pulse lys_const_eval(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> Lys
 // generic specialization used only inside an f-string is
 // still reached (monomorphisation already specialised it).
 
+pulse lys_collect_words(ctx: mut_ref LysCtx, text: str) -> int {
+    shadow i: int = 0
+    while i < text.len() {
+        atom word: str = str_take_ident(text, i)
+        if word != "" {
+            shadow seen: int = 0
+            shadow k: int = 0
+            while k < ctx.type_refs.len() {
+                if ctx.type_refs.get(k) == word { seen = 1 }
+                k += 1
+            }
+            if seen == 0 { ctx.type_refs.push(word) }
+            i += word.len()
+        } else {
+            i += 1
+        }
+    }
+    return ctx.type_refs.len()
+}
+
 pulse lys_scan_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
+    if node.aux != "" {
+        lys_collect_words(ctx, node.aux)
+    }
+    if node.kind == ND_IDENT || node.kind == ND_FIELD {
+        lys_collect_words(ctx, node.text)
+    }
     if node.kind == ND_STR {
         atom sources: Vec<str> = lys_fstring_sources(node.text)
         shadow i: int = 0
@@ -234,6 +260,7 @@ pulse lys_scan_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         return 0
     }
     if node.kind == ND_SPAWN {
+        lys_collect_words(ctx, node.text)
         shadow field: int = node.a
         while field >= 0 {
             lys_scan_expr(ctx, nodes, nodes.get(field).a)
@@ -288,6 +315,7 @@ pulse lys_scan_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         lys_scan_expr(ctx, nodes, node.a)
         shadow arm: int = node.b
         while arm >= 0 {
+            lys_collect_words(ctx, nodes.get(arm).text)
             if nodes.get(arm).a >= 0 && nodes.get(nodes.get(arm).a).kind == ND_BLOCK {
                 lys_scan_block(ctx, nodes, nodes.get(arm).a)
             } else {
@@ -317,6 +345,9 @@ pulse lys_scan_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
     // atom/shadow init, assign, return, expr_stmt and the
     // rest: scan both children as expressions (a target
     // ident scans to nothing).
+    if node.aux != "" {
+        lys_collect_words(ctx, node.aux)
+    }
     lys_scan_expr(ctx, nodes, node.a)
     lys_scan_expr(ctx, nodes, node.b)
     return 0
@@ -329,6 +360,7 @@ pulse lys_scope_truncate(ctx: mut_ref LysCtx, mark: int) -> int {
         ctx.loc_name.pop()
         ctx.loc_ty.pop()
         ctx.loc_slot.pop()
+        if ctx.loc_ref.len() > mark { ctx.loc_ref.pop() }
     }
     return mark
 }
@@ -376,16 +408,25 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
             if ctx.error != "" { return 0 }
         } else {
             if ty == "" { ty = "int" }
-            lys_load_default(ctx, ty)
+            lys_default_value(ctx, nodes, ty)
+            if ctx.error != "" { return 0 }
+            ctx.loc_name.push(node.text)
+            ctx.loc_ty.push(ty)
+            ctx.loc_slot.push(slot)
+            ctx.loc_ref.push(0)
+            if ty == "float" {
+                lys_movsd_store_rbp(ctx, 0, lys_slot_disp(slot))
+            } else {
+                lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+            }
+            return 0
         }
         ctx.loc_name.push(node.text)
         ctx.loc_ty.push(ty)
         ctx.loc_slot.push(slot)
-        if ty == "float" {
-            lys_movsd_store_rbp(ctx, 0, lys_slot_disp(slot))
-        } else {
-            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
-        }
+        ctx.loc_ref.push(0)
+        lys_store_slot_value(ctx, nodes, ty, lys_slot_disp(slot), -1)
+        if ctx.error != "" { return 0 }
         return 0
     }
     if node.kind == ND_RETURN {
@@ -398,7 +439,8 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
             }
         } else {
             if ctx.ret_ty != "void" {
-                lys_load_default(ctx, ctx.ret_ty)
+                lys_default_value(ctx, nodes, ctx.ret_ty)
+                if ctx.error != "" { return 0 }
             }
         }
         lys_jmp(ctx, ctx.ret_label)
@@ -472,6 +514,7 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         ctx.loc_name.push(node.text)
         ctx.loc_ty.push("int")
         ctx.loc_slot.push(slot)
+        ctx.loc_ref.push(0)
         lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
         atom start_label: int = lys_new_label(ctx)
         atom inc_label: int = lys_new_label(ctx)
@@ -538,7 +581,11 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         lys_emit_assign(ctx, nodes, idx)
         return 0
     }
-    if node.kind == ND_UNSAFE {
+    if node.kind == ND_PROBE {
+        lys_probe(ctx, nodes, idx)
+        return 0
+    }
+    if node.kind == ND_UNSAFE || node.kind == ND_CAPSULE {
         lys_emit_block(ctx, nodes, node.a)
         return 0
     }
@@ -587,6 +634,11 @@ pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int
         ctx.loc_name.push(nodes.get(param).text)
         ctx.loc_ty.push(pty)
         ctx.loc_slot.push(slot)
+        shadow is_ref: int = 0
+        if lys_is_aggregate(ctx, pty) && lys_type_is_ref(params.get(i)) == 1 {
+            is_ref = 1
+        }
+        ctx.loc_ref.push(is_ref)
         if pty == "float" {
             if float_count < 8 {
                 lys_movsd_store_rbp(ctx, float_count, lys_slot_disp(slot))
@@ -609,10 +661,24 @@ pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int
         param = nodes.get(param).c
         i += 1
     }
+    // Value aggregate parameters deep-copy after every
+    // parameter is spilled: the copy calls would clobber
+    // argument registers a later parameter still needs.
+    shadow ci: int = 0
+    while ci < ctx.loc_name.len() {
+        if lys_is_aggregate(ctx, ctx.loc_ty.get(ci)) && ctx.loc_ref.get(ci) == 0 {
+            lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(ctx.loc_slot.get(ci)))
+            lys_copy_value(ctx, nodes, ctx.loc_ty.get(ci))
+            if ctx.error != "" { return 0 }
+            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(ctx.loc_slot.get(ci)))
+        }
+        ci += 1
+    }
     lys_emit_block(ctx, nodes, node.b)
     if ctx.error != "" { return 0 }
     if ret_ty != "void" {
-        lys_load_default(ctx, ret_ty)
+        lys_default_value(ctx, nodes, ret_ty)
+        if ctx.error != "" { return 0 }
     }
     lys_bind_label(ctx, ctx.ret_label)
     lys_epilogue(ctx)
@@ -631,6 +697,18 @@ pulse lys_emit_init(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, top_items: ref Ve
     ctx.ret_ty = "int"
     ctx.ret_label = lys_new_label(ctx)
     lys_scope_truncate(ctx, 0)
+    // Aggregate globals default-construct before any
+    // initialiser or top-level statement runs, as stage
+    // 0's C++ globals do.
+    shadow gi: int = 0
+    while gi < ctx.glob_name.len() && ctx.error == "" {
+        if lys_is_aggregate(ctx, ctx.glob_ty.get(gi)) {
+            lys_default_value(ctx, nodes, ctx.glob_ty.get(gi))
+            if ctx.error != "" { return 0 }
+            lys_store_section(ctx, LYS_RAX, ".data", ctx.glob_off.get(gi))
+        }
+        gi += 1
+    }
     shadow i: int = 0
     while i < top_items.len() && ctx.error == "" {
         atom item: int = top_items.get(i)
@@ -642,7 +720,7 @@ pulse lys_emit_init(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, top_items: ref Ve
                 if ctx.error != "" { return 0 }
                 lys_convert(ctx, init_ty, ctx.glob_ty.get(gidx))
                 if ctx.error != "" { return 0 }
-                lys_store_var(ctx, node.text)
+                lys_store_var(ctx, nodes, node.text)
             }
         } else {
             if ctx.has_main == 0 {
@@ -697,6 +775,8 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
         return result
     }
     shadow ctx: LysCtx = spawn LysCtx {}
+    ctx.module_nodes = mono_nodes
+    lys_collect_decls(ctx, mono_nodes, mono.module)
     shadow top_items: Vec<int> = spawn Vec<int> {}
     shadow main_sig: int = -1
     // Collect signatures and top-level items. Type
@@ -848,6 +928,54 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
                 scanned.set(i, 1)
                 changed = 1
                 atom node = mono_nodes.get(ctx.sig_node.get(i))
+                lys_collect_words(ctx, ctx.sig_ret.get(i))
+                lys_collect_words(ctx, ctx.sig_params.get(i))
+                if node.b >= 0 {
+                    lys_scan_block(ctx, mono_nodes, node.b)
+                }
+            }
+            i += 1
+        }
+    }
+    // A referenced aggregate makes its field-default
+    // expressions reachable; scan them to a fixpoint with
+    // the pulse scan above.
+    changed = 1
+    while changed == 1 {
+        changed = 0
+        i = 0
+        while i < ctx.decl_name.len() {
+            if ctx.decl_scanned.get(i) == 0 {
+                shadow referenced: int = 0
+                shadow k: int = 0
+                while k < ctx.type_refs.len() {
+                    if ctx.type_refs.get(k) == ctx.decl_name.get(i) { referenced = 1 }
+                    k += 1
+                }
+                if referenced == 1 {
+                    ctx.decl_scanned.set(i, 1)
+                    changed = 1
+                    atom decl_node = mono_nodes.get(ctx.decl_node.get(i))
+                    shadow member: int = decl_node.a
+                    while member >= 0 {
+                        if mono_nodes.get(member).a >= 0 {
+                            lys_scan_expr(ctx, mono_nodes, mono_nodes.get(member).a)
+                        }
+                        member = mono_nodes.get(member).c
+                    }
+                }
+            }
+            i += 1
+        }
+        // Newly reached pulses from those defaults scan too.
+        i = 0
+        while i < ctx.sig_name.len() {
+            if ctx.sig_reach.get(i) == 1 && scanned.get(i) == 0 {
+                scanned.set(i, 1)
+                changed = 1
+                atom node = mono_nodes.get(ctx.sig_node.get(i))
+                lys_collect_words(ctx, ctx.sig_ret.get(i))
+                lys_collect_words(ctx, ctx.sig_params.get(i))
                 if node.b >= 0 {
                     lys_scan_block(ctx, mono_nodes, node.b)
                 }
@@ -877,6 +1005,7 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     ctx.fn_strcat = lys_register_fn(ctx, "__xp_lysogen_strcat", 0)
     ctx.fn_fmt_int = lys_register_fn(ctx, "__xp_lysogen_fmt_int", 0)
     ctx.fn_fmt_float = lys_register_fn(ctx, "__xp_lysogen_fmt_float", 0)
+    ctx.fn_fmt_char = lys_register_fn(ctx, "__xp_lysogen_fmt_char", 0)
     ctx.fn_panic = lys_register_fn(ctx, "__xp_lysogen_panic_div0", 0)
     // The init pulse exists only when there is work for it:
     // a non-constant global initialiser, or top-level
@@ -886,6 +1015,7 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     while i < ctx.glob_name.len() {
         atom node = mono_nodes.get(ctx.glob_node.get(i))
         if ctx.glob_const.get(i) == 0 && node.a >= 0 { need_init = 1 }
+        if lys_is_aggregate(ctx, ctx.glob_ty.get(i)) { need_init = 1 }
         i += 1
     }
     if ctx.has_main == 0 {
@@ -925,6 +1055,9 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     }
     if ctx.error == "" && ctx.need_fmt_float == 1 {
         lys_emit_fmt_float_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_fmt_char == 1 {
+        lys_emit_fmt_char_helper(ctx)
     }
     if ctx.error == "" && ctx.need_panic == 1 {
         lys_emit_panic_helper(ctx)
