@@ -117,6 +117,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/enum.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/container.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/container_method.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/numeric.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/closure.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/try.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/vortex.xh \
@@ -131,6 +132,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/enum.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/container.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/container_method.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/numeric.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/closure.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/try.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/vortex.xh \
@@ -267,7 +269,11 @@ panic), the `?` propagate operator, vortex/catch/finally,
 declared-only `extern` pulses (runtime, libm and user
 `extern "C"`, with forge-by-value, raw pointers and the
 task-closure box), the sized integer types and `f32`,
-the `str` builtin methods and binary-safe strings,
+the `str` builtin methods, binary-safe strings and the
+extended numeric types (`decimal`, `bigint` and the
+`f32x4`/`f64x2`/`i32x4`/`i64x2` lane vectors as heap
+objects over the xprt numeric runtime, with stage 0's
+semantics and panic contract),
 gated byte-identical against stage 0; the Lysogen XCU
 format, own linker, AArch64 and `--target=` fail loudly
 by name there until ported.
