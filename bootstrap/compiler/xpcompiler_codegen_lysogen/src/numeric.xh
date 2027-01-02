@@ -223,8 +223,7 @@ pulse lys_lane_bits(ctx: mut_ref LysCtx, elem: str, value_ty: str) -> int {
         lys_movq_rax_xmm0(ctx)
         if elem == "f32" {
             // mov eax, eax: keep only the low 32 bits.
-            lys_e(ctx, 137)
-            lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+            lys_zero_extend32_rax(ctx)
         }
     }
     return 0
@@ -239,10 +238,7 @@ pulse lys_lane_value(ctx: mut_ref LysCtx, elem: str) -> str {
     }
     if elem == "f32" {
         // movd xmm0, eax
-        lys_e(ctx, 102)
-        lys_e(ctx, 15)
-        lys_e(ctx, 110)
-        lys_modrm(ctx, 3, 0, LYS_RAX)
+        lys_movd_xmm0_eax(ctx)
         return "f32"
     }
     if elem == "i32" {
@@ -458,8 +454,7 @@ pulse lys_numeric_default(ctx: mut_ref LysCtx, ty: str) -> str {
         lys_mov_imm32(ctx, LYS_RDI, lys_simd_kind(ty))
         lys_call_libc(ctx, "xprt_simd_zero")
     } else {
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RDI, LYS_RDI)
+        lys_zero_reg(ctx, LYS_RDI)
         lys_call_libc(ctx, f"xprt_{ty}_from_i64")
     }
     return ty
@@ -663,11 +658,8 @@ pulse lys_numeric_construct(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int,
         lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(bit_slots.get(2)))
         lys_load_rbp(ctx, 8, lys_slot_disp(bit_slots.get(3)))
     } else {
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RCX, LYS_RCX)
-        lys_e(ctx, 77)
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, 0, 0)
+        lys_zero_reg(ctx, LYS_RCX)
+        lys_zero_reg(ctx, 8)
     }
     lys_call_libc(ctx, "xprt_simd_from_lanes")
     return name
@@ -1017,11 +1009,7 @@ pulse lys_lane_assign(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> in
         if elem == "float" || elem == "f32" {
             lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(rhs_slot))
             // movq xmm1, rax
-            lys_e(ctx, 102)
-            lys_e(ctx, 72)
-            lys_e(ctx, 15)
-            lys_e(ctx, 110)
-            lys_modrm(ctx, 3, 1, LYS_RAX)
+            lys_movq_xmm_reg(ctx, 1, LYS_RAX)
         } else {
             lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(rhs_slot))
         }
@@ -1037,8 +1025,7 @@ pulse lys_lane_assign(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> in
         // at the lane type (an f32 lane keeps 32 bits).
         lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(rhs_slot))
         if elem == "f32" {
-            lys_e(ctx, 137)
-            lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+            lys_zero_extend32_rax(ctx)
         }
         lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(rhs_slot))
     }
