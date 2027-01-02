@@ -20,8 +20,10 @@
 // `?` propagate operator in try.xh) and declared-only
 // extern pulses (extern.xh: the runtime xprt_* signatures,
 // libm and user extern "C", crossing with the C ABI).
-// Anything else -- decimal/bigint/SIMD -- fails loudly by
-// name at the reachable use site, never as silent wrong IR.
+// decimal/bigint and the SIMD lane vectors ride as heap
+// objects over the xprt numeric runtime (numeric.xh).
+// Anything else fails loudly by name at the reachable use
+// site, never as silent wrong IR.
 // A str is a plain C string here, so a string literal with
 // an embedded NUL is a loud error too, and heap strings
 // produced by concatenation/interpolation are leaked (no
@@ -199,6 +201,8 @@ pulse llvm_canon_type(ty: str) -> str {
     if bare == "f32" { return "f32" }
     if bare == "bool" { return "bool" }
     if bare == "str" { return "str" }
+    if bare == "decimal" || bare == "bigint" { return bare }
+    if bare == "f32x4" || bare == "f64x2" || bare == "i32x4" || bare == "i64x2" { return bare }
     if bare == "char" { return "char" }
     if bare == "void" { return "void" }
     // Raw pointer: *mut T / *const T. The pointee is kept
@@ -265,6 +269,8 @@ pulse llvm_ir_type(canon: str) -> str {
     if canon == "f32" { return "float" }
     if canon == "bool" { return "i1" }
     if canon == "str" { return "ptr" }
+    if canon == "decimal" || canon == "bigint" { return "ptr" }
+    if canon == "f32x4" || canon == "f64x2" || canon == "i32x4" || canon == "i64x2" { return "ptr" }
     if llvm_is_ptr_type(canon) { return "ptr" }
     return "void"
 }
@@ -274,6 +280,8 @@ pulse llvm_default_reg(canon: str) -> str {
     if canon == "float" || canon == "f32" { return "0.000000e+00" }
     if canon == "bool" { return "false" }
     if canon == "str" { return "@xp_llvm_empty" }
+    if canon == "decimal" || canon == "bigint" { return "null" }
+    if canon == "f32x4" || canon == "f64x2" || canon == "i32x4" || canon == "i64x2" { return "null" }
     if llvm_is_ptr_type(canon) { return "null" }
     return "0"
 }
@@ -492,6 +500,8 @@ pulse llvm_str_const(ctx: mut_ref LlvmCtx, decoded: str) -> str {
 // (32u8 is u8, a bare literal int), "" for a suffix this
 // backend does not cover (decimal/bigint literals).
 pulse llvm_int_literal_type(text: str) -> str {
+    if str_ends_with(text, "decimal") && text.len() > 7 { return "decimal" }
+    if str_ends_with(text, "bigint") && text.len() > 6 { return "bigint" }
     shadow i: int = 0
     shadow radix: int = 10
     if text.len() > 2 && text.byte_at(0) == 48u8 && (text.byte_at(1) == 120u8 || text.byte_at(1) == 88u8) {
@@ -705,6 +715,7 @@ pulse llvm_float_literal(ctx: mut_ref LlvmCtx, text: str) -> str {
 // The canonical type a float literal names (1.5f32 is
 // f32, anything else float).
 pulse llvm_float_literal_type(text: str) -> str {
+    if str_ends_with(text, "decimal") { return "decimal" }
     if str_ends_with(text, "f32") { return "f32" }
     return "float"
 }
