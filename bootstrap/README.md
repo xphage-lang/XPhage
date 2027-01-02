@@ -73,10 +73,18 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/place.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/expr.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/borrowck.xh \
+       bootstrap/compiler/xpcompiler_borrowck/src/ffi.xh \
+       bootstrap/compiler/xpcompiler_borrowck/src/task.xh \
+       bootstrap/compiler/xpcompiler_borrowck/src/loans.xh \
+       bootstrap/compiler/xpcompiler_borrowck/src/capsule.xh \
+       bootstrap/compiler/xpcompiler_borrowck/src/zone.xh \
        bootstrap/compiler/xpcompiler_lint/src/unused.xh \
        bootstrap/compiler/xpcompiler_mir/src/mir.xh \
+       bootstrap/compiler/xpcompiler_mir/src/operand.xh \
        bootstrap/compiler/xpcompiler_mir_build/src/build.xh \
+       bootstrap/compiler/xpcompiler_mir_build/src/expr.xh \
        bootstrap/compiler/xpcompiler_mir_dataflow/src/dataflow.xh \
+       bootstrap/compiler/xpcompiler_mir_dataflow/src/move_paths.xh \
        bootstrap/compiler/xpcompiler_const_eval/src/eval.xh \
        bootstrap/compiler/xpcompiler_query_system/src/dep_graph.xh \
        bootstrap/compiler/xpcompiler_query_system/src/query_cache.xh \
