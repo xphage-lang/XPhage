@@ -25,6 +25,11 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler is self-hosting: it compiles its own source
+  to a working compiler (stage 1), and stage 1 compiles
+  the same source to byte-identical generated C++
+  (stage 2), after fixing the quadratic passes that
+  blocked self-emission.
 - xpcompiler gained MIR operand lowering with move-path
   dataflow, and the full XP3009-XP3021 borrowck families:
   capsule escape, trust zones (`--zone=strict|warn|off`),
