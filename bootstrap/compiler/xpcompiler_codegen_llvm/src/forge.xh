@@ -30,8 +30,9 @@
 // wrapping itself) has no finite layout and fails loudly
 // with the cycle named, as the XIL backend does; recursion
 // through Vec/Map/Set needs no complete type and
-// validates (container.xh), while a closure field/payload
-// names that unsupported type instead.
+// validates (container.xh), as does recursion through a
+// closure field/payload (closure.xh): the box is a ptr,
+// so no complete type is needed there either.
 
 forge LlvmPlace {
     slot: str = ""
@@ -268,7 +269,7 @@ pulse llvm_validate_decl(ctx: mut_ref LlvmCtx, name: str, path: str) -> int {
 // payload position of its widest variant (enum.xh encodes
 // every payload value into that word).
 pulse llvm_struct_defs(ctx: mut_ref LlvmCtx) -> str {
-    shadow out: str = "%xp.container = type { i64, i64, ptr }\n"
+    shadow out: str = "%xp.container = type { i64, i64, ptr }\n%xp.closure = type { ptr, ptr }\n"
     shadow i: int = 0
     while i < ctx.decl_names.len() {
         if ctx.decl_valid.get(i) == 1 {
@@ -382,6 +383,11 @@ pulse llvm_store_slot_owned(ctx: mut_ref LlvmCtx, slot: str, ty: str, value: Llv
 // defaults), an enum at its first variant with that
 // variant's payload defaults (enum.xh).
 pulse llvm_default_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str) -> LlvmVal {
+    if llvm_is_closure_type(ty) {
+        atom canon: str = llvm_validate_type(ctx, ty, "", 0)
+        if canon == "" { return llvm_val(ty, "null") }
+        return llvm_closure_default(ctx, canon)
+    }
     if llvm_is_container(ty) {
         atom canon: str = llvm_validate_type(ctx, ty, "", 0)
         if canon == "" { return llvm_val(ty, "null") }
@@ -409,7 +415,7 @@ pulse llvm_default_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str) ->
             // when the construction site was parsed into an
             // f-string interpolation arena.
             shadow module_arena: Vec<Node> = ctx.module_nodes
-            atom value: LlvmVal = llvm_expr(ctx, module_arena, fnode.a)
+            atom value: LlvmVal = llvm_expr_exp(ctx, module_arena, fnode.a, field_ty)
             if ctx.error != "" { return llvm_val(ty, reg) }
             llvm_store_slot(ctx, nodes, slot, field_ty, value)
         } else {
@@ -440,6 +446,12 @@ pulse llvm_helper_name(kind: str, ty: str) -> str {
         elif ch == "<" { out = f"{out}_L" }
         elif ch == ">" { out = f"{out}_G" }
         elif ch == "," { out = f"{out}_C" }
+        elif ch == "(" { out = f"{out}_P" }
+        elif ch == ")" { out = f"{out}_Q" }
+        elif ch == " " { out = f"{out}_S" }
+        elif ch == "-" { out = f"{out}_M" }
+        elif ch == ":" { out = f"{out}_D" }
+        elif ch == "." { out = f"{out}_E" }
         else { out = f"{out}{ch}" }
         i += 1
     }
@@ -474,6 +486,9 @@ pulse llvm_copy_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, reg: 
 // field/payload deep-copied through the nested types'
 // own helpers.
 pulse llvm_copy_value_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, reg: str) -> str {
+    if llvm_is_closure_type(ty) {
+        return llvm_closure_copy_body(ctx, ty, reg)
+    }
     if llvm_is_container(ty) {
         return llvm_cont_copy(ctx, nodes, ty, reg)
     }
@@ -498,6 +513,9 @@ pulse llvm_assign_contents(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, 
 
 pulse llvm_assign_contents_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, dst: str, src: str) -> int {
     if ctx.error != "" { return 0 }
+    if llvm_is_closure_type(ty) {
+        return llvm_closure_assign_body(ctx, ty, dst, src)
+    }
     if llvm_is_container(ty) {
         return llvm_cont_assign_contents(ctx, nodes, ty, dst, src)
     }
@@ -618,6 +636,13 @@ pulse llvm_compare_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, l
 // aggregates derive !=, >, <=, >= from == and < exactly
 // as stage 0's operators do.
 pulse llvm_heap_compare_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, ty: str, lhs: str, rhs: str) -> LlvmVal {
+    if llvm_is_closure_type(ty) {
+        // Stage 0 XP2064: closures have no equality or
+        // ordering. A forge/enum/container holding one
+        // reaches here through its own compare helper.
+        llvm_fail(ctx, f"comparison of closure type {ty}")
+        return llvm_val("bool", "false")
+    }
     if llvm_is_container(ty) {
         return llvm_container_compare(ctx, nodes, op, ty, lhs, rhs)
     }
@@ -675,7 +700,7 @@ pulse llvm_spawn(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVa
             return value
         }
         atom field_ty: str = llvm_forge_field_type(ctx, node.text, fnode.text)
-        atom field_value: LlvmVal = llvm_expr(ctx, nodes, fnode.a)
+        atom field_value: LlvmVal = llvm_expr_exp(ctx, nodes, fnode.a, field_ty)
         if ctx.error != "" { return value }
         atom slot: str = llvm_member_ptr(ctx, node.text, value.reg, index)
         llvm_store_slot(ctx, nodes, slot, field_ty, field_value)
@@ -759,10 +784,16 @@ pulse llvm_place(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmPl
     }
     atom node = nodes.get(idx)
     if node.kind == ND_IDENT {
-        atom slot: str = llvm_place_slot(ctx, node.text)
+        shadow slot: str = llvm_place_slot(ctx, node.text)
         if slot == "" {
             llvm_fail(ctx, f"assignment to unknown name {llvm_display_name(node.text)}")
             return place
+        }
+        if llvm_env_index(slot) >= 0 {
+            // A capture assignment writes the environment
+            // word itself, so every copy of the closure
+            // sees it (closure.xh).
+            slot = llvm_env_word_ptr(ctx, llvm_env_index(slot))
         }
         place.slot = slot
         place.ty = llvm_place_type(ctx, node.text)
