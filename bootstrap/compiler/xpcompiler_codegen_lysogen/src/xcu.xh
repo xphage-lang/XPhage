@@ -1,0 +1,255 @@
+// xpcompiler_codegen_lysogen/xcu -- XCU relocatable
+// object writer.
+//
+// XCU is XPhage's own relocatable format (docs/xcu-
+// format.md, version 1): header, section table, symbol
+// table, relocation table, string table, then section
+// contents at aligned file offsets, all little-endian.
+// This writer emits the same Lysogen emission the ELF
+// writer (elf.xh) lays out -- .text/.rodata/.data/.bss,
+// the local pulse/helper symbols, the global `main`
+// wrapper and the undefined libc/runtime symbols -- in
+// XCU form, so stage 0's Lysogen linker and xpcompiler's
+// own linker (xpcompiler_linker) both read it, and
+// `--emit=xcu` / `build --backend=lysogen` need no
+// system cc. Relocations against local storage name a
+// local section symbol with the offset in the addend,
+// the ELF writer's convention carried over; relocation
+// types map from the ELF numbering the emitter records
+// to the architecture-neutral XCU numbering, and an
+// unmapped type is a loud error, never a silent drop.
+
+// ELF relocation type -> XCU type, 0 = unmapped.
+pulse lys_xcu_reloc_type(elf_type: int) -> int {
+    if elf_type == 1 { return 3 }
+    if elf_type == 2 { return 1 }
+    if elf_type == 4 { return 2 }
+    if elf_type == 9 { return 11 }
+    return 0
+}
+
+// Build the whole XCU object from the emission context.
+// On an unmapped relocation type ctx.error is set and
+// the result is empty.
+pulse lys_write_xcu(ctx: mut_ref LysCtx) -> Vec<int> {
+    shadow empty: Vec<int> = spawn Vec<int> {}
+    // Symbol table: local section symbols first (the
+    // relocation targets for local storage), then the
+    // emitted functions, then undefined externs in
+    // first-use order -- the ELF writer's collection.
+    shadow sym_name: Vec<str> = spawn Vec<str> {}
+    shadow sym_sec: Vec<int> = spawn Vec<int> {}
+    shadow sym_value: Vec<int> = spawn Vec<int> {}
+    shadow sym_size: Vec<int> = spawn Vec<int> {}
+    shadow sym_bind: Vec<int> = spawn Vec<int> {}
+    shadow sym_flags: Vec<int> = spawn Vec<int> {}
+    shadow sec_names: Vec<str> = spawn Vec<str> {}
+    sec_names.push(".text")
+    sec_names.push(".rodata")
+    sec_names.push(".data")
+    sec_names.push(".bss")
+    shadow i: int = 0
+    while i < 4 {
+        sym_name.push(sec_names.get(i))
+        sym_sec.push(i)
+        sym_value.push(0)
+        sym_size.push(0)
+        sym_bind.push(0)
+        sym_flags.push(1)
+        i += 1
+    }
+    i = 0
+    while i < ctx.fn_sym.len() {
+        if ctx.fn_off.get(i) >= 0 {
+            sym_name.push(ctx.fn_sym.get(i))
+            sym_sec.push(0)
+            sym_value.push(ctx.fn_off.get(i))
+            sym_size.push(ctx.fn_size.get(i))
+            if ctx.fn_global.get(i) == 1 { sym_bind.push(1) } else { sym_bind.push(0) }
+            sym_flags.push(0)
+        }
+        i += 1
+    }
+    shadow extern_names: Vec<str> = spawn Vec<str> {}
+    i = 0
+    while i < ctx.rel_sym.len() {
+        atom name: str = ctx.rel_sym.get(i)
+        if name != ".text" && name != ".rodata" && name != ".data" && !lys_xcu_name_in(extern_names, name) {
+            extern_names.push(name)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.drel_sym.len() {
+        atom name: str = ctx.drel_sym.get(i)
+        if name != ".text" && name != ".rodata" && name != ".data" && !lys_xcu_name_in(extern_names, name) {
+            extern_names.push(name)
+        }
+        i += 1
+    }
+    i = 0
+    while i < extern_names.len() {
+        sym_name.push(extern_names.get(i))
+        sym_sec.push(-1)
+        sym_value.push(0)
+        sym_size.push(0)
+        sym_bind.push(1)
+        sym_flags.push(0)
+        i += 1
+    }
+    // Relocations: .text entries then .data entries
+    // (str global initialisers point into .rodata).
+    shadow rel_sec: Vec<int> = spawn Vec<int> {}
+    shadow rel_type: Vec<int> = spawn Vec<int> {}
+    shadow rel_off: Vec<int> = spawn Vec<int> {}
+    shadow rel_sym: Vec<int> = spawn Vec<int> {}
+    shadow rel_add: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < ctx.rel_off.len() {
+        atom mapped: int = lys_xcu_reloc_type(ctx.rel_type.get(i))
+        if mapped == 0 {
+            lys_fail(ctx, f"internal: unmapped relocation type {ctx.rel_type.get(i)}")
+            return empty
+        }
+        rel_sec.push(0)
+        rel_type.push(mapped)
+        rel_off.push(ctx.rel_off.get(i))
+        rel_sym.push(lys_xcu_name_index(sym_name, ctx.rel_sym.get(i)))
+        rel_add.push(ctx.rel_add.get(i))
+        i += 1
+    }
+    i = 0
+    while i < ctx.drel_off.len() {
+        atom mapped: int = lys_xcu_reloc_type(ctx.drel_type.get(i))
+        if mapped == 0 {
+            lys_fail(ctx, f"internal: unmapped relocation type {ctx.drel_type.get(i)}")
+            return empty
+        }
+        rel_sec.push(2)
+        rel_type.push(mapped)
+        rel_off.push(ctx.drel_off.get(i))
+        rel_sym.push(lys_xcu_name_index(sym_name, ctx.drel_sym.get(i)))
+        rel_add.push(ctx.drel_add.get(i))
+        i += 1
+    }
+    // String table: section names, then symbol names,
+    // interned in order with duplicates kept, as stage
+    // 0's writer lays it out.
+    shadow strtab: Vec<int> = spawn Vec<int> {}
+    strtab.push(0)
+    shadow sec_name_off: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < 4 {
+        sec_name_off.push(lys_strtab_add(strtab, sec_names.get(i)))
+        i += 1
+    }
+    shadow sym_name_off: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < sym_name.len() {
+        sym_name_off.push(lys_strtab_add(strtab, sym_name.get(i)))
+        i += 1
+    }
+    // Section contents at aligned offsets after the
+    // tables; .bss carries no file bytes.
+    atom header_size: int = 28
+    atom tables_size: int = header_size + 4 * 28 + sym_name.len() * 28 + rel_sec.len() * 32 + strtab.len()
+    shadow sec_align: Vec<int> = spawn Vec<int> {}
+    sec_align.push(16)
+    sec_align.push(8)
+    sec_align.push(8)
+    sec_align.push(8)
+    shadow sec_kind: Vec<int> = spawn Vec<int> {}
+    sec_kind.push(1)
+    sec_kind.push(2)
+    sec_kind.push(3)
+    sec_kind.push(4)
+    shadow sec_size: Vec<int> = spawn Vec<int> {}
+    sec_size.push(ctx.text.len())
+    sec_size.push(ctx.rodata.len())
+    sec_size.push(ctx.data.len())
+    sec_size.push(0)
+    shadow sec_off: Vec<int> = spawn Vec<int> {}
+    shadow data_off: int = tables_size
+    i = 0
+    while i < 4 {
+        if sec_kind.get(i) == 4 {
+            sec_off.push(0)
+        } else {
+            data_off = (data_off + sec_align.get(i) - 1) / sec_align.get(i) * sec_align.get(i)
+            sec_off.push(data_off)
+            data_off += sec_size.get(i)
+        }
+        i += 1
+    }
+    shadow out: Vec<int> = spawn Vec<int> {}
+    out.push(88)
+    out.push(67)
+    out.push(85)
+    out.push(0)
+    lys_b16(out, 1)
+    lys_b16(out, 1)
+    lys_b32(out, 0)
+    lys_b32(out, 4)
+    lys_b32(out, sym_name.len())
+    lys_b32(out, rel_sec.len())
+    lys_b32(out, strtab.len())
+    i = 0
+    while i < 4 {
+        lys_b32(out, sec_name_off.get(i))
+        lys_b8(out, sec_kind.get(i))
+        lys_b8(out, 0)
+        lys_b8(out, 0)
+        lys_b8(out, 0)
+        lys_b32(out, sec_align.get(i))
+        lys_b64(out, sec_off.get(i))
+        lys_b64(out, sec_size.get(i))
+        i += 1
+    }
+    i = 0
+    while i < sym_name.len() {
+        lys_b32(out, sym_name_off.get(i))
+        lys_b32(out, sym_sec.get(i))
+        lys_b64(out, sym_value.get(i))
+        lys_b64(out, sym_size.get(i))
+        lys_b8(out, sym_bind.get(i))
+        lys_b8(out, sym_flags.get(i))
+        lys_b16(out, 0)
+        i += 1
+    }
+    i = 0
+    while i < rel_sec.len() {
+        lys_b32(out, rel_sec.get(i))
+        lys_b32(out, rel_type.get(i))
+        lys_b64(out, rel_off.get(i))
+        lys_b32(out, rel_sym.get(i))
+        lys_b32(out, 0)
+        lys_b64(out, rel_add.get(i))
+        i += 1
+    }
+    lys_append_all(out, strtab)
+    lys_pad_to(out, 16)
+    lys_append_all(out, ctx.text)
+    lys_pad_to(out, 8)
+    lys_append_all(out, ctx.rodata)
+    lys_pad_to(out, 8)
+    lys_append_all(out, ctx.data)
+    return out
+}
+
+pulse lys_xcu_name_in(names: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse lys_xcu_name_index(names: ref Vec<str>, name: str) -> int {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return i }
+        i += 1
+    }
+    return 0
+}
