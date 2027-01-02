@@ -25,6 +25,13 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler gained MIR operand lowering with move-path
+  dataflow, and the full XP3009-XP3021 borrowck families:
+  capsule escape, trust zones (`--zone=strict|warn|off`),
+  task Send/Sync, FFI contract validation and loan
+  liveness/placeholder-origin checking, with `capsule`,
+  `unsafe` and ambient-authority syntax in its parser.
+
 - xpcompiler (bootstrap compiler) gained driver parity
   for the everyday command line: `build` compiles a
   program to a binary (`a.out`, or `-o <out>`, honouring
