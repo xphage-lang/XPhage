@@ -1,0 +1,1210 @@
+// xpcompiler_codegen_lysogen/closure -- closure values
+// for the Lysogen backend, mirroring the LLVM backend's
+// closure.xh and the XIL backend's semantics (the
+// reference, xpcompiler_codegen_xil/src/closure.xh).
+//
+// Representation: a closure value is a heap ptr to a
+// two-word box { fn, env }. fn is a generated function
+// taking the environment as a hidden first argument
+// (rdi), then the declared parameters under the System V
+// AMD64 ABI; env is a heap block of 8-byte capture words
+// in the payload-word encoding (int itself, bool/char
+// zero-extended, float bit pattern, str/heap ptr). A
+// value store copies the box shallow -- fn and env words
+// -- never the environment, so every copy of a closure
+// shares its mutated captures exactly as stage 0's
+// std::function over a shared environment does, while
+// the outer binding the capture snapshot came from is
+// untouched. The default closure is the empty box
+// { null, null }; calling it panics with stage 0's exact
+// message and exit 101, before any argument evaluates.
+// Globals and flux bindings are live inside a closure,
+// never snapshot; a top-level binding beside implicit
+// main is an enclosing local and snapshots. A named
+// pulse as a value is a generated wrapper that ignores
+// the environment and forwards to the pulse.
+//
+// Capture scope encoding: a capture binding sits on the
+// local scope stack with slot -1000-index, and the
+// environment ptr is spilled in frame slot 0 of the
+// closure function, so load/store of a capture reads or
+// writes its environment word (expr.xh) with no parallel
+// scope table. Closure functions are queued at the
+// creation site -- the capture set is scope-dependent --
+// and emitted after the pulses, alternating with the
+// copy/assign/compare helper queue, because a closure
+// body requests helpers and a helper body (a field
+// default) creates closures.
+
+// ---- closure type shape ------------------------------------
+
+// Whether a type text is a closure type: pulse(...) with
+// an optional ref/mut_ref/own prefix.
+pulse lys_is_closure_type(ty: str) -> bool {
+    atom bare: str = lys_bare_type(ty)
+    return lys_has_prefix(bare, "pulse(")
+}
+
+// Index of the ')' matching the '(' at `open`, -1 if
+// unbalanced.
+pulse lys_matching_paren(text: str, open: int) -> int {
+    shadow depth: int = 0
+    shadow i: int = open
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 40 { depth += 1 }
+        if b == 41 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Parameter type texts of a closure type, as written.
+pulse lys_closure_params(ty: str) -> Vec<str> {
+    atom bare: str = lys_bare_type(ty)
+    atom close: int = lys_matching_paren(bare, 5)
+    if close < 0 {
+        shadow empty: Vec<str> = spawn Vec<str> {}
+        return empty
+    }
+    return lys_split_types(bare.slice(6, close))
+}
+
+// Return type text of a closure type ("void" when the
+// arrow is absent).
+pulse lys_closure_ret(ty: str) -> str {
+    atom bare: str = lys_bare_type(ty)
+    atom close: int = lys_matching_paren(bare, 5)
+    if close < 0 { return "void" }
+    shadow rest: str = lys_trim(bare.slice(close + 1, bare.len()))
+    if lys_has_prefix(rest, "->") {
+        return lys_trim(rest.slice(2, rest.len()))
+    }
+    return "void"
+}
+
+// Canonical closure type text from parameter and return
+// type texts: pulse(A,B) -> R, parameters comma-joined
+// without spaces so the text is one stable key.
+pulse lys_closure_type_text(params: ref Vec<str>, ret: str) -> str {
+    shadow out: str = "pulse("
+    shadow i: int = 0
+    while i < params.len() {
+        if i > 0 { out = f"{out}," }
+        out = f"{out}{lys_normalize_closure_param(params.get(i))}"
+        i += 1
+    }
+    return f"{out}) -> {lys_normalize_type(ret)}"
+}
+
+// One closure parameter in canonical form, keeping a
+// ref/mut_ref prefix: the wrapper and the call site must
+// agree on reference parameters exactly as a direct call
+// does.
+pulse lys_normalize_closure_param(ty: str) -> str {
+    shadow bare: str = lys_trim(ty)
+    shadow prefix: str = ""
+    if lys_has_prefix(bare, "mut_ref ") {
+        prefix = "mut_ref "
+        bare = lys_trim(bare.slice(8, bare.len()))
+    } elif lys_has_prefix(bare, "ref ") {
+        prefix = "ref "
+        bare = lys_trim(bare.slice(4, bare.len()))
+    } elif lys_has_prefix(bare, "own ") {
+        bare = lys_trim(bare.slice(4, bare.len()))
+    }
+    return f"{prefix}{lys_normalize_type(bare)}"
+}
+
+// Canonical form of a closure type text without
+// validating it (lys_normalize_type's closure branch).
+pulse lys_normalize_closure(ty: str) -> str {
+    atom params: Vec<str> = lys_closure_params(ty)
+    return lys_closure_type_text(params, lys_closure_ret(ty))
+}
+
+// Validate a closure type for this backend and return
+// its canonical form, "" when unsupported. Parameter and
+// return types validate with in_container set: recursion
+// through a closure (a forge holding a pulse returning
+// itself) rides a ptr and needs no complete type.
+pulse lys_closure_canon(ctx: mut_ref LysCtx, ty: str, path: str) -> str {
+    atom params: Vec<str> = lys_closure_params(ty)
+    shadow canon_params: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < params.len() {
+        shadow raw: str = lys_trim(params.get(i))
+        shadow prefix: str = ""
+        if lys_has_prefix(raw, "mut_ref ") {
+            prefix = "mut_ref "
+            raw = lys_trim(raw.slice(8, raw.len()))
+        } elif lys_has_prefix(raw, "ref ") {
+            prefix = "ref "
+            raw = lys_trim(raw.slice(4, raw.len()))
+        } elif lys_has_prefix(raw, "own ") {
+            raw = lys_trim(raw.slice(4, raw.len()))
+        }
+        atom canon: str = lys_validate_type(ctx, raw, path, 1)
+        if canon == "" || canon == "void" {
+            if ctx.error == "" {
+                lys_fail(ctx, f"type {params.get(i)} (parameter of {ty})")
+            }
+            return ""
+        }
+        canon_params.push(f"{prefix}{canon}")
+        i += 1
+    }
+    atom ret: str = lys_validate_type(ctx, lys_closure_ret(ty), path, 1)
+    if ret == "" {
+        if ctx.error == "" {
+            lys_fail(ctx, f"type {lys_closure_ret(ty)} (return of {ty})")
+        }
+        return ""
+    }
+    return lys_closure_type_text(canon_params, ret)
+}
+
+// ---- lambda signature inference ----------------------------
+// Mirrors the XIL backend: an untyped parameter takes the
+// expected closure type's parameter, the return type is
+// the annotation, else the expected return, else the
+// body expression's type, else void for a block body.
+
+pulse lys_closure_body_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int, bound_names: ref Vec<str>, bound_tys: ref Vec<str>) -> str {
+    if idx < 0 || idx >= nodes.len() { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        shadow bi: int = 0
+        while bi < bound_names.len() {
+            if bound_names.get(bi) == node.text {
+                return lys_bare_type(bound_tys.get(bi))
+            }
+            bi += 1
+        }
+        atom local: int = lys_local_index(ctx, node.text)
+        if local >= 0 { return ctx.loc_ty.get(local) }
+        atom gidx: int = lys_global_index(ctx, node.text)
+        if gidx >= 0 { return ctx.glob_ty.get(gidx) }
+        atom sig: int = lys_sig_index(ctx, node.text)
+        if sig >= 0 {
+            atom params: Vec<str> = lys_split_params(ctx.sig_params.get(sig))
+            return lys_closure_type_text(params, ctx.sig_ret.get(sig))
+        }
+        return ""
+    }
+    if node.kind == ND_BINARY {
+        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "&&" || node.text == "||" {
+            return "bool"
+        }
+        atom left: str = lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys)
+        atom right: str = lys_closure_body_type(ctx, nodes, node.b, bound_names, bound_tys)
+        if left == "str" || right == "str" { return "str" }
+        if left == "float" || right == "float" { return "float" }
+        if left == "" || right == "" { return "" }
+        return "int"
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "!" { return "bool" }
+        if node.text == "?" {
+            return lys_try_ok_type(ctx, lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys))
+        }
+        return lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys)
+    }
+    return lys_expr_type(ctx, nodes, idx)
+}
+
+// The return type a block body declares through its
+// return statements ("" when none is typed).
+pulse lys_closure_block_ret(ctx: ref LysCtx, nodes: ref Vec<Node>, block_idx: int, bound_names: ref Vec<str>, bound_tys: ref Vec<str>) -> str {
+    if block_idx < 0 { return "" }
+    shadow stmt: int = nodes.get(block_idx).a
+    while stmt >= 0 {
+        atom node = nodes.get(stmt)
+        if node.kind == ND_RETURN && node.a >= 0 {
+            atom ty: str = lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys)
+            if ty != "" { return ty }
+        }
+        if node.kind == ND_BLOCK {
+            atom inner: str = lys_closure_block_ret(ctx, nodes, stmt, bound_names, bound_tys)
+            if inner != "" { return inner }
+        }
+        if node.kind == ND_IF {
+            atom inner: str = lys_closure_block_ret(ctx, nodes, node.b, bound_names, bound_tys)
+            if inner != "" { return inner }
+            if node.aux == "else" && node.b >= 0 {
+                atom other: str = lys_closure_block_ret(ctx, nodes, nodes.get(node.b).c, bound_names, bound_tys)
+                if other != "" { return other }
+            }
+        }
+        if node.kind == ND_WHILE || node.kind == ND_FOR {
+            atom inner: str = lys_closure_block_ret(ctx, nodes, node.b, bound_names, bound_tys)
+            if inner != "" { return inner }
+        }
+        if node.kind == ND_PROBE {
+            shadow arm: int = node.b
+            while arm >= 0 {
+                if nodes.get(arm).a >= 0 && nodes.get(nodes.get(arm).a).kind == ND_BLOCK {
+                    atom inner: str = lys_closure_block_ret(ctx, nodes, nodes.get(arm).a, bound_names, bound_tys)
+                    if inner != "" { return inner }
+                }
+                arm = nodes.get(arm).c
+            }
+        }
+        stmt = node.c
+    }
+    return ""
+}
+
+// Canonical closure type of a lambda literal against an
+// expected type ("" when the expected type is not a
+// closure type, or unknown).
+pulse lys_closure_signature(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    shadow expected_params: Vec<str> = spawn Vec<str> {}
+    shadow expected_ret: str = ""
+    if lys_is_closure_type(expected) {
+        expected_params = lys_closure_params(expected)
+        expected_ret = lys_closure_ret(expected)
+    }
+    shadow params: Vec<str> = spawn Vec<str> {}
+    shadow bound_names: Vec<str> = spawn Vec<str> {}
+    shadow bound_tys: Vec<str> = spawn Vec<str> {}
+    shadow param: int = node.a
+    shadow i: int = 0
+    while param >= 0 {
+        shadow pty: str = nodes.get(param).aux
+        if pty == "" && i < expected_params.len() {
+            pty = expected_params.get(i)
+        }
+        if pty == "" {
+            // Named loudly at the creation site; the
+            // placeholder keeps type inference total.
+            pty = "int"
+        }
+        params.push(pty)
+        bound_names.push(nodes.get(param).text)
+        bound_tys.push(pty)
+        param = nodes.get(param).c
+        i += 1
+    }
+    shadow ret: str = node.aux
+    if ret == "" { ret = expected_ret }
+    if ret == "" && node.b >= 0 && nodes.get(node.b).kind != ND_BLOCK {
+        ret = lys_closure_body_type(ctx, nodes, node.b, bound_names, bound_tys)
+    }
+    if ret == "" && node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+        ret = lys_closure_block_ret(ctx, nodes, node.b, bound_names, bound_tys)
+    }
+    if ret == "" { ret = "void" }
+    return lys_closure_type_text(params, ret)
+}
+
+// ---- capture analysis --------------------------------------
+// Free variables of the lambda body, in first-use order,
+// under sequential block scoping: a binding is in scope
+// only after its declaration, a declaration's
+// initialiser reads the outer scope, and closure
+// parameters, for variables and probe arm bindings bind
+// for their bodies. Mirrors the XIL backend.
+
+pulse lys_name_in(names: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+// Whether a free name snapshots into the environment: an
+// enclosing local/parameter/capture always does; a
+// top-level binding does only beside implicit main,
+// where it is an enclosing local; globals and flux are
+// live inside a pulse or closure.
+pulse lys_is_capture(ctx: ref LysCtx, name: str) -> bool {
+    if lys_local_index(ctx, name) >= 0 { return true }
+    if lys_name_in(ctx.flux_names, name) { return false }
+    if ctx.owner == "" && lys_global_index(ctx, name) >= 0 { return true }
+    return false
+}
+
+pulse lys_collect_free(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int, bound: mut_ref Vec<str>, free: mut_ref Vec<str>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        if !lys_name_in(bound, node.text) && lys_is_capture(ctx, node.text) && !lys_name_in(free, node.text) {
+            free.push(node.text)
+        }
+        return 0
+    }
+    if node.kind == ND_STR {
+        // Interpolations parse from the literal text; a
+        // capture named only there still snapshots.
+        atom sources: Vec<str> = lys_fstring_sources(node.text)
+        shadow i: int = 0
+        while i < sources.len() {
+            shadow arena: Vec<Node> = spawn Vec<Node> {}
+            shadow toks: Vec<Token> = spawn Vec<Token> {}
+            shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+            lex(sources.get(i), toks, diags)
+            shadow parser: Parser = spawn Parser { pos: 0 }
+            atom expr_idx: int = p_parse_expr(parser, toks, arena, diags, 0)
+            if expr_idx >= 0 {
+                lys_collect_free(ctx, arena, expr_idx, bound, free)
+            }
+            i += 1
+        }
+        return 0
+    }
+    if node.kind == ND_CLOSURE {
+        shadow inner_bound: Vec<str> = bound
+        shadow param: int = node.a
+        while param >= 0 {
+            inner_bound.push(nodes.get(param).text)
+            param = nodes.get(param).c
+        }
+        lys_collect_free(ctx, nodes, node.b, inner_bound, free)
+        return 0
+    }
+    if node.kind == ND_BLOCK {
+        shadow inner_bound: Vec<str> = bound
+        shadow stmt: int = node.a
+        while stmt >= 0 {
+            lys_collect_free(ctx, nodes, stmt, inner_bound, free)
+            atom snode = nodes.get(stmt)
+            if snode.kind == ND_ATOM || snode.kind == ND_SHADOW {
+                inner_bound.push(snode.text)
+            }
+            stmt = snode.c
+        }
+        return 0
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        lys_collect_free(ctx, nodes, node.a, bound, free)
+        return 0
+    }
+    if node.kind == ND_FOR {
+        lys_collect_free(ctx, nodes, node.a, bound, free)
+        shadow inner_bound: Vec<str> = bound
+        inner_bound.push(node.text)
+        lys_collect_free(ctx, nodes, node.b, inner_bound, free)
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        lys_collect_free(ctx, nodes, node.a, bound, free)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            shadow inner_bound: Vec<str> = bound
+            // Arm bindings ride the pattern text:
+            // "Variant(x, y)".
+            atom pattern: str = nodes.get(arm).text
+            shadow j: int = 0
+            while j < pattern.len() {
+                atom word: str = str_take_ident(pattern, j)
+                if word != "" {
+                    inner_bound.push(word)
+                    j += word.len()
+                } else {
+                    j += 1
+                }
+            }
+            lys_collect_free(ctx, nodes, nodes.get(arm).a, inner_bound, free)
+            arm = nodes.get(arm).c
+        }
+        return 0
+    }
+    if node.kind == ND_IF {
+        lys_collect_free(ctx, nodes, node.a, bound, free)
+        lys_collect_free(ctx, nodes, node.b, bound, free)
+        if node.aux == "else" && node.b >= 0 {
+            lys_collect_free(ctx, nodes, nodes.get(node.b).c, bound, free)
+        }
+        return 0
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 {
+            lys_collect_free(ctx, nodes, nodes.get(field).a, bound, free)
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    if node.kind == ND_VORTEX {
+        lys_collect_free(ctx, nodes, node.a, bound, free)
+        shadow part: int = node.b
+        while part >= 0 {
+            if nodes.get(part).kind == ND_FINALLY {
+                lys_collect_free(ctx, nodes, nodes.get(part).a, bound, free)
+            } else {
+                lys_collect_free(ctx, nodes, part, bound, free)
+            }
+            part = nodes.get(part).c
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        lys_collect_free(ctx, nodes, node.a, bound, free)
+        shadow arg: int = node.b
+        while arg >= 0 {
+            lys_collect_free(ctx, nodes, arg, bound, free)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    lys_collect_free(ctx, nodes, node.a, bound, free)
+    lys_collect_free(ctx, nodes, node.b, bound, free)
+    return 0
+}
+
+// Canonical type of a capture binding in the enclosing
+// scope.
+pulse lys_capture_type(ctx: ref LysCtx, name: str) -> str {
+    atom local: int = lys_local_index(ctx, name)
+    if local >= 0 { return ctx.loc_ty.get(local) }
+    atom gidx: int = lys_global_index(ctx, name)
+    if gidx >= 0 { return ctx.glob_ty.get(gidx) }
+    return ""
+}
+
+// ---- environment words -------------------------------------
+
+// Environment index of a capture scope slot, -1 for an
+// ordinary frame slot.
+pulse lys_env_index(slot: int) -> int {
+    if slot <= -1000 { return -1000 - slot }
+    return -1
+}
+
+// Load capture `index` of type `ty` into rax/xmm0: the
+// environment ptr is frame slot 0.
+pulse lys_load_capture(ctx: mut_ref LysCtx, ty: str, index: int) -> str {
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(0))
+    lys_load_member(ctx, ty, index)
+    return ty
+}
+
+// Store the value in rax/xmm0 (already converted to
+// `ty`) into capture `index`'s environment word,
+// deep-copying a heap value so the environment owns it.
+pulse lys_store_capture(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, index: int) -> int {
+    if lys_is_heap(ctx, ty) {
+        lys_copy_value(ctx, nodes, ty)
+        if ctx.error != "" { return 0 }
+    }
+    if ty == "float" {
+        lys_movq_rax_xmm0(ctx)
+    }
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(0))
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, index * 8)
+    return 0
+}
+
+// ---- box value operations ----------------------------------
+
+// The empty closure box { null, null } in rax.
+pulse lys_closure_default(ctx: mut_ref LysCtx, ty: str) -> str {
+    lys_alloc(ctx, 2)
+    atom box_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(box_slot))
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 8)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
+    return ty
+}
+
+// Copy-helper body: a fresh box over the same
+// environment. Source ptr in rax, copied ptr in rax.
+pulse lys_closure_copy_body(ctx: mut_ref LysCtx, ty: str) -> int {
+    atom src_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(src_slot))
+    lys_alloc(ctx, 2)
+    atom dst_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    shadow word: int = 0
+    while word < 2 {
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(src_slot))
+        lys_load_mem(ctx, LYS_RAX, LYS_RAX, word * 8)
+        lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(dst_slot))
+        lys_store_mem(ctx, LYS_RAX, LYS_RCX, word * 8)
+        word += 1
+    }
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    return 0
+}
+
+// Assign-contents body, dst at [rsp], src at [rsp+8]:
+// the two box words copy across, so aliases of dst (a
+// ref/mut_ref parameter) see the new closure.
+pulse lys_closure_assign_body(ctx: mut_ref LysCtx, ty: str) -> int {
+    atom dst_slot: int = lys_new_slot(ctx)
+    lys_load_rsp(ctx, LYS_RAX, 0)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    atom src_slot: int = lys_new_slot(ctx)
+    lys_load_rsp(ctx, LYS_RAX, 8)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(src_slot))
+    shadow word: int = 0
+    while word < 2 {
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(src_slot))
+        lys_load_mem(ctx, LYS_RAX, LYS_RAX, word * 8)
+        lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(dst_slot))
+        lys_store_mem(ctx, LYS_RAX, LYS_RCX, word * 8)
+        word += 1
+    }
+    return 0
+}
+
+// ---- queueing ----------------------------------------------
+
+// Copy a lambda subtree into the module arena and
+// return its new index: a lambda created inside an
+// f-string interpolation lives in that arena, whose
+// indices mean nothing when the queued function emits.
+pulse lys_copy_subtree(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, follow_c: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return -1 }
+    atom node = nodes.get(idx)
+    shadow copied: Node = node
+    copied.a = -1
+    copied.b = -1
+    copied.c = -1
+    ctx.module_nodes.push(copied)
+    atom new_idx: int = ctx.module_nodes.len() - 1
+    atom new_a: int = lys_copy_subtree(ctx, nodes, node.a, 1)
+    atom new_b: int = lys_copy_subtree(ctx, nodes, node.b, 1)
+    shadow new_c: int = -1
+    if follow_c == 1 {
+        new_c = lys_copy_subtree(ctx, nodes, node.c, 1)
+    }
+    shadow placed: Node = ctx.module_nodes.get(new_idx)
+    placed.a = new_a
+    placed.b = new_b
+    placed.c = new_c
+    ctx.module_nodes.set(new_idx, placed)
+    return new_idx
+}
+
+// Queue one closure function (a lambda body, or a
+// wrapper for wrap_pulse) and return its function-table
+// index. Wrappers deduplicate per (pulse, type).
+pulse lys_queue_closure(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, node_idx: int, ty: str, wrap_pulse: str, cap_names: ref Vec<str>, cap_tys: ref Vec<str>) -> int {
+    if wrap_pulse != "" {
+        shadow i: int = 0
+        while i < ctx.clo_tys.len() {
+            if ctx.clo_wrap.get(i) == wrap_pulse && ctx.clo_tys.get(i) == ty {
+                return ctx.clo_fn.get(i)
+            }
+            i += 1
+        }
+    }
+    atom index: int = ctx.clo_tys.len()
+    shadow stored_node: int = node_idx
+    if node_idx >= 0 {
+        stored_node = lys_copy_subtree(ctx, nodes, node_idx, 0)
+    }
+    ctx.clo_nodes.push(stored_node)
+    ctx.clo_tys.push(ty)
+    ctx.clo_wrap.push(wrap_pulse)
+    shadow joined_names: str = ""
+    shadow joined_tys: str = ""
+    shadow i: int = 0
+    while i < cap_names.len() {
+        if i > 0 {
+            joined_names = f"{joined_names}\n"
+            joined_tys = f"{joined_tys}\n"
+        }
+        joined_names = f"{joined_names}{cap_names.get(i)}"
+        joined_tys = f"{joined_tys}{cap_tys.get(i)}"
+        i += 1
+    }
+    ctx.clo_cap_names.push(joined_names)
+    ctx.clo_cap_tys.push(joined_tys)
+    atom fn_index: int = lys_register_fn(ctx, f"__xp_lysogen_closure_{index}", 0)
+    ctx.clo_fn.push(fn_index)
+    return fn_index
+}
+
+// Queue a pulse for emission when it was not reached by
+// the structural scan (named as a value, or called from
+// a closure/helper body), registering its function.
+// Returns the function index, -1 with a loud error for a
+// declared-only, extern or generic pulse.
+pulse lys_queue_pulse(ctx: mut_ref LysCtx, sig: int) -> int {
+    if ctx.sig_fn.get(sig) >= 0 { return ctx.sig_fn.get(sig) }
+    atom node = ctx.module_nodes.get(ctx.sig_node.get(sig))
+    if node.generics != "" {
+        lys_fail(ctx, f"generic pulse {ctx.sig_name.get(sig)}")
+        return -1
+    }
+    if ctx.sig_extern.get(sig) == 1 || node.b < 0 {
+        lys_fail(ctx, f"declared-only pulse {ctx.sig_name.get(sig)}")
+        return -1
+    }
+    atom fn_index: int = lys_register_fn(ctx, lys_mangle(ctx.sig_name.get(sig)), 0)
+    ctx.sig_fn.set(sig, fn_index)
+    ctx.sig_reach.set(sig, 1)
+    ctx.pulse_queue.push(sig)
+    return fn_index
+}
+
+// lea rax, [rip+disp32] to a function in this object,
+// patched through the direct-call table (the same
+// displacement formula).
+pulse lys_lea_fn(ctx: mut_ref LysCtx, fn_index: int) -> int {
+    lys_e(ctx, 72)
+    lys_e(ctx, 141)
+    lys_modrm(ctx, 0, LYS_RAX, LYS_RBP)
+    ctx.call_patch_off.push(ctx.text.len())
+    ctx.call_patch_fn.push(fn_index)
+    lys_e32(ctx, 0)
+    return 0
+}
+
+// A named pulse as a closure value of the expected type
+// (its own signature when no expected type is known).
+// An extern or declared-only pulse as a value is the
+// extern chunk and fails loudly by name.
+pulse lys_pulse_value(ctx: mut_ref LysCtx, name: str, expected: str) -> str {
+    atom sig: int = lys_sig_index(ctx, name)
+    if sig < 0 {
+        lys_fail(ctx, f"name {name}")
+        return ""
+    }
+    atom node = ctx.module_nodes.get(ctx.sig_node.get(sig))
+    if ctx.sig_extern.get(sig) == 1 || node.b < 0 {
+        lys_fail(ctx, f"extern pulse {name} as a value")
+        return ""
+    }
+    shadow ty: str = ""
+    if lys_is_closure_type(expected) {
+        ty = lys_closure_canon(ctx, expected, "")
+    } else {
+        atom params: Vec<str> = lys_split_params(ctx.sig_params.get(sig))
+        ty = lys_closure_canon(ctx, lys_closure_type_text(params, ctx.sig_ret.get(sig)), "")
+    }
+    if ty == "" { return "" }
+    lys_queue_pulse(ctx, sig)
+    if ctx.error != "" { return "" }
+    shadow no_caps: Vec<str> = spawn Vec<str> {}
+    shadow module_arena: Vec<Node> = ctx.module_nodes
+    atom fn_index: int = lys_queue_closure(ctx, module_arena, -1, ty, name, no_caps, no_caps)
+    lys_alloc(ctx, 2)
+    atom box_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
+    lys_lea_fn(ctx, fn_index)
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(box_slot))
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(box_slot))
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 8)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
+    return ty
+}
+
+// ---- creation ----------------------------------------------
+
+// Emit a lambda literal against an expected type: the
+// environment snapshots each capture (deep-copied), the
+// box pairs the queued function with that environment.
+pulse lys_closure_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    // An untyped parameter with no expected type is a
+    // front-end diagnostic (XP2060); name it loudly here
+    // rather than guessing a type.
+    shadow expected_params: Vec<str> = spawn Vec<str> {}
+    if lys_is_closure_type(expected) {
+        expected_params = lys_closure_params(expected)
+    }
+    shadow param: int = node.a
+    shadow pi: int = 0
+    while param >= 0 {
+        if nodes.get(param).aux == "" && pi >= expected_params.len() {
+            lys_fail(ctx, f"closure parameter {nodes.get(param).text} without a type")
+            return ""
+        }
+        param = nodes.get(param).c
+        pi += 1
+    }
+    atom canon: str = lys_closure_canon(ctx, lys_closure_signature(ctx, nodes, idx, expected), "")
+    if canon == "" { return "" }
+    shadow bound: Vec<str> = spawn Vec<str> {}
+    param = node.a
+    while param >= 0 {
+        bound.push(nodes.get(param).text)
+        param = nodes.get(param).c
+    }
+    shadow free: Vec<str> = spawn Vec<str> {}
+    lys_collect_free(ctx, nodes, node.b, bound, free)
+    shadow cap_tys: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < free.len() {
+        atom cap_ty: str = lys_capture_type(ctx, free.get(i))
+        if cap_ty == "" {
+            lys_fail(ctx, f"capture of {free.get(i)}")
+            return ""
+        }
+        atom validated: str = lys_validate_type(ctx, cap_ty, "", 1)
+        if validated == "" { return "" }
+        cap_tys.push(validated)
+        i += 1
+    }
+    atom fn_index: int = lys_queue_closure(ctx, nodes, idx, canon, "", free, cap_tys)
+    shadow env_words: int = free.len()
+    if env_words < 1 { env_words = 1 }
+    lys_alloc(ctx, env_words)
+    atom env_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(env_slot))
+    i = 0
+    while i < free.len() {
+        atom loaded_ty: str = lys_load_var(ctx, free.get(i))
+        if ctx.error != "" { return "" }
+        lys_convert(ctx, loaded_ty, cap_tys.get(i))
+        if ctx.error != "" { return "" }
+        lys_cont_encode_word(ctx, nodes, cap_tys.get(i))
+        if ctx.error != "" { return "" }
+        lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(env_slot))
+        lys_store_mem(ctx, LYS_RAX, LYS_RCX, i * 8)
+        i += 1
+    }
+    lys_alloc(ctx, 2)
+    atom box_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
+    lys_lea_fn(ctx, fn_index)
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(box_slot))
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(env_slot))
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(box_slot))
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 8)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
+    return canon
+}
+
+// Emit an expression against an expected type: a lambda
+// literal takes its untyped parameters and return from
+// the expected closure type, a named pulse wraps at the
+// expected signature, everything else emits plainly and
+// the caller converts.
+pulse lys_expr_exp(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    if idx >= 0 && idx < nodes.len() {
+        atom node = nodes.get(idx)
+        if node.kind == ND_CLOSURE {
+            return lys_closure_expr(ctx, nodes, idx, expected)
+        }
+        if node.kind == ND_IDENT && lys_is_closure_type(expected) && lys_local_index(ctx, node.text) < 0 && lys_global_index(ctx, node.text) < 0 && lys_sig_index(ctx, node.text) >= 0 {
+            return lys_pulse_value(ctx, node.text, expected)
+        }
+    }
+    return lys_expr(ctx, nodes, idx)
+}
+
+// ---- call --------------------------------------------------
+
+// Call through a closure value: the callee evaluates
+// once, the empty check panics before any argument
+// evaluates, then the environment rides as the hidden
+// first argument and the declared arguments marshal
+// exactly as a direct call's do.
+pulse lys_closure_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, ty: str) -> str {
+    atom node = nodes.get(idx)
+    atom canon: str = lys_closure_canon(ctx, ty, "")
+    if canon == "" { return "" }
+    atom params: Vec<str> = lys_closure_params(canon)
+    shadow args: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = node.b
+    while arg >= 0 {
+        args.push(arg)
+        arg = nodes.get(arg).c
+    }
+    if args.len() != params.len() {
+        lys_fail(ctx, f"closure call with {args.len()} arguments for {params.len()} parameters")
+        return ""
+    }
+    atom callee_ty: str = lys_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return "" }
+    lys_convert(ctx, callee_ty, canon)
+    if ctx.error != "" { return "" }
+    atom box_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
+    lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+    atom fn_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(fn_slot))
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
+    lys_load_mem(ctx, LYS_RAX, LYS_RAX, 8)
+    atom env_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(env_slot))
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(fn_slot))
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    atom ok_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 5, ok_label)
+    lys_cont_panic(ctx, "called an empty closure (it was never assigned a value)")
+    lys_bind_label(ctx, ok_label)
+    // Classify environment + parameters under the ABI.
+    shadow param_tys: Vec<str> = spawn Vec<str> {}
+    shadow arg_kind: Vec<int> = spawn Vec<int> {}
+    shadow arg_reg: Vec<int> = spawn Vec<int> {}
+    shadow arg_slot: Vec<int> = spawn Vec<int> {}
+    shadow int_regs: Vec<int> = spawn Vec<int> {}
+    int_regs.push(7)
+    int_regs.push(6)
+    int_regs.push(2)
+    int_regs.push(1)
+    int_regs.push(8)
+    int_regs.push(9)
+    shadow int_count: int = 0
+    shadow float_count: int = 0
+    shadow stack_count: int = 0
+    shadow i: int = 0
+    while i <= params.len() {
+        shadow pty: str = "int"
+        if i > 0 {
+            pty = lys_bare_type(params.get(i - 1))
+        }
+        param_tys.push(pty)
+        if pty == "float" {
+            if float_count < 8 {
+                arg_kind.push(1)
+                arg_reg.push(float_count)
+                float_count += 1
+            } else {
+                arg_kind.push(2)
+                arg_reg.push(stack_count)
+                stack_count += 1
+            }
+        } else {
+            if int_count < 6 {
+                arg_kind.push(0)
+                arg_reg.push(int_regs.get(int_count))
+                int_count += 1
+            } else {
+                arg_kind.push(2)
+                arg_reg.push(stack_count)
+                stack_count += 1
+            }
+        }
+        arg_slot.push(0)
+        i += 1
+    }
+    shadow reg_slot: int = stack_count
+    i = 0
+    while i < arg_kind.len() {
+        if arg_kind.get(i) == 2 {
+            arg_slot.set(i, arg_reg.get(i) * 8)
+        } else {
+            arg_slot.set(i, reg_slot * 8)
+            reg_slot += 1
+        }
+        i += 1
+    }
+    shadow area: int = arg_kind.len() * 8
+    if (ctx.depth + area) % 16 != 0 { area += 8 }
+    if area > 0 {
+        lys_sub_rsp(ctx, area)
+        ctx.depth += area
+    }
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(env_slot))
+    lys_store_rsp(ctx, LYS_RAX, arg_slot.get(0))
+    i = 0
+    while i < args.len() {
+        atom arg_ty: str = lys_expr_exp(ctx, nodes, args.get(i), params.get(i))
+        if ctx.error != "" { return "" }
+        lys_convert(ctx, arg_ty, param_tys.get(i + 1))
+        if ctx.error != "" { return "" }
+        if param_tys.get(i + 1) == "float" {
+            lys_movsd_store_rsp(ctx, 0, arg_slot.get(i + 1))
+        } else {
+            lys_store_rsp(ctx, LYS_RAX, arg_slot.get(i + 1))
+        }
+        i += 1
+    }
+    i = 0
+    while i < arg_kind.len() {
+        if arg_kind.get(i) == 0 {
+            lys_load_rsp(ctx, arg_reg.get(i), arg_slot.get(i))
+        } else { if arg_kind.get(i) == 1 {
+            lys_movsd_load_rsp(ctx, arg_reg.get(i), arg_slot.get(i))
+        } }
+        i += 1
+    }
+    lys_mov_imm32(ctx, LYS_RAX, float_count)
+    lys_load_rbp(ctx, 11, lys_slot_disp(fn_slot))
+    // call r11
+    lys_e(ctx, 65)
+    lys_e(ctx, 255)
+    lys_modrm(ctx, 3, 2, 3)
+    if area > 0 {
+        lys_add_rsp(ctx, area)
+        ctx.depth -= area
+    }
+    return lys_bare_type(lys_closure_ret(canon))
+}
+
+// ---- function emission -------------------------------------
+
+// Spill environment + parameters of a closure function
+// into frame slots and bind captures then parameters.
+// Returns the scope index of the first parameter, -1 on
+// error. `param_names` empty means the wrapper shape:
+// parameters spill to anonymous slots for re-marshalling.
+pulse lys_closure_prologue(ctx: mut_ref LysCtx, ty: str, cap_names: ref Vec<str>, cap_tys: ref Vec<str>, param_names: ref Vec<str>, param_raw: ref Vec<str>) -> int {
+    atom env_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RDI, lys_slot_disp(env_slot))
+    shadow i: int = 0
+    while i < cap_names.len() {
+        ctx.loc_name.push(cap_names.get(i))
+        ctx.loc_ty.push(cap_tys.get(i))
+        ctx.loc_slot.push(-1000 - i)
+        ctx.loc_ref.push(0)
+        i += 1
+    }
+    atom params: Vec<str> = lys_closure_params(ty)
+    shadow int_regs: Vec<int> = spawn Vec<int> {}
+    int_regs.push(7)
+    int_regs.push(6)
+    int_regs.push(2)
+    int_regs.push(1)
+    int_regs.push(8)
+    int_regs.push(9)
+    shadow int_count: int = 1
+    shadow float_count: int = 0
+    shadow stack_count: int = 0
+    atom param_start: int = ctx.loc_name.len()
+    i = 0
+    while i < params.len() {
+        atom pty: str = lys_bare_type(params.get(i))
+        atom slot: int = lys_new_slot(ctx)
+        shadow pname: str = f"@arg{i}"
+        if i < param_names.len() { pname = param_names.get(i) }
+        ctx.loc_name.push(pname)
+        ctx.loc_ty.push(pty)
+        ctx.loc_slot.push(slot)
+        shadow is_ref: int = 0
+        if lys_is_heap(ctx, pty) && lys_type_is_ref(params.get(i)) == 1 {
+            is_ref = 1
+        }
+        ctx.loc_ref.push(is_ref)
+        if pty == "float" {
+            if float_count < 8 {
+                lys_movsd_store_rbp(ctx, float_count, lys_slot_disp(slot))
+                float_count += 1
+            } else {
+                lys_load_rbp(ctx, LYS_RAX, 16 + stack_count * 8)
+                lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+                stack_count += 1
+            }
+        } else {
+            if int_count < 6 {
+                lys_store_rbp(ctx, int_regs.get(int_count), lys_slot_disp(slot))
+                int_count += 1
+            } else {
+                lys_load_rbp(ctx, LYS_RAX, 16 + stack_count * 8)
+                lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+                stack_count += 1
+            }
+        }
+        i += 1
+    }
+    return param_start
+}
+
+pulse lys_emit_closure_fn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, index: int) -> int {
+    atom ty: str = ctx.clo_tys.get(index)
+    atom ret_ty: str = lys_bare_type(lys_closure_ret(ty))
+    atom cap_names: Vec<str> = lys_split_params(ctx.clo_cap_names.get(index))
+    atom cap_tys: Vec<str> = lys_split_params(ctx.clo_cap_tys.get(index))
+    lys_begin_fn(ctx, ctx.clo_fn.get(index))
+    lys_prologue(ctx)
+    ctx.owner = "<closure>"
+    ctx.ret_ty = ret_ty
+    ctx.ret_label = lys_new_label(ctx)
+    ctx.in_fstring = 0
+    lys_scope_truncate(ctx, 0)
+    ctx.loop_break.clear()
+    ctx.loop_cont.clear()
+    if ctx.clo_wrap.get(index) != "" {
+        // Wrapper: spill the declared parameters, then
+        // re-marshal them into the pulse call (the
+        // classification differs by the hidden
+        // environment). The pulse prologue copies value
+        // heap parameters; the wrapper must not.
+        shadow no_names: Vec<str> = spawn Vec<str> {}
+        shadow no_caps: Vec<str> = spawn Vec<str> {}
+        atom param_start: int = lys_closure_prologue(ctx, ty, no_caps, no_caps, no_names, no_names)
+        atom sig: int = lys_sig_index(ctx, ctx.clo_wrap.get(index))
+        if sig < 0 {
+            lys_fail(ctx, f"pulse {ctx.clo_wrap.get(index)} as a value")
+            return 0
+        }
+        atom sig_params: Vec<str> = lys_split_params(ctx.sig_params.get(sig))
+        atom params: Vec<str> = lys_closure_params(ty)
+        if sig_params.len() != params.len() {
+            lys_fail(ctx, f"pulse {ctx.clo_wrap.get(index)} as a {ty} value")
+            return 0
+        }
+        shadow i: int = 0
+        while i < params.len() {
+            if lys_normalize_closure_param(sig_params.get(i)) != params.get(i) {
+                lys_fail(ctx, f"pulse {ctx.clo_wrap.get(index)} as a {ty} value")
+                return 0
+            }
+            i += 1
+        }
+        if lys_normalize_type(ctx.sig_ret.get(sig)) != ret_ty {
+            lys_fail(ctx, f"pulse {ctx.clo_wrap.get(index)} as a {ty} value")
+            return 0
+        }
+        atom fn_index: int = lys_queue_pulse(ctx, sig)
+        if ctx.error != "" { return 0 }
+        shadow arg_kind: Vec<int> = spawn Vec<int> {}
+        shadow arg_reg: Vec<int> = spawn Vec<int> {}
+        shadow arg_slot: Vec<int> = spawn Vec<int> {}
+        shadow int_regs: Vec<int> = spawn Vec<int> {}
+        int_regs.push(7)
+        int_regs.push(6)
+        int_regs.push(2)
+        int_regs.push(1)
+        int_regs.push(8)
+        int_regs.push(9)
+        shadow int_count: int = 0
+        shadow float_count: int = 0
+        shadow stack_count: int = 0
+        i = 0
+        while i < params.len() {
+            atom pty: str = lys_bare_type(params.get(i))
+            if pty == "float" {
+                if float_count < 8 {
+                    arg_kind.push(1)
+                    arg_reg.push(float_count)
+                    float_count += 1
+                } else {
+                    arg_kind.push(2)
+                    arg_reg.push(stack_count)
+                    stack_count += 1
+                }
+            } else {
+                if int_count < 6 {
+                    arg_kind.push(0)
+                    arg_reg.push(int_regs.get(int_count))
+                    int_count += 1
+                } else {
+                    arg_kind.push(2)
+                    arg_reg.push(stack_count)
+                    stack_count += 1
+                }
+            }
+            arg_slot.push(0)
+            i += 1
+        }
+        shadow reg_slot: int = stack_count
+        i = 0
+        while i < params.len() {
+            if arg_kind.get(i) == 2 {
+                arg_slot.set(i, arg_reg.get(i) * 8)
+            } else {
+                arg_slot.set(i, reg_slot * 8)
+                reg_slot += 1
+            }
+            i += 1
+        }
+        shadow area: int = params.len() * 8
+        if (ctx.depth + area) % 16 != 0 { area += 8 }
+        if area > 0 {
+            lys_sub_rsp(ctx, area)
+            ctx.depth += area
+        }
+        i = 0
+        while i < params.len() {
+            atom pty: str = lys_bare_type(params.get(i))
+            atom slot: int = ctx.loc_slot.get(param_start + i)
+            if pty == "float" {
+                lys_movsd_load_rbp(ctx, 0, lys_slot_disp(slot))
+                lys_movsd_store_rsp(ctx, 0, arg_slot.get(i))
+            } else {
+                lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+                lys_store_rsp(ctx, LYS_RAX, arg_slot.get(i))
+            }
+            i += 1
+        }
+        i = 0
+        while i < params.len() {
+            if arg_kind.get(i) == 0 {
+                lys_load_rsp(ctx, arg_reg.get(i), arg_slot.get(i))
+            } else { if arg_kind.get(i) == 1 {
+                lys_movsd_load_rsp(ctx, arg_reg.get(i), arg_slot.get(i))
+            } }
+            i += 1
+        }
+        lys_mov_imm32(ctx, LYS_RAX, float_count)
+        lys_call_fn(ctx, fn_index)
+        if area > 0 {
+            lys_add_rsp(ctx, area)
+            ctx.depth -= area
+        }
+        lys_bind_label(ctx, ctx.ret_label)
+        lys_epilogue(ctx)
+        lys_end_fn(ctx, ctx.clo_fn.get(index))
+        return 0
+    }
+    atom node = nodes.get(ctx.clo_nodes.get(index))
+    shadow param_names: Vec<str> = spawn Vec<str> {}
+    shadow param: int = node.a
+    while param >= 0 {
+        param_names.push(nodes.get(param).text)
+        param = nodes.get(param).c
+    }
+    atom param_start: int = lys_closure_prologue(ctx, ty, cap_names, cap_tys, param_names, param_names)
+    // Value heap parameters deep-copy after every
+    // parameter is spilled, as a pulse prologue does.
+    shadow ci: int = param_start
+    while ci < ctx.loc_name.len() {
+        if lys_is_heap(ctx, ctx.loc_ty.get(ci)) && ctx.loc_ref.get(ci) == 0 {
+            lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(ctx.loc_slot.get(ci)))
+            lys_copy_value(ctx, nodes, ctx.loc_ty.get(ci))
+            if ctx.error != "" { return 0 }
+            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(ctx.loc_slot.get(ci)))
+        }
+        ci += 1
+    }
+    if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+        lys_emit_block(ctx, nodes, node.b)
+        if ctx.error != "" { return 0 }
+        if ret_ty != "void" {
+            lys_cont_panic(ctx, "reached the end of a closure without returning a value")
+        }
+    } else { if node.b >= 0 && (nodes.get(node.b).kind == ND_EXPR_STMT || nodes.get(node.b).kind == ND_RETURN || nodes.get(node.b).kind == ND_IF || nodes.get(node.b).kind == ND_WHILE || nodes.get(node.b).kind == ND_FOR || nodes.get(node.b).kind == ND_PROBE || nodes.get(node.b).kind == ND_ASSIGN) {
+        lys_emit_stmt(ctx, nodes, node.b)
+        if ctx.error != "" { return 0 }
+        if ret_ty != "void" {
+            lys_cont_panic(ctx, "reached the end of a closure without returning a value")
+        }
+    } else {
+        atom value_ty: str = lys_expr_exp(ctx, nodes, node.b, ret_ty)
+        if ctx.error != "" { return 0 }
+        if ret_ty != "void" {
+            lys_convert(ctx, value_ty, ret_ty)
+            if ctx.error != "" { return 0 }
+        }
+    } }
+    lys_bind_label(ctx, ctx.ret_label)
+    lys_epilogue(ctx)
+    lys_end_fn(ctx, ctx.clo_fn.get(index))
+    return 0
+}
+
+// Emit every queued closure function not yet emitted;
+// bodies queue nested closures and helpers, so the
+// caller alternates this with the helper queue.
+pulse lys_emit_closure_fns(ctx: mut_ref LysCtx, nodes: ref Vec<Node>) -> int {
+    while ctx.clo_done < ctx.clo_tys.len() && ctx.error == "" {
+        atom index: int = ctx.clo_done
+        ctx.clo_done += 1
+        shadow module_arena: Vec<Node> = ctx.module_nodes
+        lys_emit_closure_fn(ctx, module_arena, index)
+    }
+    return 0
+}
