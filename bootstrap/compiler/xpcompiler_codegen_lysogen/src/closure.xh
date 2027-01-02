@@ -792,6 +792,9 @@ pulse lys_closure_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, expe
 pulse lys_expr_exp(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
     if idx >= 0 && idx < nodes.len() {
         atom node = nodes.get(idx)
+        if lys_is_extended(expected) && lys_is_flex_literal(nodes, idx) {
+            return lys_numeric_flex(ctx, nodes, idx, lys_bare_type(expected))
+        }
         if node.kind == ND_CLOSURE {
             return lys_closure_expr(ctx, nodes, idx, expected)
         }
