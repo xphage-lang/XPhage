@@ -1,0 +1,879 @@
+// xpcompiler_codegen_llvm/extern -- declared-only extern
+// pulses: the runtime xprt_* signatures the stdlib is
+// written over, the libm pulses library/math declares, and
+// user extern "C" pulses, with the XIL backend's semantics
+// (xpcompiler_codegen_xil/src/extern.xh is the reference):
+// str crosses as a C string ptr, pulse() -> int crosses as
+// the refcounted task box { fn(env) -> int, env } over
+// xprt_env_alloc (an empty closure is nullptr, which the
+// xprt task primitives panic on by name), forge-by-value
+// crosses packed into System V eightbytes (INTEGER in a
+// general register, SSE in an xmm register, MEMORY --
+// over 16 bytes -- byval on the stack, with an sret
+// buffer for a MEMORY return), raw pointers cross as ptr,
+// sized integers at their width, bool as the C _Bool byte,
+// and a ref/mut_ref parameter as a ptr to a marshalled
+// temporary that is copied back after the call. A reached
+// xprt_* pulse pulls xprt_args_init into the C main
+// wrapper (emit.xh), and the driver links the runtime
+// archive when the emitted IR names it. A plain
+// declared-only pulse (the ai/solver surface) still fails
+// loudly by name in registration; XP2069/XP2076/XP2077 are
+// front-end diagnostics and fail loudly here too.
+
+// Declared-only libm pulses stage 0 links against libm;
+// reached ones declare like any extern.
+pulse llvm_is_libm(name: str) -> bool {
+    if name == "sqrt" || name == "cbrt" || name == "pow" { return true }
+    if name == "exp" || name == "exp2" || name == "log" { return true }
+    if name == "log2" || name == "log10" || name == "fabs" { return true }
+    if name == "floor" || name == "ceil" || name == "round" { return true }
+    if name == "trunc" || name == "sin" || name == "cos" { return true }
+    if name == "tan" || name == "asin" || name == "acos" { return true }
+    if name == "atan" || name == "atan2" || name == "sinh" { return true }
+    if name == "cosh" || name == "tanh" { return true }
+    return false
+}
+
+// The external symbol of an extern pulse: the bare name, a
+// realm qualifier (Geo::f) dropped -- the symbol is what
+// the other side exports.
+pulse llvm_extern_symbol(name: str) -> str {
+    atom cc: int = str_find_last(name, "::")
+    if cc >= 0 { return name.slice(cc + 2, name.len()) }
+    return name
+}
+
+// The one closure shape that crosses an extern boundary,
+// as a task box.
+pulse llvm_is_c_callback_type(ty: str) -> bool {
+    if !llvm_is_closure_type(ty) { return false }
+    return llvm_normalize_closure(ty) == "pulse() -> int"
+}
+
+// ---- forge C layout ------------------------------------------
+// One leaf field of a forge's C layout: byte offset, size,
+// class (0 INTEGER, 1 SSE) and the canonical leaf type.
+// The field path to reach it (member indices from the
+// outer forge) rides in a parallel table the caller fills.
+
+forge LlvmFfiLayout {
+    size: int = 0
+    align: int = 1
+    ok: int = 0
+}
+
+pulse llvm_ffi_scalar_size(ty: str) -> int {
+    if ty == "bool" || ty == "i8" || ty == "u8" { return 1 }
+    if ty == "i16" || ty == "u16" { return 2 }
+    if ty == "i32" || ty == "u32" || ty == "char" || ty == "f32" { return 4 }
+    if ty == "int" || ty == "u64" || ty == "float" { return 8 }
+    if llvm_is_ptr_type(ty) { return 8 }
+    return 0
+}
+
+// Size/alignment of a C-representable type: a scalar, a raw
+// pointer, or a forge whose fields are recursively
+// C-representable. ok is 0 for anything else (str,
+// container, enum, closure), which the caller names.
+pulse llvm_ffi_layout(ctx: mut_ref LlvmCtx, ty: str, depth: int) -> LlvmFfiLayout {
+    shadow result: LlvmFfiLayout = spawn LlvmFfiLayout {}
+    if depth > 16 { return result }
+    atom scalar: int = llvm_ffi_scalar_size(ty)
+    if scalar > 0 {
+        result.size = scalar
+        result.align = scalar
+        result.ok = 1
+        return result
+    }
+    if !llvm_is_forge(ctx, ty) { return result }
+    llvm_validate_decl(ctx, ty, "")
+    if ctx.error != "" { return result }
+    atom decl: int = llvm_decl_index(ctx, ty)
+    shadow offset: int = 0
+    shadow align: int = 1
+    shadow field: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = llvm_forge_field_type(ctx, ty, fnode.text)
+        if field_ty == "" { return result }
+        atom sub: LlvmFfiLayout = llvm_ffi_layout(ctx, field_ty, depth + 1)
+        if sub.ok == 0 { return result }
+        if sub.align > align { align = sub.align }
+        shadow rem: int = offset % sub.align
+        if rem != 0 { offset += sub.align - rem }
+        offset += sub.size
+        field = fnode.c
+    }
+    shadow rem2: int = offset % align
+    if rem2 != 0 { offset += align - rem2 }
+    if offset == 0 { offset = 1 }
+    result.size = offset
+    result.align = align
+    result.ok = 1
+    return result
+}
+
+// Collect the leaf fields of a forge value in C layout
+// order: parallel tables of byte offset, leaf type and
+// member-index path (dot-joined from the outer forge).
+pulse llvm_ffi_leaves(ctx: mut_ref LlvmCtx, ty: str, base_offset: int, path: str, offsets: mut_ref Vec<int>, tys: mut_ref Vec<str>, paths: mut_ref Vec<str>, depth: int) -> int {
+    if depth > 16 { return 0 }
+    if llvm_ffi_scalar_size(ty) > 0 {
+        offsets.push(base_offset)
+        tys.push(ty)
+        paths.push(path)
+        return 1
+    }
+    if !llvm_is_forge(ctx, ty) { return 0 }
+    atom decl: int = llvm_decl_index(ctx, ty)
+    shadow offset: int = base_offset
+    shadow field: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    shadow index: int = 0
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = llvm_forge_field_type(ctx, ty, fnode.text)
+        atom sub: LlvmFfiLayout = llvm_ffi_layout(ctx, field_ty, depth + 1)
+        if sub.ok == 0 { return 0 }
+        shadow rem: int = (offset - base_offset) % sub.align
+        if rem != 0 { offset += sub.align - rem }
+        shadow sub_path: str = f"{index}"
+        if path != "" { sub_path = f"{path}.{index}" }
+        if llvm_ffi_leaves(ctx, field_ty, offset, sub_path, offsets, tys, paths, depth + 1) == 0 {
+            return 0
+        }
+        offset += sub.size
+        index += 1
+        field = fnode.c
+    }
+    return 1
+}
+
+// The class of one eightbyte of a forge layout: 1 (SSE)
+// when every leaf touching it is float/f32, else 0
+// (INTEGER), the System V merge rule.
+pulse llvm_ffi_eightbyte_class(offsets: ref Vec<int>, tys: ref Vec<str>, eightbyte: int) -> int {
+    shadow sse: int = 1
+    shadow any: int = 0
+    shadow i: int = 0
+    while i < offsets.len() {
+        atom start: int = offsets.get(i)
+        atom size: int = llvm_ffi_scalar_size(tys.get(i))
+        if start < eightbyte * 8 + 8 && start + size > eightbyte * 8 {
+            any = 1
+            if tys.get(i) != "float" && tys.get(i) != "f32" { sse = 0 }
+        }
+        i += 1
+    }
+    if any == 1 && sse == 1 { return 1 }
+    return 0
+}
+
+// Load the leaf at a member-index path of the forge value
+// at `base`.
+pulse llvm_ffi_load_leaf(ctx: mut_ref LlvmCtx, ty: str, base: str, path: str, leaf_ty: str) -> LlvmVal {
+    shadow current_ty: str = ty
+    shadow current: str = base
+    shadow parts: Vec<str> = str_split(path, ".")
+    shadow i: int = 0
+    while i < parts.len() {
+        shadow index: int = 0
+        shadow j: int = 0
+        atom part: str = parts.get(i)
+        while j < part.len() {
+            index = index * 10 + (cast(part.byte_at(j), int) - 48)
+            j += 1
+        }
+        atom slot: str = llvm_member_ptr(ctx, current_ty, current, index)
+        if i == parts.len() - 1 {
+            return llvm_load_slot(ctx, slot, leaf_ty)
+        }
+        // Step into the nested forge field.
+        atom decl: int = llvm_decl_index(ctx, current_ty)
+        shadow field: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+        shadow k: int = 0
+        while field >= 0 && k < index {
+            field = ctx.module_nodes.get(field).c
+            k += 1
+        }
+        atom field_ty: str = llvm_forge_field_type(ctx, current_ty, ctx.module_nodes.get(field).text)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = load ptr, ptr {slot}")
+        current = reg
+        current_ty = field_ty
+        i += 1
+    }
+    return llvm_val(leaf_ty, llvm_default_reg(leaf_ty))
+}
+
+// Store a leaf value at a member-index path of the forge
+// value at `base`, allocating nested forges on the way
+// when the slot still holds the default-constructed one
+// (the caller default-constructs the outer forge first,
+// so nested slots are already live aggregates).
+pulse llvm_ffi_store_leaf(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, base: str, path: str, leaf_ty: str, value: LlvmVal) -> int {
+    shadow current_ty: str = ty
+    shadow current: str = base
+    shadow parts: Vec<str> = str_split(path, ".")
+    shadow i: int = 0
+    while i < parts.len() {
+        shadow index: int = 0
+        shadow j: int = 0
+        atom part: str = parts.get(i)
+        while j < part.len() {
+            index = index * 10 + (cast(part.byte_at(j), int) - 48)
+            j += 1
+        }
+        atom slot: str = llvm_member_ptr(ctx, current_ty, current, index)
+        if i == parts.len() - 1 {
+            return llvm_store_slot_owned(ctx, slot, leaf_ty, value)
+        }
+        atom decl: int = llvm_decl_index(ctx, current_ty)
+        shadow field: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+        shadow k: int = 0
+        while field >= 0 && k < index {
+            field = ctx.module_nodes.get(field).c
+            k += 1
+        }
+        atom field_ty: str = llvm_forge_field_type(ctx, current_ty, ctx.module_nodes.get(field).text)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = load ptr, ptr {slot}")
+        current = reg
+        current_ty = field_ty
+        i += 1
+    }
+    return 0
+}
+
+// A leaf value's bits in an i64, zero-extended at its
+// size (the packing form; sign lives in the leaf type).
+pulse llvm_ffi_leaf_bits(ctx: mut_ref LlvmCtx, value: LlvmVal) -> str {
+    if value.ty == "float" {
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = bitcast double {value.reg} to i64")
+        return reg
+    }
+    if value.ty == "f32" {
+        atom bits: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{bits} = bitcast float {value.reg} to i32")
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = zext i32 {bits} to i64")
+        return reg
+    }
+    if llvm_is_ptr_type(value.ty) || value.ty == "str" {
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = ptrtoint ptr {value.reg} to i64")
+        return reg
+    }
+    if value.ty == "int" || value.ty == "u64" { return value.reg }
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = zext {llvm_ir_type(value.ty)} {value.reg} to i64")
+    return reg
+}
+
+// A leaf value back out of its packed bits.
+pulse llvm_ffi_bits_leaf(ctx: mut_ref LlvmCtx, ty: str, bits: str) -> LlvmVal {
+    if ty == "float" {
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = bitcast i64 {bits} to double")
+        return llvm_val("float", reg)
+    }
+    if ty == "f32" {
+        atom low: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{low} = trunc i64 {bits} to i32")
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = bitcast i32 {low} to float")
+        return llvm_val("f32", reg)
+    }
+    if llvm_is_ptr_type(ty) {
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = inttoptr i64 {bits} to ptr")
+        return llvm_val(ty, reg)
+    }
+    if ty == "int" || ty == "u64" { return llvm_val(ty, bits) }
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = trunc i64 {bits} to {llvm_ir_type(ty)}")
+    return llvm_val(ty, reg)
+}
+
+// Pack a forge value into its eightbyte registers: one
+// i64 bit pattern per eightbyte (the caller bitcasts an
+// SSE eightbyte to double for the call).
+pulse llvm_ffi_pack(ctx: mut_ref LlvmCtx, ty: str, base: str, offsets: ref Vec<int>, tys: ref Vec<str>, paths: ref Vec<str>, eightbytes: int) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    shadow e: int = 0
+    while e < eightbytes {
+        shadow acc: str = "0"
+        shadow i: int = 0
+        while i < offsets.len() {
+            atom start: int = offsets.get(i)
+            if start >= e * 8 && start < e * 8 + 8 {
+                atom leaf: LlvmVal = llvm_ffi_load_leaf(ctx, ty, base, paths.get(i), tys.get(i))
+                atom bits: str = llvm_ffi_leaf_bits(ctx, leaf)
+                shadow shift: int = (start - e * 8) * 8
+                shadow shifted: str = bits
+                if shift > 0 {
+                    shifted = llvm_new_tmp(ctx)
+                    llvm_insn(ctx, f"{shifted} = shl i64 {bits}, {shift}")
+                }
+                atom merged: str = llvm_new_tmp(ctx)
+                llvm_insn(ctx, f"{merged} = or i64 {acc}, {shifted}")
+                acc = merged
+            }
+            i += 1
+        }
+        out.push(acc)
+        e += 1
+    }
+    return out
+}
+
+// Unpack eightbyte bit patterns into a fresh forge value.
+pulse llvm_ffi_unpack(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, words: ref Vec<str>, offsets: ref Vec<int>, tys: ref Vec<str>, paths: ref Vec<str>) -> LlvmVal {
+    atom value: LlvmVal = llvm_default_value(ctx, nodes, ty)
+    if ctx.error != "" { return value }
+    shadow i: int = 0
+    while i < offsets.len() {
+        atom start: int = offsets.get(i)
+        atom e: int = start / 8
+        shadow word: str = "0"
+        if e < words.len() { word = words.get(e) }
+        shadow shift: int = (start - e * 8) * 8
+        shadow bits: str = word
+        if shift > 0 {
+            bits = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{bits} = lshr i64 {word}, {shift}")
+        }
+        atom leaf: LlvmVal = llvm_ffi_bits_leaf(ctx, tys.get(i), bits)
+        llvm_ffi_store_leaf(ctx, nodes, ty, value.reg, paths.get(i), tys.get(i), leaf)
+        if ctx.error != "" { return value }
+        i += 1
+    }
+    return value
+}
+
+// Marshal a forge value into a C-layout buffer (the
+// MEMORY-class argument and the ref/mut_ref temporary):
+// an entry-block alloca of the layout size, leaves stored
+// at their C offsets. Returns the buffer ptr.
+pulse llvm_ffi_marshal_buffer(ctx: mut_ref LlvmCtx, ty: str, base: str, layout: LlvmFfiLayout, offsets: ref Vec<int>, tys: ref Vec<str>, paths: ref Vec<str>) -> str {
+    atom slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {slot} = alloca [{layout.size} x i8], align {layout.align}\n"
+    shadow i: int = 0
+    while i < offsets.len() {
+        atom leaf: LlvmVal = llvm_ffi_load_leaf(ctx, ty, base, paths.get(i), tys.get(i))
+        atom ptr: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{ptr} = getelementptr i8, ptr {slot}, i64 {offsets.get(i)}")
+        shadow ir: str = llvm_ir_type(tys.get(i))
+        shadow reg: str = leaf.reg
+        if tys.get(i) == "bool" {
+            reg = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = zext i1 {leaf.reg} to i8")
+            ir = "i8"
+        }
+        llvm_insn(ctx, f"store {ir} {reg}, ptr {ptr}")
+        i += 1
+    }
+    return slot
+}
+
+// Copy a C-layout buffer back into a forge value (the
+// ref/mut_ref copy-back and the sret return).
+pulse llvm_ffi_unmarshal_buffer(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, base: str, buffer: str, offsets: ref Vec<int>, tys: ref Vec<str>, paths: ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < offsets.len() {
+        atom ptr: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{ptr} = getelementptr i8, ptr {buffer}, i64 {offsets.get(i)}")
+        shadow ir: str = llvm_ir_type(tys.get(i))
+        if tys.get(i) == "bool" { ir = "i8" }
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = load {ir}, ptr {ptr}")
+        shadow leaf: LlvmVal = llvm_val(tys.get(i), reg)
+        if tys.get(i) == "bool" {
+            atom flag: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{flag} = trunc i8 {reg} to i1")
+            leaf = llvm_val("bool", flag)
+        }
+        llvm_ffi_store_leaf(ctx, nodes, ty, base, paths.get(i), tys.get(i), leaf)
+        if ctx.error != "" { return 0 }
+        i += 1
+    }
+    return 0
+}
+
+// ---- signature registration ----------------------------------
+
+// Canonical form of one extern parameter/return type text,
+// "" with a loud error when it has no C ABI layout. The
+// task-box closure keeps its closure text; a ref/mut_ref
+// prefix is kept for the call-site marshal.
+pulse llvm_extern_canon(ctx: mut_ref LlvmCtx, raw: str, pulse_name: str, is_param: int) -> str {
+    atom bare: str = llvm_bare_type(raw)
+    if llvm_is_closure_type(bare) {
+        if is_param == 1 && llvm_is_c_callback_type(bare) {
+            ctx.need_task_box = 1
+            return "pulse() -> int"
+        }
+        llvm_fail(ctx, f"extern pulse {pulse_name} closure type {raw}")
+        return ""
+    }
+    shadow prefix: str = ""
+    if str_starts_with(str_trim(raw), "mut_ref ") { prefix = "mut_ref " }
+    elif str_starts_with(str_trim(raw), "ref ") { prefix = "ref " }
+    atom canon: str = llvm_canon_type(bare)
+    if canon != "" && canon != "void" {
+        return f"{prefix}{canon}"
+    }
+    if llvm_is_forge(ctx, bare) {
+        atom layout: LlvmFfiLayout = llvm_ffi_layout(ctx, bare, 0)
+        if ctx.error != "" { return "" }
+        if layout.ok == 1 { return f"{prefix}{bare}" }
+    }
+    llvm_fail(ctx, f"extern pulse {pulse_name} type {raw}")
+    return ""
+}
+
+// Register one declared-only extern pulse signature. The
+// parameter/return texts canonicalise through
+// llvm_extern_canon; no body is emitted for it.
+pulse llvm_register_extern(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, item: int) -> int {
+    atom node = nodes.get(item)
+    shadow ret: str = "void"
+    if node.aux != "" && str_trim(node.aux) != "void" {
+        ret = llvm_extern_canon(ctx, node.aux, node.text, 0)
+        if ret == "" { return 0 }
+        if str_starts_with(ret, "ref ") || str_starts_with(ret, "mut_ref ") {
+            llvm_fail(ctx, f"extern pulse {node.text} return type {node.aux}")
+            return 0
+        }
+    }
+    shadow params: str = ""
+    shadow param: int = node.a
+    while param >= 0 {
+        atom p = nodes.get(param)
+        shadow raw: str = p.aux
+        if raw == "" { raw = "int" }
+        atom canon: str = llvm_extern_canon(ctx, raw, node.text, 1)
+        if canon == "" { return 0 }
+        if params != "" { params = f"{params}\n" }
+        params = f"{params}{canon}"
+        param = p.c
+    }
+    shadow i: int = 0
+    while i < ctx.sig_names.len() {
+        if llvm_mangle(ctx.sig_names.get(i)) == llvm_mangle(node.text) && ctx.sig_nodes.get(i) != item {
+            // The same extern declared by several stdlib
+            // modules (xprt_byte_str in io/net/process/
+            // string/task) is one symbol, not a conflict,
+            // when the signatures agree exactly.
+            if ctx.sig_extern.get(i) == 1 && ctx.sig_rets.get(i) == ret && ctx.sig_params.get(i) == params {
+                return 0
+            }
+            llvm_fail(ctx, f"duplicate pulse {node.text}")
+            return 0
+        }
+        i += 1
+    }
+    ctx.sig_names.push(node.text)
+    ctx.sig_rets.push(ret)
+    ctx.sig_params.push(params)
+    ctx.sig_nodes.push(item)
+    ctx.sig_extern.push(1)
+    if str_starts_with(llvm_extern_symbol(node.text), "xprt_") {
+        ctx.need_args_init = 1
+    }
+    return 0
+}
+
+// ---- declarations --------------------------------------------
+
+// The ABI type list one extern parameter crosses as,
+// comma-joined IR types (a forge expands to its
+// eightbytes, or one byval ptr when MEMORY class).
+pulse llvm_extern_param_abi(ctx: mut_ref LlvmCtx, canon: str) -> str {
+    if canon == "pulse() -> int" { return "ptr" }
+    if str_starts_with(canon, "ref ") || str_starts_with(canon, "mut_ref ") {
+        return "ptr"
+    }
+    if llvm_is_forge(ctx, canon) {
+        atom layout: LlvmFfiLayout = llvm_ffi_layout(ctx, canon, 0)
+        if layout.size > 16 {
+            return f"ptr byval([{layout.size} x i8]) align {layout.align}"
+        }
+        shadow offsets: Vec<int> = spawn Vec<int> {}
+        shadow tys: Vec<str> = spawn Vec<str> {}
+        shadow paths: Vec<str> = spawn Vec<str> {}
+        llvm_ffi_leaves(ctx, canon, 0, "", offsets, tys, paths, 0)
+        shadow eightbytes: int = (layout.size + 7) / 8
+        shadow out: str = ""
+        shadow e: int = 0
+        while e < eightbytes {
+            if e > 0 { out = f"{out}, " }
+            if llvm_ffi_eightbyte_class(offsets, tys, e) == 1 {
+                out = f"{out}double"
+            } else {
+                out = f"{out}i64"
+            }
+            e += 1
+        }
+        return out
+    }
+    if canon == "bool" { return "i8" }
+    return llvm_ir_type(canon)
+}
+
+// The ABI return type of an extern pulse: a forge return
+// is its eightbyte type (or a {t, t} pair), MEMORY class
+// returns void through an sret first parameter.
+pulse llvm_extern_ret_abi(ctx: mut_ref LlvmCtx, canon: str) -> str {
+    if canon == "void" { return "void" }
+    if llvm_is_forge(ctx, canon) {
+        atom layout: LlvmFfiLayout = llvm_ffi_layout(ctx, canon, 0)
+        if layout.size > 16 { return "void" }
+        shadow offsets: Vec<int> = spawn Vec<int> {}
+        shadow tys: Vec<str> = spawn Vec<str> {}
+        shadow paths: Vec<str> = spawn Vec<str> {}
+        llvm_ffi_leaves(ctx, canon, 0, "", offsets, tys, paths, 0)
+        shadow eightbytes: int = (layout.size + 7) / 8
+        if eightbytes == 1 {
+            if llvm_ffi_eightbyte_class(offsets, tys, 0) == 1 { return "double" }
+            return "i64"
+        }
+        shadow first: str = "i64"
+        shadow second: str = "i64"
+        if llvm_ffi_eightbyte_class(offsets, tys, 0) == 1 { first = "double" }
+        if llvm_ffi_eightbyte_class(offsets, tys, 1) == 1 { second = "double" }
+        return "{" + f" {first}, {second} " + "}"
+    }
+    if canon == "bool" { return "i8" }
+    return llvm_ir_type(canon)
+}
+
+// Whether the preamble already declares this symbol with
+// exactly this ABI signature (malloc/strlen/puts and
+// friends): the declaration is then not repeated, and a
+// user extern naming one of them at a different signature
+// fails loudly instead of emitting invalid IR.
+pulse llvm_preamble_symbol(symbol: str) -> str {
+    if symbol == "malloc" { return "ptr (i64)" }
+    if symbol == "memcpy" || symbol == "memmove" { return "ptr (ptr, ptr, i64)" }
+    if symbol == "strcpy" || symbol == "strcat" { return "ptr (ptr, ptr)" }
+    if symbol == "strlen" { return "i64 (ptr)" }
+    if symbol == "strcmp" { return "i32 (ptr, ptr)" }
+    if symbol == "puts" { return "i32 (ptr)" }
+    if symbol == "printf" { return "i32 (ptr, ...)" }
+    if symbol == "snprintf" { return "i32 (ptr, i64, ptr, ...)" }
+    if symbol == "write" { return "i64 (i32, ptr, i64)" }
+    if symbol == "exit" { return "void (i32)" }
+    if symbol == "setjmp" { return "i32 (ptr)" }
+    if symbol == "longjmp" { return "void (ptr, i32)" }
+    if symbol == "abort" { return "void ()" }
+    if symbol == "memcmp" { return "i32 (ptr, ptr, i64)" }
+    if symbol == "fwrite" { return "i64 (ptr, i64, i64, ptr)" }
+    if symbol == "fputc" { return "i32 (i32, ptr)" }
+    return ""
+}
+
+// Declarations for every reached extern pulse, plus the
+// runtime entry points the call sites name (args_init,
+// the task-box allocator).
+pulse llvm_extern_decls(ctx: mut_ref LlvmCtx) -> str {
+    shadow out: str = ""
+    if ctx.need_args_init == 1 {
+        out = out + "declare void @xprt_args_init(i32, ptr)\n"
+    }
+    if ctx.need_task_box == 1 {
+        out = out + "declare ptr @xprt_env_alloc(i64)\n"
+        out = out + "define private i64 @xp_llvm_task_trampoline(ptr %env) {\n"
+        out = out + "entry:\n"
+        out = out + "  %box = load ptr, ptr %env\n"
+        out = out + "  %fn_slot = getelementptr %xp.closure, ptr %box, i32 0, i32 0\n"
+        out = out + "  %fn = load ptr, ptr %fn_slot\n"
+        out = out + "  %env_slot = getelementptr %xp.closure, ptr %box, i32 0, i32 1\n"
+        out = out + "  %closure_env = load ptr, ptr %env_slot\n"
+        out = out + "  %result = call i64 %fn(ptr %closure_env)\n"
+        out = out + "  ret i64 %result\n"
+        out = out + "}\n\n"
+        out = out + "define private ptr @xp_llvm_task_box(ptr %box) {\n"
+        out = out + "entry:\n"
+        out = out + "  %fn_slot = getelementptr %xp.closure, ptr %box, i32 0, i32 0\n"
+        out = out + "  %fn = load ptr, ptr %fn_slot\n"
+        out = out + "  %empty = icmp eq ptr %fn, null\n"
+        out = out + "  br i1 %empty, label %null_box, label %make_box\n"
+        out = out + "null_box:\n"
+        out = out + "  ret ptr null\n"
+        out = out + "make_box:\n"
+        out = out + "  %env = call ptr @xprt_env_alloc(i64 8)\n"
+        out = out + "  store ptr %box, ptr %env\n"
+        out = out + "  %task_box = call ptr @xprt_env_alloc(i64 16)\n"
+        out = out + "  store ptr @xp_llvm_task_trampoline, ptr %task_box\n"
+        out = out + "  %env_slot = getelementptr ptr, ptr %task_box, i64 1\n"
+        out = out + "  store ptr %env, ptr %env_slot\n"
+        out = out + "  ret ptr %task_box\n"
+        out = out + "}\n\n"
+    }
+    shadow i: int = 0
+    while i < ctx.sig_names.len() {
+        if ctx.sig_extern.get(i) == 1 {
+            atom symbol: str = llvm_extern_symbol(ctx.sig_names.get(i))
+            atom ret_abi: str = llvm_extern_ret_abi(ctx, ctx.sig_rets.get(i))
+            shadow params_abi: str = ""
+            if llvm_is_forge(ctx, ctx.sig_rets.get(i)) {
+                atom layout: LlvmFfiLayout = llvm_ffi_layout(ctx, ctx.sig_rets.get(i), 0)
+                if layout.size > 16 {
+                    params_abi = f"ptr sret([{layout.size} x i8]) align {layout.align}"
+                }
+            }
+            atom params: Vec<str> = llvm_sig_params(ctx, i)
+            shadow j: int = 0
+            while j < params.len() {
+                atom abi: str = llvm_extern_param_abi(ctx, params.get(j))
+                if params_abi != "" { params_abi = f"{params_abi}, " }
+                params_abi = f"{params_abi}{abi}"
+                j += 1
+            }
+            atom signature: str = f"{ret_abi} ({params_abi})"
+            atom preamble: str = llvm_preamble_symbol(symbol)
+            if preamble != "" {
+                if preamble != signature {
+                    llvm_fail(ctx, f"extern pulse {ctx.sig_names.get(i)} signature {signature} (the runtime preamble declares {symbol} as {preamble})")
+                    return out
+                }
+            } else {
+                out = f"{out}declare {ret_abi} @{symbol}({params_abi})\n"
+            }
+        }
+        i += 1
+    }
+    if out != "" { out = f"{out}\n" }
+    return out
+}
+
+// ---- call site -----------------------------------------------
+
+// One extern call: arguments evaluate left to right and
+// marshal to the C ABI (str ptr, task box, forge
+// eightbytes/byval, ref temporary), the external symbol
+// is called, ref temporaries copy back, and a forge/str/
+// bool return converts back to its XPhage value.
+pulse llvm_extern_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, name: str, sig: int) -> LlvmVal {
+    atom node = nodes.get(idx)
+    atom params: Vec<str> = llvm_sig_params(ctx, sig)
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = node.b
+    while arg >= 0 {
+        arg_nodes.push(arg)
+        arg = nodes.get(arg).c
+    }
+    if arg_nodes.len() != params.len() {
+        llvm_fail(ctx, f"call to {name} with {arg_nodes.len()} arguments")
+        return llvm_val("int", "0")
+    }
+    atom ret: str = ctx.sig_rets.get(sig)
+    shadow joined: str = ""
+    // Ref copy-backs queued as parallel tables: place slot,
+    // place type, temporary ptr, forge layout tables ride
+    // in the type-keyed marshal below at copy-back time.
+    shadow back_slots: Vec<str> = spawn Vec<str> {}
+    shadow back_tys: Vec<str> = spawn Vec<str> {}
+    shadow back_tmps: Vec<str> = spawn Vec<str> {}
+    shadow back_bases: Vec<str> = spawn Vec<str> {}
+    shadow sret_buffer: str = ""
+    if llvm_is_forge(ctx, ret) {
+        atom layout: LlvmFfiLayout = llvm_ffi_layout(ctx, ret, 0)
+        if layout.size > 16 {
+            atom slot: str = f"%v{ctx.slot}"
+            ctx.slot += 1
+            ctx.entry = f"{ctx.entry}  {slot} = alloca [{layout.size} x i8], align {layout.align}\n"
+            sret_buffer = slot
+            joined = f"ptr sret([{layout.size} x i8]) align {layout.align} {slot}"
+        }
+    }
+    shadow i: int = 0
+    while i < params.len() {
+        atom canon: str = params.get(i)
+        shadow piece: str = ""
+        if canon == "pulse() -> int" {
+            atom value: LlvmVal = llvm_expr_exp(ctx, nodes, arg_nodes.get(i), canon)
+            if ctx.error != "" { return value }
+            if !llvm_is_closure_type(value.ty) {
+                llvm_fail(ctx, f"extern pulse {name} argument of type {value.ty}")
+                return value
+            }
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = call ptr @xp_llvm_task_box(ptr {value.reg})")
+            piece = f"ptr {reg}"
+        } elif str_starts_with(canon, "ref ") || str_starts_with(canon, "mut_ref ") {
+            atom bare: str = llvm_bare_type(canon)
+            atom place: LlvmPlace = llvm_place(ctx, nodes, arg_nodes.get(i))
+            if ctx.error != "" { return llvm_val("int", "0") }
+            if llvm_is_forge(ctx, bare) {
+                atom base: LlvmVal = llvm_place_load(ctx, place)
+                atom layout: LlvmFfiLayout = llvm_ffi_layout(ctx, bare, 0)
+                shadow offsets: Vec<int> = spawn Vec<int> {}
+                shadow tys: Vec<str> = spawn Vec<str> {}
+                shadow paths: Vec<str> = spawn Vec<str> {}
+                llvm_ffi_leaves(ctx, bare, 0, "", offsets, tys, paths, 0)
+                atom buffer: str = llvm_ffi_marshal_buffer(ctx, bare, base.reg, layout, offsets, tys, paths)
+                piece = f"ptr {buffer}"
+                back_slots.push(place.slot)
+                back_tys.push(bare)
+                back_tmps.push(buffer)
+                back_bases.push(base.reg)
+            } elif llvm_ffi_scalar_size(bare) > 0 || bare == "str" {
+                if bare == "str" {
+                    llvm_fail(ctx, f"extern pulse {name} ref str parameter")
+                    return llvm_val("int", "0")
+                }
+                atom current: LlvmVal = llvm_place_load(ctx, place)
+                atom slot: str = f"%v{ctx.slot}"
+                ctx.slot += 1
+                shadow ir: str = llvm_ir_type(bare)
+                if bare == "bool" { ir = "i8" }
+                ctx.entry = f"{ctx.entry}  {slot} = alloca {ir}\n"
+                shadow reg: str = current.reg
+                if bare == "bool" {
+                    reg = llvm_new_tmp(ctx)
+                    llvm_insn(ctx, f"{reg} = zext i1 {current.reg} to i8")
+                }
+                llvm_insn(ctx, f"store {ir} {reg}, ptr {slot}")
+                piece = f"ptr {slot}"
+                back_slots.push(place.slot)
+                back_tys.push(bare)
+                back_tmps.push(slot)
+                back_bases.push("")
+            } else {
+                llvm_fail(ctx, f"extern pulse {name} parameter type {canon}")
+                return llvm_val("int", "0")
+            }
+        } elif llvm_is_forge(ctx, canon) {
+            atom value: LlvmVal = llvm_expr_exp(ctx, nodes, arg_nodes.get(i), canon)
+            if ctx.error != "" { return value }
+            atom layout: LlvmFfiLayout = llvm_ffi_layout(ctx, canon, 0)
+            shadow offsets: Vec<int> = spawn Vec<int> {}
+            shadow tys: Vec<str> = spawn Vec<str> {}
+            shadow paths: Vec<str> = spawn Vec<str> {}
+            llvm_ffi_leaves(ctx, canon, 0, "", offsets, tys, paths, 0)
+            if layout.size > 16 {
+                atom buffer: str = llvm_ffi_marshal_buffer(ctx, canon, value.reg, layout, offsets, tys, paths)
+                piece = f"ptr byval([{layout.size} x i8]) align {layout.align} {buffer}"
+            } else {
+                atom eightbytes: int = (layout.size + 7) / 8
+                atom words: Vec<str> = llvm_ffi_pack(ctx, canon, value.reg, offsets, tys, paths, eightbytes)
+                shadow e: int = 0
+                while e < eightbytes {
+                    if piece != "" { piece = f"{piece}, " }
+                    if llvm_ffi_eightbyte_class(offsets, tys, e) == 1 {
+                        atom reg: str = llvm_new_tmp(ctx)
+                        llvm_insn(ctx, f"{reg} = bitcast i64 {words.get(e)} to double")
+                        piece = f"{piece}double {reg}"
+                    } else {
+                        piece = f"{piece}i64 {words.get(e)}"
+                    }
+                    e += 1
+                }
+            }
+        } else {
+            atom value: LlvmVal = llvm_expr_exp(ctx, nodes, arg_nodes.get(i), canon)
+            if ctx.error != "" { return value }
+            atom coerced: LlvmVal = llvm_coerce(ctx, value, canon)
+            if ctx.error != "" { return value }
+            if canon == "bool" {
+                atom reg: str = llvm_new_tmp(ctx)
+                llvm_insn(ctx, f"{reg} = zext i1 {coerced.reg} to i8")
+                piece = f"i8 {reg}"
+            } else {
+                piece = f"{llvm_ir_type(canon)} {coerced.reg}"
+            }
+        }
+        if joined != "" { joined = f"{joined}, " }
+        joined = f"{joined}{piece}"
+        i += 1
+    }
+    atom symbol: str = llvm_extern_symbol(name)
+    atom ret_abi: str = llvm_extern_ret_abi(ctx, ret)
+    shadow result_reg: str = ""
+    if ret_abi == "void" {
+        llvm_insn(ctx, f"call void @{symbol}({joined})")
+    } else {
+        result_reg = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{result_reg} = call {ret_abi} @{symbol}({joined})")
+    }
+    // Ref copy-backs, in argument order.
+    shadow b: int = 0
+    while b < back_slots.len() {
+        atom bare: str = back_tys.get(b)
+        if llvm_is_forge(ctx, bare) {
+            shadow offsets: Vec<int> = spawn Vec<int> {}
+            shadow tys: Vec<str> = spawn Vec<str> {}
+            shadow paths: Vec<str> = spawn Vec<str> {}
+            llvm_ffi_leaves(ctx, bare, 0, "", offsets, tys, paths, 0)
+            llvm_ffi_unmarshal_buffer(ctx, nodes, bare, back_bases.get(b), back_tmps.get(b), offsets, tys, paths)
+        } else {
+            shadow ir: str = llvm_ir_type(bare)
+            if bare == "bool" { ir = "i8" }
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = load {ir}, ptr {back_tmps.get(b)}")
+            shadow value: LlvmVal = llvm_val(bare, reg)
+            if bare == "bool" {
+                atom flag: str = llvm_new_tmp(ctx)
+                llvm_insn(ctx, f"{flag} = trunc i8 {reg} to i1")
+                value = llvm_val("bool", flag)
+            }
+            atom place: LlvmPlace = spawn LlvmPlace {}
+            place.slot = back_slots.get(b)
+            place.ty = bare
+            llvm_place_store(ctx, nodes, place, value)
+        }
+        if ctx.error != "" { return llvm_val("int", "0") }
+        b += 1
+    }
+    if ret == "void" {
+        return llvm_val("void", "")
+    }
+    if llvm_is_forge(ctx, ret) {
+        atom layout: LlvmFfiLayout = llvm_ffi_layout(ctx, ret, 0)
+        shadow offsets: Vec<int> = spawn Vec<int> {}
+        shadow tys: Vec<str> = spawn Vec<str> {}
+        shadow paths: Vec<str> = spawn Vec<str> {}
+        llvm_ffi_leaves(ctx, ret, 0, "", offsets, tys, paths, 0)
+        if layout.size > 16 {
+            atom value: LlvmVal = llvm_default_value(ctx, nodes, ret)
+            llvm_ffi_unmarshal_buffer(ctx, nodes, ret, value.reg, sret_buffer, offsets, tys, paths)
+            return value
+        }
+        atom eightbytes: int = (layout.size + 7) / 8
+        shadow words: Vec<str> = spawn Vec<str> {}
+        shadow e: int = 0
+        while e < eightbytes {
+            shadow word: str = result_reg
+            if eightbytes == 2 {
+                word = llvm_new_tmp(ctx)
+                llvm_insn(ctx, f"{word} = extractvalue {ret_abi} {result_reg}, {e}")
+            }
+            if llvm_ffi_eightbyte_class(offsets, tys, e) == 1 {
+                atom bits: str = llvm_new_tmp(ctx)
+                llvm_insn(ctx, f"{bits} = bitcast double {word} to i64")
+                word = bits
+            }
+            words.push(word)
+            e += 1
+        }
+        return llvm_ffi_unpack(ctx, nodes, ret, words, offsets, tys, paths)
+    }
+    if ret == "bool" {
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = trunc i8 {result_reg} to i1")
+        return llvm_val("bool", reg)
+    }
+    if ret == "str" {
+        // The C string may name a runtime-owned buffer the
+        // next call overwrites (xprt_fs_result); stage 0
+        // wraps it in an owning std::string, so copy.
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = call ptr @xp_llvm_str_dup(ptr {result_reg})")
+        return llvm_val("str", reg)
+    }
+    return llvm_val(ret, result_reg)
+}
