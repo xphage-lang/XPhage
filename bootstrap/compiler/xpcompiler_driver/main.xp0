@@ -163,6 +163,42 @@ pulse driver_library_module_path(lib: str) -> str {
     return f"library/{lib}/{lib}.xh"
 }
 
+// The spelling stage 0 prints for a linked stdlib file in
+// the unsafe report: the search root joined with the module
+// path, never canonicalised (`./library/core/core.xh` from
+// the repo root).
+pulse driver_library_report_path(lib: str) -> str {
+    shadow configured: str = ""
+    probe os_env_get("XPHAGE_LIBRARY_PATH") {
+        diverge Option.Some(v) -> { configured = v }
+        diverge Option.None -> { configured = "" }
+    }
+    if configured != "" && io_exists(f"{configured}/{lib}/{lib}.xh") {
+        return f"{configured}/{lib}/{lib}.xh"
+    }
+    shadow home: str = ""
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(v) -> { home = v }
+        diverge Option.None -> { home = "" }
+    }
+    shadow roots: Vec<str> = spawn Vec<str> {}
+    if home != "" { roots.push(f"{home}/library") }
+    roots.push("library")
+    roots.push("../library")
+    shadow i: int = 0
+    while i < roots.len() {
+        atom candidate: str = f"{roots.get(i)}/{lib}/{lib}.xh"
+        if io_exists(candidate) {
+            if roots.get(i) == "library" {
+                return f"./library/{lib}/{lib}.xh"
+            }
+            return candidate
+        }
+        i += 1
+    }
+    return f"./library/{lib}/{lib}.xh"
+}
+
 pulse driver_read_library_module(lib: str) -> str {
     shadow configured: str = ""
     probe os_env_get("XPHAGE_LIBRARY_PATH") {
@@ -276,6 +312,38 @@ pulse driver_load_module(lib: str, loaded: mut_ref Vec<str>, sources: mut_ref Ve
     sources.push(text)
     names.push(lib)
     return ""
+}
+
+
+// The @import list stage 0's IR dump prints: every ~link
+// in the merged program in merge order, duplicates kept
+// (a module linked by two others appears twice), own
+// links last. Mirrors resolve_module's depth-first walk.
+// The @import list stage 0's IR dump prints: the ~link
+// lines of the merged program in merge order, duplicates
+// kept -- each merged module's own links in the order the
+// modules merged, then the program's own links last.
+pulse driver_import_names(source: str, linked_names: ref Vec<str>, out: mut_ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < linked_names.len() {
+        atom text: str = driver_read_library_module(linked_names.get(i))
+        shadow links: Vec<str> = spawn Vec<str> {}
+        driver_collect_links(text, links)
+        shadow j: int = 0
+        while j < links.len() {
+            if link_is_stdlib(links.get(j)) { out.push(links.get(j)) }
+            j += 1
+        }
+        i += 1
+    }
+    shadow own_links: Vec<str> = spawn Vec<str> {}
+    driver_collect_links(source, own_links)
+    i = 0
+    while i < own_links.len() {
+        if link_is_stdlib(own_links.get(i)) { out.push(own_links.get(i)) }
+        i += 1
+    }
+    return out.len()
 }
 
 // Resolve every ~link in one program source. On success
@@ -480,14 +548,24 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     if errors > 0 { return 1 }
     if session.report != "" {
         if session.report == "allocation" {
-            print(report_allocation(source))
+            print(report_allocation_merged(nodes, summary.module, source))
         } else { if session.report == "layout" {
-            print(report_layout(source))
+            shadow module_name: str = path
+            atom slash: int = str_find_last(path, "/")
+            if slash >= 0 { module_name = path.slice(slash + 1, path.len()) }
+            shadow import_names: Vec<str> = spawn Vec<str> {}
+            driver_import_names(source, linked_names, import_names)
+            atom dumped: XpirResult = xpir_emit_module(nodes, summary.module, module_name, import_names)
+            if dumped.error != "" {
+                eprint(f"xpcompiler: --layout-report does not support {dumped.error} yet\n")
+                return 1
+            }
+            print(report_layout_merged(nodes, summary.module, dumped))
         } else {
             shadow lib_paths: Vec<str> = spawn Vec<str> {}
             shadow lpi: int = 0
             while lpi < linked_names.len() {
-                lib_paths.push(driver_library_module_path(linked_names.get(lpi)))
+                lib_paths.push(driver_library_report_path(linked_names.get(lpi)))
                 lpi += 1
             }
             print(report_unsafe(source, path, lib_paths, lib_sources))
@@ -503,7 +581,9 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         shadow module_name: str = path
         atom slash: int = str_find_last(path, "/")
         if slash >= 0 { module_name = path.slice(slash + 1, path.len()) }
-        atom dumped: XpirResult = xpir_emit_module(nodes, summary.module, module_name)
+        shadow import_names: Vec<str> = spawn Vec<str> {}
+        driver_import_names(source, linked_names, import_names)
+        atom dumped: XpirResult = xpir_emit_module(nodes, summary.module, module_name, import_names)
         if dumped.error != "" {
             eprint(f"xpcompiler: --emit=ir does not support {dumped.error} yet\n")
             return 1
