@@ -19,7 +19,7 @@ hir_typeck, borrowck (ownership),
 lint, mir, mir_build, mir_dataflow, const_eval, query_system
 (dep graph, query cache), incremental, monomorphize (demand-driven generic
 specialization), codegen_xil, codegen_llvm (LLVM IR text),
-codegen_lysogen (x86_64 ELF/XCU object), linker (XCU/ELF
+codegen_lysogen (x86_64/AArch64 ELF/XCU object), linker (XCU/ELF
 objects and archives to an ELF executable, no system
 linker), metadata, target, abi,
 session, interface, driver. Each maps to its rustc analogue;
@@ -130,6 +130,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/bytes.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/literal.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/arm64.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/x86.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/elf.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/xcu.xh \
@@ -286,7 +287,7 @@ binaries whose output, stderr and exit code match stage 0
 exactly. xpcompiler is self-hosting: stage 1 compiles
 this same source to a stage-2 binary with byte-identical
 generated C++. The LLVM (`--backend=llvm`) and Lysogen
-(`--backend=lysogen`, own x86_64 ELF emitter) backends
+(`--backend=lysogen`, own x86_64/AArch64 machine-code emitter) backends
 cover the scalar/char/str subset plus forge/enum values
 with probe/diverge, Vec/Map/Set containers (full method
 sets, indexing, for-in, copy semantics, stage-0 panic
@@ -303,7 +304,7 @@ objects over the xprt numeric runtime, with stage 0's
 semantics and panic contract),
 gated byte-identical against stage 0; `--target=`
 follows stage 0 per backend (LLVM stamps the triple
-for clang, Lysogen accepts x86_64 triples). The Lysogen
+for clang, Lysogen accepts x86_64 and AArch64 triples). The Lysogen
 backend also emits stage-0-format XCU objects
 (`--emit=xcu`, readable by both linkers) and the own
 linker (`xpcompiler_linker`) links XCU/ELF/archive
@@ -312,8 +313,8 @@ and AArch64 inputs), Android, FreeBSD, NetBSD and
 OpenBSD (AArch64 inputs), with archive member pulling,
 weak/common resolution, copy/GOT/TLS relocations,
 init/fini arrays and synthesized startup code -- no
-system linker. The AArch64 machine-code emitter still
-fails loudly by name there until ported.
+system linker; AArch64 builds link the same way given a
+target-architecture xprt archive in `XPHAGE_CROSS_XPRT`.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 
