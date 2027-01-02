@@ -828,7 +828,19 @@ pulse lys_emit_wrapper(ctx: mut_ref LysCtx, main_sig: int) -> int {
 // specializations first (xpcompiler_monomorphize,
 // demand-driven from the roots), then emit the reachable
 // concrete AST. The caller's arena is left untouched.
+// Emit the module as an ELF64 relocatable object
+// (--emit=obj, interop) or as an XCU object
+// (--emit=xcu, the Lysogen linker's native input); the
+// machine code is identical, only the container differs.
 pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> LysogenResult {
+    return lysogen_emit_module_format(nodes, module, body, 0)
+}
+
+pulse lysogen_emit_xcu_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> LysogenResult {
+    return lysogen_emit_module_format(nodes, module, body, 1)
+}
+
+pulse lysogen_emit_module_format(nodes: ref Vec<Node>, module: int, body: ref MirBody, format: int) -> LysogenResult {
     shadow result: LysogenResult = spawn LysogenResult {}
     shadow mono_nodes: Vec<Node> = nodes
     atom mono: MonoResult = monomorphize_module(mono_nodes, module)
@@ -1268,7 +1280,14 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
         lys_set32(ctx.text, ctx.call_patch_off.get(i), target - (ctx.call_patch_off.get(i) + 4))
         i += 1
     }
-    result.bytes = lys_write_elf(ctx)
+    if format == 1 {
+        result.bytes = lys_write_xcu(ctx)
+        if ctx.error != "" {
+            result.error = ctx.error
+        }
+    } else {
+        result.bytes = lys_write_elf(ctx)
+    }
     return result
 }
 
