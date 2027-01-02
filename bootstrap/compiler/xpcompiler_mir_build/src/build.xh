@@ -387,5 +387,6 @@ pulse mir_build_module(nodes: ref Vec<Node>, module: int, body: mut_ref MirBody)
     body.blocks = ctx.body.blocks
     body.stmts = ctx.body.stmts
     body.locals = ctx.body.locals
+    body.local_index = ctx.body.local_index
     return body.blocks.len()
 }
