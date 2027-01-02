@@ -32,29 +32,19 @@ pulse mono_is_linked(node: Node) -> bool {
     return node.value >= 2
 }
 
-pulse mono_ref_add(refs: mut_ref Vec<str>, name: str) -> int {
+pulse mono_ref_add(refs: mut_ref Set<str>, name: str) -> int {
     if name == "" { return 0 }
-    shadow i: int = 0
-    while i < refs.len() {
-        if refs.get(i) == name { return 0 }
-        i += 1
-    }
-    refs.push(name)
+    refs.add(name)
     return 1
 }
 
-pulse mono_ref_has(refs: ref Vec<str>, name: str) -> bool {
-    shadow i: int = 0
-    while i < refs.len() {
-        if refs.get(i) == name { return true }
-        i += 1
-    }
-    return false
+pulse mono_ref_has(refs: ref Set<str>, name: str) -> bool {
+    return refs.has(name)
 }
 
 // Every identifier-shaped word in a text (type texts,
 // f-string bodies, probe patterns) is a reference.
-pulse mono_collect_words(text: str, refs: mut_ref Vec<str>) -> int {
+pulse mono_collect_words(text: str, refs: mut_ref Set<str>) -> int {
     shadow i: int = 0
     while i < text.len() {
         atom word: str = str_take_ident(text, i)
@@ -71,7 +61,7 @@ pulse mono_collect_words(text: str, refs: mut_ref Vec<str>) -> int {
 // References inside one item subtree. The item root's `c`
 // is -1 for cloned plain/generic items, so the walk stays
 // inside the item; child lists chain through `c` as usual.
-pulse mono_collect_refs(nodes: ref Vec<Node>, idx: int, refs: mut_ref Vec<str>) -> int {
+pulse mono_collect_refs(nodes: ref Vec<Node>, idx: int, refs: mut_ref Set<str>) -> int {
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
     if node.kind == ND_IDENT || node.kind == ND_FIELD {
@@ -120,7 +110,7 @@ pulse mono_method_name_of(ctx: ref MonoCtx, pulse_name: str) -> str {
 // declarations join when referenced, to a fixpoint.
 pulse mono_reachable_items(ctx: ref MonoCtx, nodes: ref Vec<Node>, plain_items: ref Vec<int>) -> Vec<int> {
     shadow flags: Vec<int> = spawn Vec<int> {}
-    shadow refs: Vec<str> = spawn Vec<str> {}
+    shadow refs: Set<str> = spawn Set<str> {}
     shadow i: int = 0
     while i < plain_items.len() {
         atom node = nodes.get(plain_items.get(i))
