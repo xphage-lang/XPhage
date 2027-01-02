@@ -1,0 +1,970 @@
+// xpcompiler_codegen_llvm/container -- Vec<T>, Map<K, V>
+// and Set<T> values for the LLVM backend, on forge.xh's
+// aggregate machinery, with the XIL backend's container
+// semantics as the reference (stage 0's contract exactly).
+//
+// Representation: a container value is a ptr to a heap
+// header %xp.container { i64 len, i64 cap, ptr data },
+// leaked like this backend's aggregates and strings (no
+// owner tracking in this subset). The data block holds
+// one i64 word per Vec/Set element and two per Map entry
+// (key, value), every value encoded into its word exactly
+// as enum.xh encodes a payload -- int as itself, bool and
+// char zero-extended, float bitcast, str/forge/enum/
+// container as ptrtoint -- so one layout serves every
+// element type and decoding is the exact inverse. Every
+// value store deep-copies the container (header, data and
+// each element), a value parameter copies in the callee
+// prologue and a ref/mut_ref parameter aliases the
+// caller's header, so copy semantics match stage 0:
+// mutating a copy never touches the original, nested
+// containers included. Recursion through a container
+// (forge Node { kids: Vec<Node> }, Json's Arr(Vec<Json>))
+// needs no complete type and validates; a by-value cycle
+// still fails loudly with the cycle named (forge.xh).
+//
+// Map and Set are insertion-ordered dense entries with
+// linear lookup, not stage 0's hash table over the same
+// dense entries: every observable matches -- keys/values/
+// to_vec snapshots in insertion order, remove-then-re-add
+// moving to the end, order-independent equality, sorted-
+// key ordering (the three-way compare stage 0 defines,
+// NaN value behaviour included), `set` returning the
+// assigned value with the value evaluated before the
+// receiver and the key, `get_or` evaluating its default
+// only when absent, receiver evaluated once -- only
+// lookup cost differs. Vec ordering is lexicographic by
+// element `<` equivalence, as stage 0's vector ordering
+// is (a NaN element neither less nor greater, so the
+// next element decides). Bounds and empty/missing-key
+// panics carry stage 0's exact messages and exit 101.
+// Indexing and for-in over a Map/Set stay stage-0 errors
+// (XP2059/XP2078, already diagnosed by the front end);
+// a float or container Map key / Set element (stage 0
+// XP2074, not yet a front-end diagnostic) fails loudly
+// by name here, as does a closure/tuple/sized element
+// type this backend does not cover yet.
+
+// ---- type shape --------------------------------------------
+
+// The container kind a type text names ("Vec"/"Map"/"Set"),
+// "" when it names none.
+pulse llvm_container_kind(ty: str) -> str {
+    atom bare: str = llvm_bare_type(ty)
+    if str_starts_with(bare, "Vec<") && str_ends_with(bare, ">") { return "Vec" }
+    if str_starts_with(bare, "Map<") && str_ends_with(bare, ">") { return "Map" }
+    if str_starts_with(bare, "Set<") && str_ends_with(bare, ">") { return "Set" }
+    return ""
+}
+
+pulse llvm_is_container(ty: str) -> bool {
+    return llvm_container_kind(ty) != ""
+}
+
+// A heap value: a forge/enum aggregate or a container.
+// Both ride as a ptr and deep-copy on every value store.
+pulse llvm_is_heap(ctx: ref LlvmCtx, ty: str) -> bool {
+    return llvm_is_aggregate(ctx, ty) || llvm_is_container(ty)
+}
+
+// Raw argument type texts of a container type (one for
+// Vec/Set, two for Map, empty when not a container or
+// malformed).
+pulse llvm_container_args(ty: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom kind: str = llvm_container_kind(ty)
+    if kind == "" { return out }
+    atom bare: str = llvm_bare_type(ty)
+    atom inner: str = bare.slice(kind.len() + 1, bare.len() - 1)
+    atom parts: Vec<str> = llvm_split_types(inner)
+    if kind == "Map" {
+        if parts.len() == 2 { return parts }
+        return out
+    }
+    if parts.len() == 1 { return parts }
+    return out
+}
+
+// The canonical spelling of a type text without validating
+// it: scalars canonicalise (i64 -> int, f64 -> float),
+// containers rebuild from canonical arguments with no
+// spaces, anything else keeps its bare text. Expression
+// typing reads types through this, so a spawn Vec<i64>
+// and a declared Vec<int> are the one type.
+pulse llvm_normalize_type(ty: str) -> str {
+    atom scalar: str = llvm_canon_type(ty)
+    if scalar != "" { return scalar }
+    atom kind: str = llvm_container_kind(ty)
+    if kind != "" {
+        atom args: Vec<str> = llvm_container_args(ty)
+        if args.len() == 1 {
+            return f"{kind}<{llvm_normalize_type(args.get(0))}>"
+        }
+        if args.len() == 2 {
+            return f"Map<{llvm_normalize_type(args.get(0))},{llvm_normalize_type(args.get(1))}>"
+        }
+        return llvm_bare_type(ty)
+    }
+    return llvm_bare_type(ty)
+}
+
+// Canonical argument types of a canonical container type.
+pulse llvm_container_elems(ty: str) -> Vec<str> {
+    return llvm_container_args(llvm_normalize_type(ty))
+}
+
+pulse llvm_container_words(ty: str) -> int {
+    if llvm_container_kind(ty) == "Map" { return 2 }
+    return 1
+}
+
+// Stage 0's XP2074 key rule over a canonical type: int,
+// bool, char, str, or a forge/enum built only from those
+// -- no float, container or closure anywhere inside. A
+// type met again on its own walk is not a key.
+pulse llvm_key_supported(ctx: mut_ref LlvmCtx, ty: str, visiting: str) -> bool {
+    if ty == "int" || ty == "bool" || ty == "char" || ty == "str" { return true }
+    if !llvm_is_aggregate(ctx, ty) { return false }
+    shadow seen: Vec<str> = spawn Vec<str> {}
+    if visiting != "" { seen = str_split(visiting, "\n") }
+    shadow i: int = 0
+    while i < seen.len() {
+        if seen.get(i) == ty { return false }
+        i += 1
+    }
+    shadow next: str = ty
+    if visiting != "" { next = f"{visiting}\n{ty}" }
+    atom decl: int = llvm_decl_index(ctx, ty)
+    atom node = ctx.module_nodes.get(ctx.decl_nodes.get(decl))
+    if ctx.decl_kinds.get(decl) == "forge" {
+        shadow field: int = node.a
+        while field >= 0 {
+            atom fnode = ctx.module_nodes.get(field)
+            atom field_ty: str = llvm_forge_field_type(ctx, ty, fnode.text)
+            if field_ty == "" || !llvm_key_supported(ctx, field_ty, next) { return false }
+            field = fnode.c
+        }
+        return true
+    }
+    shadow variant: int = node.a
+    while variant >= 0 {
+        atom payload: Vec<str> = llvm_variant_payload(ctx, ty, ctx.module_nodes.get(variant).text)
+        if ctx.error != "" { return false }
+        shadow pi: int = 0
+        while pi < payload.len() {
+            if !llvm_key_supported(ctx, payload.get(pi), next) { return false }
+            pi += 1
+        }
+        variant = ctx.module_nodes.get(variant).c
+    }
+    return true
+}
+
+// Validate a declared type text for this backend and
+// return its canonical form, "" with a loud error when
+// unsupported. `path` is the newline-joined chain of
+// aggregate declarations currently being validated and
+// `in_container` marks a type reached through a container
+// layer: an aggregate met again through a container is
+// recursion through a ptr and needs no complete type,
+// while meeting it by value is the by-value cycle
+// llvm_validate_decl names.
+pulse llvm_validate_type(ctx: mut_ref LlvmCtx, ty: str, path: str, in_container: int) -> str {
+    if ctx.error != "" { return "" }
+    atom scalar: str = llvm_canon_type(ty)
+    if scalar != "" { return scalar }
+    atom kind: str = llvm_container_kind(ty)
+    if kind != "" {
+        atom args: Vec<str> = llvm_container_args(ty)
+        if args.len() == 0 {
+            llvm_fail(ctx, f"type {ty}")
+            return ""
+        }
+        shadow canon_args: Vec<str> = spawn Vec<str> {}
+        shadow i: int = 0
+        while i < args.len() {
+            atom canon: str = llvm_validate_type(ctx, args.get(i), path, 1)
+            if canon == "" || canon == "void" {
+                if ctx.error == "" {
+                    llvm_fail(ctx, f"type {args.get(i)} (element of {ty})")
+                }
+                return ""
+            }
+            canon_args.push(canon)
+            i += 1
+        }
+        if kind == "Map" && !llvm_key_supported(ctx, canon_args.get(0), "") {
+            llvm_fail(ctx, f"Map key type {canon_args.get(0)}")
+            return ""
+        }
+        if kind == "Set" && !llvm_key_supported(ctx, canon_args.get(0), "") {
+            llvm_fail(ctx, f"Set element type {canon_args.get(0)}")
+            return ""
+        }
+        if canon_args.len() == 1 {
+            return f"{kind}<{canon_args.get(0)}>"
+        }
+        return f"Map<{canon_args.get(0)},{canon_args.get(1)}>"
+    }
+    atom bare: str = llvm_bare_type(ty)
+    if llvm_is_aggregate(ctx, bare) {
+        if in_container == 1 && path != "" {
+            atom seen: Vec<str> = str_split(path, "\n")
+            shadow i: int = 0
+            while i < seen.len() {
+                if seen.get(i) == bare { return bare }
+                i += 1
+            }
+        }
+        llvm_validate_decl(ctx, bare, path)
+        if ctx.error != "" { return "" }
+        return bare
+    }
+    return ""
+}
+
+// ---- header and element words ------------------------------
+
+pulse llvm_cont_member(ctx: mut_ref LlvmCtx, base: str, index: int) -> str {
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = getelementptr %xp.container, ptr {base}, i32 0, i32 {index}")
+    return reg
+}
+
+pulse llvm_cont_load_word(ctx: mut_ref LlvmCtx, base: str, index: int) -> str {
+    atom slot: str = llvm_cont_member(ctx, base, index)
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = load i64, ptr {slot}")
+    return reg
+}
+
+pulse llvm_cont_len(ctx: mut_ref LlvmCtx, base: str) -> str {
+    return llvm_cont_load_word(ctx, base, 0)
+}
+
+pulse llvm_cont_store_word(ctx: mut_ref LlvmCtx, base: str, index: int, value: str) -> int {
+    atom slot: str = llvm_cont_member(ctx, base, index)
+    llvm_insn(ctx, f"store i64 {value}, ptr {slot}")
+    return 0
+}
+
+// A fresh empty container: len/cap 0 and a small data
+// block, so the data ptr is never null and a zero-byte
+// memcpy on first growth is well-defined.
+pulse llvm_cont_new(ctx: mut_ref LlvmCtx) -> str {
+    atom end: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{end} = getelementptr %xp.container, ptr null, i64 1")
+    atom size: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{size} = ptrtoint ptr {end} to i64")
+    atom base: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{base} = call ptr @malloc(i64 {size})")
+    llvm_cont_store_word(ctx, base, 0, "0")
+    llvm_cont_store_word(ctx, base, 1, "0")
+    atom data: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{data} = call ptr @malloc(i64 8)")
+    atom data_slot: str = llvm_cont_member(ctx, base, 2)
+    llvm_insn(ctx, f"store ptr {data}, ptr {data_slot}")
+    return base
+}
+
+// Grow the data block until cap >= needed (a needed at or
+// under cap, a non-positive reserve included, is a no-op).
+// Capacity is not observable in the language -- there is
+// no capacity() -- so the growth policy is free: double,
+// at least 4, at least the request.
+pulse llvm_cont_ensure_cap(ctx: mut_ref LlvmCtx, ty: str, base: str, needed: str) -> int {
+    atom cap: str = llvm_cont_load_word(ctx, base, 1)
+    atom enough: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{enough} = icmp sge i64 {cap}, {needed}")
+    atom grow_label: str = llvm_new_label(ctx)
+    atom done_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {enough}, label %{done_label}, label %{grow_label}")
+    llvm_emit_label(ctx, grow_label)
+    atom doubled: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{doubled} = mul i64 {cap}, 2")
+    atom at_least: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{at_least} = icmp sgt i64 {doubled}, 4")
+    atom floor_cap: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{floor_cap} = select i1 {at_least}, i64 {doubled}, i64 4")
+    atom covers: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{covers} = icmp sge i64 {floor_cap}, {needed}")
+    atom new_cap: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{new_cap} = select i1 {covers}, i64 {floor_cap}, i64 {needed}")
+    atom words: int = llvm_container_words(ty)
+    atom byte_count: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{byte_count} = mul i64 {new_cap}, {words * 8}")
+    atom new_data: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{new_data} = call ptr @malloc(i64 {byte_count})")
+    atom len: str = llvm_cont_len(ctx, base)
+    atom live_bytes: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{live_bytes} = mul i64 {len}, {words * 8}")
+    atom old_slot: str = llvm_cont_member(ctx, base, 2)
+    atom old_data: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{old_data} = load ptr, ptr {old_slot}")
+    llvm_insn(ctx, f"call ptr @memcpy(ptr {new_data}, ptr {old_data}, i64 {live_bytes})")
+    llvm_insn(ctx, f"store ptr {new_data}, ptr {old_slot}")
+    llvm_cont_store_word(ctx, base, 1, new_cap)
+    llvm_branch(ctx, f"br label %{done_label}")
+    llvm_emit_label(ctx, done_label)
+    return 0
+}
+
+// Address of entry `index`'s word `part` (0 element/key,
+// 1 Map value) in the container at `base`.
+pulse llvm_cont_word_ptr(ctx: mut_ref LlvmCtx, ty: str, base: str, index: str, part: int) -> str {
+    atom data_slot: str = llvm_cont_member(ctx, base, 2)
+    atom data: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{data} = load ptr, ptr {data_slot}")
+    shadow offset: str = index
+    if llvm_container_words(ty) == 2 {
+        offset = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{offset} = mul i64 {index}, 2")
+    }
+    if part != 0 {
+        atom shifted: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{shifted} = add i64 {offset}, {part}")
+        offset = shifted
+    }
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = getelementptr i64, ptr {data}, i64 {offset}")
+    return reg
+}
+
+// Encode a value into its element word, deep-copying a
+// heap value so the container owns its element.
+pulse llvm_value_word(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, value: LlvmVal) -> str {
+    return llvm_payload_encode(ctx, nodes, ty, value)
+}
+
+// Decode an element word. A heap result names the
+// container's own element; value-returning paths copy it
+// from there (llvm_cont_load_elem_copy), place paths use
+// the alias directly.
+pulse llvm_word_value(ctx: mut_ref LlvmCtx, ty: str, word: str) -> LlvmVal {
+    return llvm_payload_decode(ctx, ty, word)
+}
+
+pulse llvm_cont_load_elem(ctx: mut_ref LlvmCtx, ty: str, base: str, index: str, part: int, part_ty: str) -> LlvmVal {
+    atom slot: str = llvm_cont_word_ptr(ctx, ty, base, index, part)
+    atom word: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{word} = load i64, ptr {slot}")
+    return llvm_word_value(ctx, part_ty, word)
+}
+
+// Load an element as an owned value: a heap element
+// deep-copies, so get/index/first/pop and friends return
+// the copy stage 0 returns (mutating it never reaches
+// the container).
+pulse llvm_cont_load_elem_copy(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, base: str, index: str, part: int, part_ty: str) -> LlvmVal {
+    atom value: LlvmVal = llvm_cont_load_elem(ctx, ty, base, index, part, part_ty)
+    if llvm_is_heap(ctx, part_ty) {
+        atom copied: str = llvm_copy_value(ctx, nodes, part_ty, value.reg)
+        if ctx.error != "" { return value }
+        return llvm_val(part_ty, copied)
+    }
+    return value
+}
+
+// Store an already-encoded word into an entry. Encoding
+// happens before any growth at the call site, so pushing
+// a container into itself copies before the data moves.
+pulse llvm_cont_store_word_at(ctx: mut_ref LlvmCtx, ty: str, base: str, index: str, part: int, word: str) -> int {
+    atom slot: str = llvm_cont_word_ptr(ctx, ty, base, index, part)
+    llvm_insn(ctx, f"store i64 {word}, ptr {slot}")
+    return 0
+}
+
+// Stage 0's panic contract for a container failure.
+pulse llvm_cont_panic(ctx: mut_ref LlvmCtx, message: str) -> int {
+    atom text: str = llvm_str_const(ctx, message)
+    llvm_insn(ctx, f"call void @xp_llvm_panic(ptr {text})")
+    llvm_branch(ctx, "unreachable")
+    return 0
+}
+
+// Bounds-check an index against the live length; the
+// panic message is the method's own, as stage 0 names it.
+pulse llvm_cont_check_index(ctx: mut_ref LlvmCtx, base: str, index: str, message: str) -> int {
+    atom len: str = llvm_cont_len(ctx, base)
+    atom negative: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{negative} = icmp slt i64 {index}, 0")
+    atom past: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{past} = icmp sge i64 {index}, {len}")
+    atom bad: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{bad} = or i1 {negative}, {past}")
+    atom panic_label: str = llvm_new_label(ctx)
+    atom ok_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {bad}, label %{panic_label}, label %{ok_label}")
+    llvm_emit_label(ctx, panic_label)
+    llvm_cont_panic(ctx, message)
+    llvm_emit_label(ctx, ok_label)
+    return 0
+}
+
+pulse llvm_cont_check_nonempty(ctx: mut_ref LlvmCtx, base: str, message: str) -> int {
+    atom len: str = llvm_cont_len(ctx, base)
+    atom empty: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{empty} = icmp eq i64 {len}, 0")
+    atom panic_label: str = llvm_new_label(ctx)
+    atom ok_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {empty}, label %{panic_label}, label %{ok_label}")
+    llvm_emit_label(ctx, panic_label)
+    llvm_cont_panic(ctx, message)
+    llvm_emit_label(ctx, ok_label)
+    return 0
+}
+
+// Remove entry `index`, shifting later entries down over
+// it (insertion order of the rest is preserved) and
+// decrementing the length.
+pulse llvm_cont_remove_at(ctx: mut_ref LlvmCtx, ty: str, base: str, index: str) -> int {
+    atom len: str = llvm_cont_len(ctx, base)
+    atom words: int = llvm_container_words(ty)
+    atom tail: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{tail} = sub i64 {len}, {index}")
+    atom tail_entries: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{tail_entries} = sub i64 {tail}, 1")
+    atom tail_bytes: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{tail_bytes} = mul i64 {tail_entries}, {words * 8}")
+    atom dst: str = llvm_cont_word_ptr(ctx, ty, base, index, 0)
+    atom next_index: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_index} = add i64 {index}, 1")
+    atom src: str = llvm_cont_word_ptr(ctx, ty, base, next_index, 0)
+    llvm_insn(ctx, f"call ptr @memmove(ptr {dst}, ptr {src}, i64 {tail_bytes})")
+    atom new_len: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{new_len} = sub i64 {len}, 1")
+    llvm_cont_store_word(ctx, base, 0, new_len)
+    return 0
+}
+
+// Find the entry whose word `part` equals `sought`;
+// result register holds its index or -1. Linear scan in
+// insertion order, the first match winning, exactly the
+// dense-entry lookup stage 0's hash table resolves to.
+pulse llvm_cont_find(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, base: str, part: int, part_ty: str, sought: LlvmVal) -> str {
+    atom result_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {result_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 -1, ptr {result_slot}")
+    atom i_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {i_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 0, ptr {i_slot}")
+    atom cond_label: str = llvm_new_label(ctx)
+    atom body_label: str = llvm_new_label(ctx)
+    atom end_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, cond_label)
+    atom i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{i} = load i64, ptr {i_slot}")
+    atom len: str = llvm_cont_len(ctx, base)
+    atom more: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{more} = icmp slt i64 {i}, {len}")
+    llvm_branch(ctx, f"br i1 {more}, label %{body_label}, label %{end_label}")
+    llvm_emit_label(ctx, body_label)
+    atom entry: LlvmVal = llvm_cont_load_elem(ctx, ty, base, i, part, part_ty)
+    atom eq: LlvmVal = llvm_compare_values(ctx, nodes, "==", entry, sought)
+    if ctx.error != "" { return "-1" }
+    atom hit_label: str = llvm_new_label(ctx)
+    atom miss_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {eq.reg}, label %{hit_label}, label %{miss_label}")
+    llvm_emit_label(ctx, hit_label)
+    llvm_insn(ctx, f"store i64 {i}, ptr {result_slot}")
+    llvm_branch(ctx, f"br label %{end_label}")
+    llvm_emit_label(ctx, miss_label)
+    atom next_i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_i} = add i64 {i}, 1")
+    llvm_insn(ctx, f"store i64 {next_i}, ptr {i_slot}")
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, end_label)
+    atom result: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{result} = load i64, ptr {result_slot}")
+    return result
+}
+
+// ---- copy, assign, snapshot --------------------------------
+
+// Deep-copy a container: fresh header and data, every
+// element word re-encoded from its decoded value so heap
+// elements copy recursively.
+pulse llvm_cont_copy(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, src: str) -> str {
+    atom dst: str = llvm_cont_new(ctx)
+    atom len: str = llvm_cont_len(ctx, src)
+    llvm_cont_ensure_cap(ctx, ty, dst, len)
+    atom elems: Vec<str> = llvm_container_elems(ty)
+    atom i_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {i_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 0, ptr {i_slot}")
+    atom cond_label: str = llvm_new_label(ctx)
+    atom body_label: str = llvm_new_label(ctx)
+    atom end_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, cond_label)
+    atom i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{i} = load i64, ptr {i_slot}")
+    atom more: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{more} = icmp slt i64 {i}, {len}")
+    llvm_branch(ctx, f"br i1 {more}, label %{body_label}, label %{end_label}")
+    llvm_emit_label(ctx, body_label)
+    shadow part: int = 0
+    while part < elems.len() {
+        atom value: LlvmVal = llvm_cont_load_elem(ctx, ty, src, i, part, elems.get(part))
+        atom word: str = llvm_value_word(ctx, nodes, elems.get(part), value)
+        if ctx.error != "" { return dst }
+        llvm_cont_store_word_at(ctx, ty, dst, i, part, word)
+        part += 1
+    }
+    atom next_i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_i} = add i64 {i}, 1")
+    llvm_insn(ctx, f"store i64 {next_i}, ptr {i_slot}")
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, end_label)
+    llvm_cont_store_word(ctx, dst, 0, len)
+    return dst
+}
+
+// Copy contents src -> dst in place (whole-value
+// assignment through a ref/mut_ref parameter): the dst
+// header takes over a fresh deep copy's header, so the
+// caller's container becomes the assigned value while
+// its identity (the header other aliases name) stays.
+pulse llvm_cont_assign_contents(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, dst: str, src: str) -> int {
+    atom copied: str = llvm_cont_copy(ctx, nodes, ty, src)
+    if ctx.error != "" { return 0 }
+    shadow index: int = 0
+    while index < 2 {
+        atom word: str = llvm_cont_load_word(ctx, copied, index)
+        llvm_cont_store_word(ctx, dst, index, word)
+        index += 1
+    }
+    atom src_slot: str = llvm_cont_member(ctx, copied, 2)
+    atom data: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{data} = load ptr, ptr {src_slot}")
+    atom dst_slot: str = llvm_cont_member(ctx, dst, 2)
+    llvm_insn(ctx, f"store ptr {data}, ptr {dst_slot}")
+    return 0
+}
+
+// A shallow copy (header and data words, elements shared)
+// sorted by entry key/element `<`: the ordering compare's
+// working copy. Sorting never mutates an element, so
+// sharing them is unobservable.
+pulse llvm_cont_sorted_copy(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, src: str) -> str {
+    atom dst: str = llvm_cont_new(ctx)
+    atom len: str = llvm_cont_len(ctx, src)
+    llvm_cont_ensure_cap(ctx, ty, dst, len)
+    atom words: int = llvm_container_words(ty)
+    atom byte_count: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{byte_count} = mul i64 {len}, {words * 8}")
+    atom src_slot: str = llvm_cont_member(ctx, src, 2)
+    atom src_data: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{src_data} = load ptr, ptr {src_slot}")
+    atom dst_slot: str = llvm_cont_member(ctx, dst, 2)
+    atom dst_data: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{dst_data} = load ptr, ptr {dst_slot}")
+    llvm_insn(ctx, f"call ptr @memcpy(ptr {dst_data}, ptr {src_data}, i64 {byte_count})")
+    llvm_cont_store_word(ctx, dst, 0, len)
+    // Insertion sort by the key/element word.
+    atom elems: Vec<str> = llvm_container_elems(ty)
+    atom key_ty: str = elems.get(0)
+    atom i_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {i_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 1, ptr {i_slot}")
+    atom j_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {j_slot} = alloca i64\n"
+    atom outer_cond: str = llvm_new_label(ctx)
+    atom outer_body: str = llvm_new_label(ctx)
+    atom outer_end: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{outer_cond}")
+    llvm_emit_label(ctx, outer_cond)
+    atom i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{i} = load i64, ptr {i_slot}")
+    atom more: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{more} = icmp slt i64 {i}, {len}")
+    llvm_branch(ctx, f"br i1 {more}, label %{outer_body}, label %{outer_end}")
+    llvm_emit_label(ctx, outer_body)
+    llvm_insn(ctx, f"store i64 {i}, ptr {j_slot}")
+    atom inner_cond: str = llvm_new_label(ctx)
+    atom inner_body: str = llvm_new_label(ctx)
+    atom inner_end: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{inner_cond}")
+    llvm_emit_label(ctx, inner_cond)
+    atom j: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{j} = load i64, ptr {j_slot}")
+    atom positive: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{positive} = icmp sgt i64 {j}, 0")
+    atom check_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {positive}, label %{check_label}, label %{inner_end}")
+    llvm_emit_label(ctx, check_label)
+    atom prev: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{prev} = sub i64 {j}, 1")
+    atom cur_key: LlvmVal = llvm_cont_load_elem(ctx, ty, dst, j, 0, key_ty)
+    atom prev_key: LlvmVal = llvm_cont_load_elem(ctx, ty, dst, prev, 0, key_ty)
+    atom lt: LlvmVal = llvm_compare_values(ctx, nodes, "<", cur_key, prev_key)
+    if ctx.error != "" { return dst }
+    llvm_branch(ctx, f"br i1 {lt.reg}, label %{inner_body}, label %{inner_end}")
+    llvm_emit_label(ctx, inner_body)
+    shadow part: int = 0
+    while part < words {
+        atom cur_slot: str = llvm_cont_word_ptr(ctx, ty, dst, j, part)
+        atom cur_word: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{cur_word} = load i64, ptr {cur_slot}")
+        atom prev_slot: str = llvm_cont_word_ptr(ctx, ty, dst, prev, part)
+        atom prev_word: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{prev_word} = load i64, ptr {prev_slot}")
+        llvm_insn(ctx, f"store i64 {prev_word}, ptr {cur_slot}")
+        llvm_insn(ctx, f"store i64 {cur_word}, ptr {prev_slot}")
+        part += 1
+    }
+    atom next_j: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_j} = sub i64 {j}, 1")
+    llvm_insn(ctx, f"store i64 {next_j}, ptr {j_slot}")
+    llvm_branch(ctx, f"br label %{inner_cond}")
+    llvm_emit_label(ctx, inner_end)
+    atom next_i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_i} = add i64 {i}, 1")
+    llvm_insn(ctx, f"store i64 {next_i}, ptr {i_slot}")
+    llvm_branch(ctx, f"br label %{outer_cond}")
+    llvm_emit_label(ctx, outer_end)
+    return dst
+}
+
+// A Vec snapshot of one Map part (keys/values) or of a
+// Set's elements (to_vec): fresh container, elements
+// deep-copied in insertion order.
+pulse llvm_cont_snapshot(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, base: str, part: int, part_ty: str) -> LlvmVal {
+    atom vec_ty: str = f"Vec<{part_ty}>"
+    atom dst: str = llvm_cont_new(ctx)
+    atom len: str = llvm_cont_len(ctx, base)
+    llvm_cont_ensure_cap(ctx, vec_ty, dst, len)
+    atom i_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {i_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 0, ptr {i_slot}")
+    atom cond_label: str = llvm_new_label(ctx)
+    atom body_label: str = llvm_new_label(ctx)
+    atom end_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, cond_label)
+    atom i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{i} = load i64, ptr {i_slot}")
+    atom more: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{more} = icmp slt i64 {i}, {len}")
+    llvm_branch(ctx, f"br i1 {more}, label %{body_label}, label %{end_label}")
+    llvm_emit_label(ctx, body_label)
+    atom value: LlvmVal = llvm_cont_load_elem(ctx, ty, base, i, part, part_ty)
+    atom word: str = llvm_value_word(ctx, nodes, part_ty, value)
+    if ctx.error != "" { return llvm_val(vec_ty, dst) }
+    llvm_cont_store_word_at(ctx, vec_ty, dst, i, 0, word)
+    atom next_i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_i} = add i64 {i}, 1")
+    llvm_insn(ctx, f"store i64 {next_i}, ptr {i_slot}")
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, end_label)
+    llvm_cont_store_word(ctx, dst, 0, len)
+    return llvm_val(vec_ty, dst)
+}
+
+// ---- comparison --------------------------------------------
+
+// Vec equality: same length, every element ==.
+pulse llvm_vec_eq(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, lhs: str, rhs: str) -> LlvmVal {
+    atom elem_ty: str = llvm_container_elems(ty).get(0)
+    atom result_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {result_slot} = alloca i1\n"
+    llvm_insn(ctx, f"store i1 false, ptr {result_slot}")
+    atom lhs_len: str = llvm_cont_len(ctx, lhs)
+    atom rhs_len: str = llvm_cont_len(ctx, rhs)
+    atom same_len: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{same_len} = icmp eq i64 {lhs_len}, {rhs_len}")
+    atom loop_label: str = llvm_new_label(ctx)
+    atom merge_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {same_len}, label %{loop_label}, label %{merge_label}")
+    llvm_emit_label(ctx, loop_label)
+    llvm_insn(ctx, f"store i1 true, ptr {result_slot}")
+    atom i_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {i_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 0, ptr {i_slot}")
+    atom cond_label: str = llvm_new_label(ctx)
+    atom body_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, cond_label)
+    atom i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{i} = load i64, ptr {i_slot}")
+    atom more: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{more} = icmp slt i64 {i}, {lhs_len}")
+    llvm_branch(ctx, f"br i1 {more}, label %{body_label}, label %{merge_label}")
+    llvm_emit_label(ctx, body_label)
+    atom left: LlvmVal = llvm_cont_load_elem(ctx, ty, lhs, i, 0, elem_ty)
+    atom right: LlvmVal = llvm_cont_load_elem(ctx, ty, rhs, i, 0, elem_ty)
+    atom eq: LlvmVal = llvm_compare_values(ctx, nodes, "==", left, right)
+    if ctx.error != "" { return llvm_val("bool", "false") }
+    atom next_label: str = llvm_new_label(ctx)
+    atom differ_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {eq.reg}, label %{next_label}, label %{differ_label}")
+    llvm_emit_label(ctx, differ_label)
+    llvm_insn(ctx, f"store i1 false, ptr {result_slot}")
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, next_label)
+    atom next_i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_i} = add i64 {i}, 1")
+    llvm_insn(ctx, f"store i64 {next_i}, ptr {i_slot}")
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, merge_label)
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = load i1, ptr {result_slot}")
+    return llvm_val("bool", reg)
+}
+
+// Vec <: lexicographic by element `<` -- the first
+// element pair that is not equivalent (neither < the
+// other) decides, then the shorter Vec is less. A NaN
+// element is equivalent to everything, so the next
+// element decides, as stage 0's vector ordering does.
+pulse llvm_vec_lt(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, lhs: str, rhs: str) -> LlvmVal {
+    atom elem_ty: str = llvm_container_elems(ty).get(0)
+    atom result_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {result_slot} = alloca i1\n"
+    llvm_insn(ctx, f"store i1 false, ptr {result_slot}")
+    atom lhs_len: str = llvm_cont_len(ctx, lhs)
+    atom rhs_len: str = llvm_cont_len(ctx, rhs)
+    atom i_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {i_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 0, ptr {i_slot}")
+    atom cond_label: str = llvm_new_label(ctx)
+    atom body_label: str = llvm_new_label(ctx)
+    atom tail_label: str = llvm_new_label(ctx)
+    atom merge_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, cond_label)
+    atom i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{i} = load i64, ptr {i_slot}")
+    atom in_lhs: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{in_lhs} = icmp slt i64 {i}, {lhs_len}")
+    atom in_rhs: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{in_rhs} = icmp slt i64 {i}, {rhs_len}")
+    atom both: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{both} = and i1 {in_lhs}, {in_rhs}")
+    llvm_branch(ctx, f"br i1 {both}, label %{body_label}, label %{tail_label}")
+    llvm_emit_label(ctx, body_label)
+    atom left: LlvmVal = llvm_cont_load_elem(ctx, ty, lhs, i, 0, elem_ty)
+    atom right: LlvmVal = llvm_cont_load_elem(ctx, ty, rhs, i, 0, elem_ty)
+    atom lt: LlvmVal = llvm_compare_values(ctx, nodes, "<", left, right)
+    if ctx.error != "" { return llvm_val("bool", "false") }
+    atom decide_lt: str = llvm_new_label(ctx)
+    atom check_gt: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {lt.reg}, label %{decide_lt}, label %{check_gt}")
+    llvm_emit_label(ctx, decide_lt)
+    llvm_insn(ctx, f"store i1 true, ptr {result_slot}")
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, check_gt)
+    atom gt: LlvmVal = llvm_compare_values(ctx, nodes, "<", right, left)
+    if ctx.error != "" { return llvm_val("bool", "false") }
+    atom next_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {gt.reg}, label %{merge_label}, label %{next_label}")
+    llvm_emit_label(ctx, next_label)
+    atom next_i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_i} = add i64 {i}, 1")
+    llvm_insn(ctx, f"store i64 {next_i}, ptr {i_slot}")
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, tail_label)
+    atom shorter: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{shorter} = icmp slt i64 {lhs_len}, {rhs_len}")
+    llvm_insn(ctx, f"store i1 {shorter}, ptr {result_slot}")
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, merge_label)
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = load i1, ptr {result_slot}")
+    return llvm_val("bool", reg)
+}
+
+// Map/Set equality, order-independent: same length and
+// every lhs entry found in rhs (Map: with an equal value).
+pulse llvm_mapset_eq(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, lhs: str, rhs: str) -> LlvmVal {
+    atom elems: Vec<str> = llvm_container_elems(ty)
+    atom result_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {result_slot} = alloca i1\n"
+    llvm_insn(ctx, f"store i1 false, ptr {result_slot}")
+    atom lhs_len: str = llvm_cont_len(ctx, lhs)
+    atom rhs_len: str = llvm_cont_len(ctx, rhs)
+    atom same_len: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{same_len} = icmp eq i64 {lhs_len}, {rhs_len}")
+    atom loop_label: str = llvm_new_label(ctx)
+    atom merge_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {same_len}, label %{loop_label}, label %{merge_label}")
+    llvm_emit_label(ctx, loop_label)
+    llvm_insn(ctx, f"store i1 true, ptr {result_slot}")
+    atom i_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {i_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 0, ptr {i_slot}")
+    atom cond_label: str = llvm_new_label(ctx)
+    atom body_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, cond_label)
+    atom i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{i} = load i64, ptr {i_slot}")
+    atom more: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{more} = icmp slt i64 {i}, {lhs_len}")
+    llvm_branch(ctx, f"br i1 {more}, label %{body_label}, label %{merge_label}")
+    llvm_emit_label(ctx, body_label)
+    atom key: LlvmVal = llvm_cont_load_elem(ctx, ty, lhs, i, 0, elems.get(0))
+    atom found: str = llvm_cont_find(ctx, nodes, ty, rhs, 0, elems.get(0), key)
+    if ctx.error != "" { return llvm_val("bool", "false") }
+    atom present: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{present} = icmp sge i64 {found}, 0")
+    atom check_label: str = llvm_new_label(ctx)
+    atom differ_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {present}, label %{check_label}, label %{differ_label}")
+    llvm_emit_label(ctx, check_label)
+    if elems.len() == 2 {
+        atom left_value: LlvmVal = llvm_cont_load_elem(ctx, ty, lhs, i, 1, elems.get(1))
+        atom right_value: LlvmVal = llvm_cont_load_elem(ctx, ty, rhs, found, 1, elems.get(1))
+        atom eq: LlvmVal = llvm_compare_values(ctx, nodes, "==", left_value, right_value)
+        if ctx.error != "" { return llvm_val("bool", "false") }
+        atom next_label: str = llvm_new_label(ctx)
+        llvm_branch(ctx, f"br i1 {eq.reg}, label %{next_label}, label %{differ_label}")
+        llvm_emit_label(ctx, next_label)
+    }
+    atom next_i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_i} = add i64 {i}, 1")
+    llvm_insn(ctx, f"store i64 {next_i}, ptr {i_slot}")
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, differ_label)
+    llvm_insn(ctx, f"store i1 false, ptr {result_slot}")
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, merge_label)
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = load i1, ptr {result_slot}")
+    return llvm_val("bool", reg)
+}
+
+// The Map/Set three-way compare stage 0 defines over
+// sorted entries: the first entry pair whose key (then
+// value) is not == decides by <, a value that is not ==
+// and not < (a NaN) counting as greater; then length.
+// Result register holds -1, 0 or 1.
+pulse llvm_mapset_cmp(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, lhs: str, rhs: str) -> str {
+    atom elems: Vec<str> = llvm_container_elems(ty)
+    atom sorted_lhs: str = llvm_cont_sorted_copy(ctx, nodes, ty, lhs)
+    if ctx.error != "" { return "0" }
+    atom sorted_rhs: str = llvm_cont_sorted_copy(ctx, nodes, ty, rhs)
+    if ctx.error != "" { return "0" }
+    atom result_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {result_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 0, ptr {result_slot}")
+    atom lhs_len: str = llvm_cont_len(ctx, sorted_lhs)
+    atom rhs_len: str = llvm_cont_len(ctx, sorted_rhs)
+    atom i_slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {i_slot} = alloca i64\n"
+    llvm_insn(ctx, f"store i64 0, ptr {i_slot}")
+    atom cond_label: str = llvm_new_label(ctx)
+    atom body_label: str = llvm_new_label(ctx)
+    atom tail_label: str = llvm_new_label(ctx)
+    atom merge_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, cond_label)
+    atom i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{i} = load i64, ptr {i_slot}")
+    atom in_lhs: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{in_lhs} = icmp slt i64 {i}, {lhs_len}")
+    atom in_rhs: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{in_rhs} = icmp slt i64 {i}, {rhs_len}")
+    atom both: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{both} = and i1 {in_lhs}, {in_rhs}")
+    llvm_branch(ctx, f"br i1 {both}, label %{body_label}, label %{tail_label}")
+    llvm_emit_label(ctx, body_label)
+    shadow part: int = 0
+    while part < elems.len() {
+        atom left: LlvmVal = llvm_cont_load_elem(ctx, ty, sorted_lhs, i, part, elems.get(part))
+        atom right: LlvmVal = llvm_cont_load_elem(ctx, ty, sorted_rhs, i, part, elems.get(part))
+        atom eq: LlvmVal = llvm_compare_values(ctx, nodes, "==", left, right)
+        if ctx.error != "" { return "0" }
+        atom next_part: str = llvm_new_label(ctx)
+        atom decide_label: str = llvm_new_label(ctx)
+        llvm_branch(ctx, f"br i1 {eq.reg}, label %{next_part}, label %{decide_label}")
+        llvm_emit_label(ctx, decide_label)
+        atom lt: LlvmVal = llvm_compare_values(ctx, nodes, "<", left, right)
+        if ctx.error != "" { return "0" }
+        atom sign: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{sign} = select i1 {lt.reg}, i64 -1, i64 1")
+        llvm_insn(ctx, f"store i64 {sign}, ptr {result_slot}")
+        llvm_branch(ctx, f"br label %{merge_label}")
+        llvm_emit_label(ctx, next_part)
+        part += 1
+    }
+    atom next_i: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{next_i} = add i64 {i}, 1")
+    llvm_insn(ctx, f"store i64 {next_i}, ptr {i_slot}")
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, tail_label)
+    atom shorter: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{shorter} = icmp slt i64 {lhs_len}, {rhs_len}")
+    atom longer: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{longer} = icmp sgt i64 {lhs_len}, {rhs_len}")
+    atom sign1: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{sign1} = select i1 {shorter}, i64 -1, i64 0")
+    atom sign2: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{sign2} = select i1 {longer}, i64 1, i64 {sign1}")
+    llvm_insn(ctx, f"store i64 {sign2}, ptr {result_slot}")
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, merge_label)
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = load i64, ptr {result_slot}")
+    return reg
+}
+
+// Every comparison operator on a container, with stage
+// 0's derivations: Vec over == and < (lexicographic),
+// Map/Set over == and the sorted three-way compare.
+pulse llvm_container_compare(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, ty: str, lhs: str, rhs: str) -> LlvmVal {
+    atom kind: str = llvm_container_kind(ty)
+    if op == "==" || op == "!=" {
+        shadow eq: LlvmVal = llvm_val("bool", "false")
+        if kind == "Vec" {
+            eq = llvm_vec_eq(ctx, nodes, ty, lhs, rhs)
+        } else {
+            eq = llvm_mapset_eq(ctx, nodes, ty, lhs, rhs)
+        }
+        if ctx.error != "" || op == "==" { return eq }
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = xor i1 {eq.reg}, true")
+        return llvm_val("bool", reg)
+    }
+    if kind == "Vec" {
+        if op == "<" { return llvm_vec_lt(ctx, nodes, ty, lhs, rhs) }
+        if op == ">" { return llvm_vec_lt(ctx, nodes, ty, rhs, lhs) }
+        if op == "<=" {
+            atom lt: LlvmVal = llvm_vec_lt(ctx, nodes, ty, rhs, lhs)
+            if ctx.error != "" { return lt }
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = xor i1 {lt.reg}, true")
+            return llvm_val("bool", reg)
+        }
+        atom lt: LlvmVal = llvm_vec_lt(ctx, nodes, ty, lhs, rhs)
+        if ctx.error != "" { return lt }
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = xor i1 {lt.reg}, true")
+        return llvm_val("bool", reg)
+    }
+    atom cmp: str = llvm_mapset_cmp(ctx, nodes, ty, lhs, rhs)
+    if ctx.error != "" { return llvm_val("bool", "false") }
+    shadow pred: str = "slt"
+    if op == ">" { pred = "sgt" }
+    if op == "<=" { pred = "sle" }
+    if op == ">=" { pred = "sge" }
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = icmp {pred} i64 {cmp}, 0")
+    return llvm_val("bool", reg)
+}
+
