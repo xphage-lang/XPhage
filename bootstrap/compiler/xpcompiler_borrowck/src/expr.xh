@@ -103,6 +103,28 @@ pulse bc_walk_expr(ctx: mut_ref BorrowCtx, nodes: ref Vec<Node>, idx: int, diags
         return 1
     }
     if node.kind == ND_CALL { return bc_walk_call(ctx, nodes, idx, diags) }
+    if node.kind == ND_PIPELINE {
+        // `expr |> target` is the one-argument call
+        // target(expr): the argument is a sink of the
+        // target pulse's parameter qualifier when the
+        // target is a known pulse, exactly as at a call.
+        atom target = nodes.get(node.b)
+        if target.kind == ND_IDENT {
+            shadow sig: int = -1
+            shadow i: int = 0
+            while i < ctx.sig_names.len() {
+                if ctx.sig_names.get(i) == target.text { sig = i }
+                i += 1
+            }
+            if sig >= 0 {
+                bc_sink(ctx, nodes, node.a, bc_sig_param_qual(ctx.sig_params.get(sig), 0), "parameter", diags)
+                return 1
+            }
+        }
+        bc_walk_expr(ctx, nodes, node.a, diags)
+        bc_walk_expr(ctx, nodes, node.b, diags)
+        return 1
+    }
     if node.kind == ND_CLOSURE {
         shadow saved_moved: Vec<bool> = ctx.moved
         shadow saved_places: Vec<str> = ctx.moved_places
