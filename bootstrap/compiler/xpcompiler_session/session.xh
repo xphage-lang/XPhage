@@ -29,6 +29,22 @@ forge Session {
     backend: str = ""
     target: str = ""
     message_format: str = "human"
+    // Driver-parity surface (stage 0 spellings): reports,
+    // PGO, the Lysogen link command, optimisation, FFI link
+    // forwarding and the stdlib root override.
+    report: str = ""
+    pgo_generate: str = ""
+    pgo_use: str = ""
+    no_auto_capsule: bool = false
+    optimize: bool = false
+    output_set: bool = false
+    library_path: str = ""
+    link_platform: str = ""
+    link_interp: str = ""
+    link_entry: str = ""
+    link_needed: Vec<str>
+    link_libs: Vec<str>
+    exports: Vec<str>
 }
 
 pulse session_from_args(args: ref Vec<str>) -> Session {
@@ -36,7 +52,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
     shadow i: int = 1
     while i < args.len() {
         atom arg: str = args.get(i)
-        if (arg == "fmt" || arg == "doc" || arg == "split" || arg == "repl" || arg == "lsp") && session.inputs.len() == 0 && session.command == "check" {
+        if (arg == "fmt" || arg == "doc" || arg == "split" || arg == "repl" || arg == "lsp" || arg == "link") && session.inputs.len() == 0 && session.command == "check" {
             session.command = arg
         } else { if str_starts_with(arg, "--out=") {
             session.out_dir = arg.slice(6, arg.len())
@@ -53,10 +69,14 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else { if arg == "-vV" {
             session.command = "version"
             session.verbose = true
-        } else { if arg == "--verbose" {
+        } else { if arg == "--verbose" || arg == "-v" {
             session.verbose = true
         } else { if arg == "--help" || arg == "-h" {
-            session.command = "help"
+            if session.command == "lsp" {
+                session.command = "lsp_help"
+            } else {
+                session.command = "help"
+            }
         } else { if arg == "--libs" {
             session.command = "libs"
         } else { if arg == "--explain" {
@@ -72,9 +92,11 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
             if i + 1 < args.len() {
                 i += 1
                 session.output = args.get(i)
+                session.output_set = true
             }
         } else { if str_starts_with(arg, "-o=") {
             session.output = arg.slice(3, arg.len())
+            session.output_set = true
         } else { if arg == "--dump-tokens" {
             session.dump_tokens = true
         } else { if arg == "--dump-ast" {
@@ -124,12 +146,88 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else { if str_starts_with(arg, "--target=") {
             session.target = arg.slice(9, arg.len())
         } else { if str_starts_with(arg, "--message-format=") {
-            session.message_format = arg.slice(17, arg.len())
-        } else { if arg == "--emit=xil" {
-            session.emit_xil = true
-            session.check_only = false
+            atom mf: str = arg.slice(17, arg.len())
+            if mf == "json" || mf == "human" {
+                session.message_format = mf
+            } else {
+                session.command = "option_error"
+                session.explain_code = f"--message-format expects json or human, got: {mf}"
+            }
+        } else { if arg == "--allocation-report" {
+            session.report = "allocation"
+        } else { if arg == "--unsafe-report" {
+            session.report = "unsafe"
+        } else { if arg == "--layout-report" {
+            session.report = "layout"
+        } else { if arg == "--no-auto-capsule" {
+            session.no_auto_capsule = true
+        } else { if str_starts_with(arg, "--pgo-generate=") {
+            session.pgo_generate = arg.slice(15, arg.len())
+        } else { if str_starts_with(arg, "--pgo-use=") {
+            session.pgo_use = arg.slice(10, arg.len())
+        } else { if arg == "-O" || arg == "-O3" {
+            session.optimize = true
+        } else { if str_starts_with(arg, "--library-path=") {
+            session.library_path = arg.slice(15, arg.len())
+        } else { if str_starts_with(arg, "--platform=") && session.command == "link" {
+            atom platform: str = arg.slice(11, arg.len())
+            if platform == "linux-gnu" || platform == "linux-musl" || platform == "android" || platform == "freebsd" || platform == "netbsd" || platform == "openbsd" {
+                session.link_platform = platform
+            } else {
+                session.command = "option_error"
+                session.explain_code = f"unknown --platform '{platform}' (linux-gnu, linux-musl, android, freebsd, netbsd, openbsd)"
+            }
+        } else { if str_starts_with(arg, "--interp=") && session.command == "link" {
+            session.link_interp = arg.slice(9, arg.len())
+        } else { if str_starts_with(arg, "--entry=") && session.command == "link" {
+            session.link_entry = arg.slice(8, arg.len())
+        } else { if str_starts_with(arg, "--needed=") {
+            if arg.len() > 9 {
+                if session.command == "link" {
+                    session.link_needed.push(arg.slice(9, arg.len()))
+                } else {
+                    session.link_libs.push(arg)
+                }
+            }
+        } else { if str_starts_with(arg, "--export=") {
+            atom sym: str = arg.slice(9, arg.len())
+            shadow sym_ok: bool = true
+            shadow si: int = 0
+            while si < sym.len() {
+                atom sc: int = cast(sym.byte_at(si), int)
+                if !(sc == 95 || (sc >= 97 && sc <= 122) || (sc >= 65 && sc <= 90) || (sc >= 48 && sc <= 57)) { sym_ok = false }
+                si += 1
+            }
+            if sym_ok {
+                if sym.len() > 0 { session.exports.push(sym) }
+            } else {
+                session.command = "option_error"
+                session.explain_code = f"invalid --export name: {sym}"
+            }
+        } else { if str_starts_with(arg, "-o") && arg.len() > 2 {
+            session.output = arg.slice(2, arg.len())
+            session.output_set = true
+        } else { if str_starts_with(arg, "-l") && arg.len() > 2 {
+            session.link_libs.push(arg)
+        } else { if str_starts_with(arg, "-L") && arg.len() > 2 {
+            session.link_libs.push(arg)
+        } else { if str_ends_with(arg, ".a") || str_ends_with(arg, ".so") {
+            if session.command == "link" {
+                session.inputs.push(arg)
+            } else {
+                session.link_libs.push(arg)
+            }
+        } else { if arg == "--emit=ir" {
+            session.backend = "ir"
+            session.command = "backend_unsupported"
         } else { if str_starts_with(arg, "--zone=") {
-            session.zone_mode = arg.slice(7, arg.len())
+            atom zm: str = arg.slice(7, arg.len())
+            if zm == "warn" || zm == "strict" || zm == "off" {
+                session.zone_mode = zm
+            } else {
+                session.command = "option_error"
+                session.explain_code = f"--zone expects warn, strict or off, got: {zm}"
+            }
         } else { if arg == "--no-incremental" {
             session.incremental = false
         } else { if arg == "--check" {
@@ -140,7 +238,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else {
             if session.input == "" { session.input = arg }
             session.inputs.push(arg)
-        } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
+        } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } } }
         i += 1
     }
     return session
