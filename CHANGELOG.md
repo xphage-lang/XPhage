@@ -94,6 +94,41 @@ of the release notes, not an afterthought.
   name no longer leaks into finally during checking
   (XP2001, as the main compiler). Gated byte-identical
   against the main compiler on both backends.
+- xpcompiler's LLVM and Lysogen backends now compile
+  declared-only `extern` pulses with the XIL backend's
+  semantics -- the `xprt_*` runtime signatures, libm and
+  user `extern "C"` -- including `str` crossing as a C
+  string (copied on return, since it may name a
+  runtime-owned buffer; a null return throws the main
+  compiler's construction-from-null error, caught by an
+  enclosing vortex handler or aborting with its message),
+  forge-by-value with the SysV eightbyte/MEMORY
+  classification, raw `*mut`/`*const` pointers,
+  `ref`/`mut_ref` parameters through a marshalled
+  temporary copied back after the call, bool as the C
+  `_Bool` byte, and a `pulse() -> int` parameter boxed
+  as a refcounted task closure (an empty closure crosses
+  as null, so the runtime panics by name). The build
+  driver links the xprt runtime for both backends when
+  the emitted code references it (and fails loudly when
+  it is referenced but not found), and `xprt_args_init`
+  is injected when a runtime pulse is reached. The same
+  chunk lands the sized integer types and `f32` (wrapping
+  arithmetic at width, saturating float casts, unsigned
+  division/comparison/shifts), raw-pointer dereference
+  and address-of, the `str` builtin methods
+  (`len`/`byte_at`/`char_at`/`char_len_at`/`slice` with
+  the main compiler's panic contract), and binary-safe
+  strings in both backends (a length header before the
+  bytes, so embedded NUL bytes keep their length exactly
+  as the main compiler's strings do). A plain
+  declared-only pulse (the ai/solver surface) still
+  fails loudly by name. Gated byte-identical against the
+  main compiler on both backends: examples 01-09 (10
+  still fails loudly on `decimal`), the task, ffi,
+  clock, crypt, io, os and bytes golden programs,
+  os-args, empty-task panics and the catch of a null
+  extern `str` return.
 
 - xpcompiler gained `repl` and `lsp` commands plus
   `--emit=cpp`, `--emit=ast`, `--backend=xil` and
