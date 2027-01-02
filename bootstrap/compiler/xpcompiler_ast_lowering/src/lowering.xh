@@ -35,6 +35,7 @@ pulse lower_kind(ast_kind: int) -> int {
     if ast_kind == ND_CAPSULE { return HIR_CAPSULE }
     if ast_kind == ND_UNSAFE { return HIR_UNSAFE }
     if ast_kind == ND_AMBIENT { return HIR_AMBIENT }
+    if ast_kind == ND_PIPELINE { return HIR_PIPELINE }
     return HIR_LITERAL
 }
 
