@@ -1,0 +1,859 @@
+// xpcompiler_tools/reports_alloc -- allocation report over
+// the merged program: region signature lines from the
+// summaries in reports_region.xh, own aggregate bindings
+// with escape classes (return / field-index-global store /
+// storing callee / conditional closure store / thread spawn
+// / extern crossing), and automatic capsule placements.
+// Mirrors stage 0 capsule.cpp build_allocation_report plus
+// interface_pgo.cpp auto_capsule_report.
+
+forge RepAllocEntry {
+    pulse_name: str = ""
+    name: str = ""
+    ty: str = ""
+    line: int = 0
+    cls: str = "no-escape"
+    region: str = "caller"
+}
+
+forge RepAllocState {
+    entries: Vec<RepAllocEntry> = spawn Vec<RepAllocEntry> {}
+    capsule_names: Vec<str> = spawn Vec<str> {}
+    current_pulse: str = "<top-level>"
+    suppress_note: bool = false
+}
+
+pulse rep_sorted_ints(list: ref Vec<int>) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < list.len() {
+        rep_int_add(out, list.get(i))
+        i += 1
+    }
+    i = 1
+    while i < out.len() {
+        shadow j: int = i
+        while j > 0 && out.get(j) < out.get(j - 1) {
+            atom tmp: int = out.get(j)
+            out.set(j, out.get(j - 1))
+            out.set(j - 1, tmp)
+            j -= 1
+        }
+        i += 1
+    }
+    return out
+}
+
+pulse rep_region_line(summary: RepSummary) -> str {
+    shadow vars: Vec<str> = spawn Vec<str> {}
+    if summary.method { vars.push("rself") }
+    shadow i: int = 0
+    while i < summary.param_tys.len() {
+        if !rep_is_scalar(summary.param_tys.get(i)) {
+            vars.push(f"r{i}")
+        }
+        i += 1
+    }
+    shadow line: str = f"  pulse {summary.name}:"
+    if vars.len() > 0 {
+        line = f"{line} forall"
+        i = 0
+        while i < vars.len() {
+            line = f"{line} {vars.get(i)}"
+            i += 1
+        }
+        line = f"{line}."
+    }
+    line = f"{line} ("
+    shadow first: bool = true
+    if summary.method {
+        line = f"{line}self@rself"
+        first = false
+    }
+    i = 0
+    while i < summary.param_tys.len() {
+        if !first { line = f"{line}, " }
+        first = false
+        line = f"{line}{summary.param_tys.get(i)}"
+        if !rep_is_scalar(summary.param_tys.get(i)) {
+            line = f"{line}@r{i}"
+        }
+        i += 1
+    }
+    shadow ret: str = summary.ret_ty
+    if ret == "" { ret = "void" }
+    line = f"{line}) -> {ret}"
+    if !rep_is_scalar(ret) {
+        shadow srcs: Vec<str> = spawn Vec<str> {}
+        if summary.return_caller { srcs.push("caller") }
+        atom params: Vec<int> = rep_sorted_ints(summary.return_params)
+        i = 0
+        while i < params.len() {
+            srcs.push(f"r{params.get(i)}")
+            i += 1
+        }
+        if summary.return_self { srcs.push("rself") }
+        if summary.return_global { srcs.push("global") }
+        if summary.return_unknown || srcs.len() == 0 {
+            srcs.push("unknown")
+        }
+        line = line + "@" + str_join(srcs, "+")
+    }
+    if !summary.known {
+        line = f"{line}  [region unknown: trusted boundary]"
+        return line
+    }
+    if summary.allocates { line = f"{line}  [allocates]" }
+    if summary.stores_params.len() > 0 {
+        line = f"{line}  [stores"
+        atom stores: Vec<int> = rep_sorted_ints(summary.stores_params)
+        i = 0
+        while i < stores.len() {
+            line = f"{line} r{stores.get(i)}"
+            i += 1
+        }
+        line = f"{line}]"
+    }
+    if summary.stores_self { line = f"{line}  [stores rself]" }
+    atom into_keys: Vec<int> = rep_sorted_ints(summary.into_keys)
+    i = 0
+    while i < into_keys.len() {
+        shadow targets: Vec<int> = spawn Vec<int> {}
+        shadow j: int = 0
+        while j < summary.into_keys.len() {
+            if summary.into_keys.get(j) == into_keys.get(i) {
+                rep_int_add(targets, summary.into_targets.get(j))
+            }
+            j += 1
+        }
+        atom sorted_targets: Vec<int> = rep_sorted_ints(targets)
+        j = 0
+        while j < sorted_targets.len() {
+            shadow target_name: str = f"r{sorted_targets.get(j)}"
+            if sorted_targets.get(j) == -1 { target_name = "rself" }
+            line = f"{line}  [stores r{into_keys.get(i)} into {target_name}]"
+            j += 1
+        }
+        i += 1
+    }
+    atom via_keys: Vec<int> = rep_sorted_ints(summary.via_keys)
+    i = 0
+    while i < via_keys.len() {
+        shadow pairs: Vec<str> = spawn Vec<str> {}
+        shadow j: int = 0
+        while j < summary.via_keys.len() {
+            if summary.via_keys.get(j) == via_keys.get(i) {
+                shadow pair: str = f"{summary.via_closure.get(j)}:{summary.via_pos.get(j)}"
+                if !bce_contains(pairs, pair) { pairs.push(pair) }
+            }
+            j += 1
+        }
+        shadow a: int = 1
+        while a < pairs.len() {
+            shadow b: int = a
+            while b > 0 {
+                shadow left: Vec<str> = str_split(pairs.get(b - 1), ":")
+                shadow right: Vec<str> = str_split(pairs.get(b), ":")
+                shadow left_nums: Vec<int> = spawn Vec<int> {}
+                shadow right_nums: Vec<int> = spawn Vec<int> {}
+                bce_parse_const(left.get(0), left_nums)
+                bce_parse_const(right.get(0), right_nums)
+                shadow left_pos: Vec<int> = spawn Vec<int> {}
+                shadow right_pos: Vec<int> = spawn Vec<int> {}
+                bce_parse_const(left.get(1), left_pos)
+                bce_parse_const(right.get(1), right_pos)
+                if right_nums.get(0) < left_nums.get(0) || (right_nums.get(0) == left_nums.get(0) && right_pos.get(0) < left_pos.get(0)) {
+                    atom tmp: str = pairs.get(b)
+                    pairs.set(b, pairs.get(b - 1))
+                    pairs.set(b - 1, tmp)
+                    b -= 1
+                } else {
+                    b = 0
+                }
+            }
+            a += 1
+        }
+        j = 0
+        while j < pairs.len() {
+            shadow parts: Vec<str> = str_split(pairs.get(j), ":")
+            line = f"{line}  [stores r{via_keys.get(i)} via closure r{parts.get(0)}]"
+            j += 1
+        }
+        i += 1
+    }
+    if summary.return_lambda >= 0 {
+        line = f"{line}  [returns closure]"
+    }
+    if summary.return_field_param >= 0 {
+        line = f"{line}  [returns closure field r{summary.return_field_param}.{summary.return_field_name}]"
+    }
+    if summary.return_self_field != "" {
+        line = f"{line}  [returns closure field rself.{summary.return_self_field}]"
+    }
+    if summary.calls_unknown {
+        line = f"{line}  [calls unknown region boundary]"
+    }
+    return line
+}
+
+pulse rep_alloc_strategy(cls: str) -> str {
+    if cls == "capsule" { return "arena, bulk release at capsule exit" }
+    if cls == "caller-escape" { return "ownership transfer to caller" }
+    if cls == "global-escape" { return "owned heap allocation" }
+    if cls == "thread-escape" { return "owned transfer to task" }
+    if cls == "ffi-escape" { return "FFI boundary" }
+    return "deterministic free at scope exit"
+}
+
+pulse rep_alloc_note(state: mut_ref RepAllocState, source: str, name: str, ty_in: str, offset: int) -> int {
+    shadow ty: str = rep_strip_qualifiers(xpir_norm_ty(ty_in))
+    if name == "" || ty == "" || ty == "auto" || rep_is_scalar(ty) {
+        return state.entries.len()
+    }
+    if str_starts_with(name, "__xp") { return state.entries.len() }
+    shadow cls: str = "no-escape"
+    shadow region: str = "caller"
+    if state.capsule_names.len() > 0 {
+        cls = "capsule"
+        shadow cap_name: str = state.capsule_names.get(state.capsule_names.len() - 1)
+        if cap_name == "" { cap_name = "<unnamed>" }
+        region = f"capsule:{cap_name}@{state.capsule_names.len()}"
+    }
+    atom lc = span_line_col(source, offset)
+    state.entries.push(spawn RepAllocEntry {
+        pulse_name: state.current_pulse
+        name: name
+        ty: ty
+        line: lc.line
+        cls: cls
+        region: region
+    })
+    return state.entries.len()
+}
+
+pulse rep_alloc_upgrade(state: mut_ref RepAllocState, nodes: ref Vec<Node>, expr_idx: int, cls: str) -> int {
+    atom root: str = rep_root_name(nodes, expr_idx)
+    if root == "" { return 0 }
+    shadow i: int = state.entries.len() - 1
+    while i >= 0 {
+        atom entry = state.entries.get(i)
+        if entry.name == root && entry.pulse_name == state.current_pulse {
+            if entry.cls == "no-escape" {
+                shadow updated = entry
+                updated.cls = cls
+                state.entries.set(i, updated)
+            }
+            return 0
+        }
+        i -= 1
+    }
+    return 0
+}
+
+// Escape upgrades at one call, mirroring the argument loop
+// in stage 0's check_call_region_safety. Only outside a
+// capsule: inside one these shapes are XP3009 errors, and a
+// program with errors prints no report.
+pulse rep_alloc_call_escapes(ctx: mut_ref RepCtx, nodes: ref Vec<Node>, renv: ref RepEnv, call_idx: int, state: mut_ref RepAllocState) -> int {
+    if state.capsule_names.len() > 0 { return 0 }
+    atom call = nodes.get(call_idx)
+    if call.a < 0 { return 0 }
+    atom callee = nodes.get(call.a)
+    atom sig: RepSig = rep_sig_of(ctx, nodes, renv, call_idx)
+    shadow lambda_node: int = rep_visible_lambda(ctx, nodes, renv, call.a)
+    shadow lambda_region: RepLambdaRegion = spawn RepLambdaRegion {}
+    if lambda_node >= 0 {
+        lambda_region = rep_lambda_region(ctx, nodes, lambda_node)
+    }
+    shadow callee_name: str = ""
+    if callee.kind == ND_IDENT { callee_name = callee.text }
+    atom thread_spawn: bool = callee_name == "task_spawn" || callee_name == "task_with_lock"
+    shadow is_extern: bool = false
+    if callee.kind == ND_IDENT {
+        atom found: int = rep_summary_index(ctx, callee_name)
+        if found >= 0 && ast_is_extern_pulse(nodes.get(ctx.summaries.get(found).node)) {
+            is_extern = true
+        }
+    }
+    shadow arg: int = call.b
+    shadow pi: int = 0
+    while arg >= 0 {
+        shadow pt: str = ""
+        if pi < sig.param_tys.len() { pt = sig.param_tys.get(pi) }
+        shadow ty: str = pt
+        if ty == "" { ty = rep_type_of(ctx, nodes, renv, arg) }
+        if ty != "" && ty != "auto" && !rep_is_scalar(ty) {
+            if thread_spawn {
+                rep_alloc_upgrade(state, nodes, arg, "thread-escape")
+            } else { if is_extern {
+                rep_alloc_upgrade(state, nodes, arg, "ffi-escape")
+            } else { if sig.summary >= 0 && ctx.summaries.get(sig.summary).known && rep_int_contains(ctx.summaries.get(sig.summary).stores_params, pi) {
+                rep_alloc_upgrade(state, nodes, arg, "global-escape")
+            } else { if sig.summary >= 0 && ctx.summaries.get(sig.summary).known && rep_int_contains(ctx.summaries.get(sig.summary).via_keys, pi) {
+                atom summary = ctx.summaries.get(sig.summary)
+                shadow bad: bool = false
+                shadow j: int = 0
+                while j < summary.via_keys.len() {
+                    if summary.via_keys.get(j) == pi {
+                        atom supplied_idx: int = rep_arg_at(nodes, call_idx, summary.via_closure.get(j))
+                        shadow supplied_lambda: int = -1
+                        if supplied_idx >= 0 {
+                            supplied_lambda = rep_visible_lambda(ctx, nodes, renv, supplied_idx)
+                        }
+                        if supplied_lambda < 0 {
+                            bad = true
+                        } else {
+                            shadow region: RepLambdaRegion = rep_lambda_region(ctx, nodes, supplied_lambda)
+                            if rep_int_contains(region.stores_params, summary.via_pos.get(j)) {
+                                bad = true
+                            }
+                        }
+                    }
+                    j += 1
+                }
+                if bad { rep_alloc_upgrade(state, nodes, arg, "global-escape") }
+            } else { if lambda_node >= 0 && rep_int_contains(lambda_region.stores_params, pi) {
+                rep_alloc_upgrade(state, nodes, arg, "global-escape")
+            } } } } }
+        }
+        arg = nodes.get(arg).c
+        pi += 1
+    }
+    return 0
+}
+
+// Payload types of one probe arm, substituted from the
+// subject type (stage 0's probe binding types).
+pulse rep_probe_payload_tys(ctx: mut_ref RepCtx, nodes: ref Vec<Node>, subj_ty: str, arm_idx: int, out: mut_ref Vec<str>) -> int {
+    atom arm = nodes.get(arm_idx)
+    atom dot: int = str_find(arm.text, ".")
+    if dot <= 0 { return out.len() }
+    atom enum_name: str = arm.text.slice(0, dot)
+    shadow variant_name: str = arm.text.slice(dot + 1, arm.text.len())
+    atom paren: int = str_find(variant_name, "(")
+    if paren >= 0 { variant_name = variant_name.slice(0, paren) }
+    atom enum_node: int = defs_enum(ctx.db, enum_name)
+    if enum_node >= 0 {
+        atom variant: int = defs_child(nodes, enum_node, variant_name)
+        if variant >= 0 && nodes.get(variant).aux != "" {
+            shadow raw: Vec<str> = spawn Vec<str> {}
+            tc_split_payload(nodes.get(variant).aux, raw)
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow bounds: Vec<str> = spawn Vec<str> {}
+            generics_parse(nodes.get(enum_node).generics, names, bounds)
+            shadow args: Vec<str> = spawn Vec<str> {}
+            xpir_type_args(subj_ty, args)
+            shadow i: int = 0
+            while i < raw.len() {
+                out.push(xpir_apply_subst(xpir_norm_ty(raw.get(i)), names, args))
+                i += 1
+            }
+        }
+        return out.len()
+    }
+    shadow args: Vec<str> = spawn Vec<str> {}
+    xpir_type_args(subj_ty, args)
+    if enum_name == "Option" && variant_name == "Some" && args.len() == 1 {
+        out.push(args.get(0))
+    }
+    if enum_name == "Result" && args.len() == 2 {
+        if variant_name == "Ok" { out.push(args.get(0)) }
+        if variant_name == "Err" { out.push(args.get(1)) }
+    }
+    return out.len()
+}
+
+// Walk one own pulse/method body (or top-level statement
+// sequence) collecting allocation entries in check order,
+// maintaining the summary environment so binding types and
+// visible lambdas resolve as they do in the summary walk.
+pulse rep_alloc_walk(ctx: mut_ref RepCtx, nodes: ref Vec<Node>, idx: int, renv: mut_ref RepEnv, source: str, state: mut_ref RepAllocState) -> int {
+    if idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK {
+        shadow inner: RepEnv = renv
+        shadow stmt: int = node.a
+        while stmt >= 0 {
+            rep_alloc_walk(ctx, nodes, stmt, inner, source, state)
+            stmt = nodes.get(stmt).c
+        }
+        rep_kill_assigned(nodes, idx, renv)
+        return 0
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        if node.a >= 0 {
+            rep_alloc_walk(ctx, nodes, node.a, renv, source, state)
+        }
+        if node.text != "" {
+            shadow declared: str = ""
+            if node.aux != "" { declared = xpir_norm_ty(node.aux) }
+            shadow init_ty: str = "auto"
+            if node.a >= 0 { init_ty = rep_type_of(ctx, nodes, renv, node.a) }
+            shadow ty: str = declared
+            if ty == "" { ty = init_ty }
+            // Tuple-destructure element bindings take the
+            // element type of the temp's tuple type; the temp
+            // itself is not the author's binding.
+            if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD && str_starts_with(rep_root_name(nodes, node.a), "__xpdestr") {
+                shadow elems: Vec<str> = spawn Vec<str> {}
+                atom temp_ty: str = rep_type_of(ctx, nodes, renv, nodes.get(node.a).a)
+                if str_starts_with(temp_ty, "(") && str_ends_with(temp_ty, ")") {
+                    tc_split_payload(temp_ty.slice(1, temp_ty.len() - 1), elems)
+                }
+                shadow digits: Vec<int> = spawn Vec<int> {}
+                if bce_parse_const(nodes.get(node.a).text, digits) && digits.get(0) < elems.len() {
+                    ty = elems.get(digits.get(0))
+                } else {
+                    ty = "auto"
+                }
+            }
+            // A direct top-level binding is global storage
+            // in stage 0 (declared in its collection pass),
+            // so it is never an allocation entry; nested
+            // top-level bindings are.
+            if !state.suppress_note {
+                rep_alloc_note(state, source, node.text, ty, node.lo)
+            }
+            atom dq: str = rep_qualifier(declared)
+            atom iq: str = rep_qualifier(init_ty)
+            shadow kind: int = 4
+            shadow sources: RepSources = spawn RepSources {}
+            if node.a >= 0 {
+                sources = rep_classify(ctx, nodes, renv, node.a)
+                if dq == "ref" || dq == "mut_ref" || iq == "ref" || iq == "mut_ref" {
+                    kind = 3
+                }
+            }
+            shadow lambda_node: int = -1
+            shadow field_spec: str = ""
+            if node.a >= 0 {
+                lambda_node = rep_visible_lambda(ctx, nodes, renv, node.a)
+                field_spec = rep_field_lambdas_of(ctx, nodes, renv, node.a)
+            }
+            atom bound: int = rep_env_bind(renv, node.text, kind, -1, ty, sources)
+            renv.lambdas.set(bound, lambda_node)
+            renv.field_lambdas.set(bound, field_spec)
+        }
+        return 0
+    }
+    if node.kind == ND_RETURN {
+        if node.a >= 0 {
+            rep_alloc_walk(ctx, nodes, node.a, renv, source, state)
+            if state.capsule_names.len() == 0 {
+                atom ret_ty: str = rep_type_of(ctx, nodes, renv, node.a)
+                if !rep_is_scalar(ret_ty) {
+                    rep_alloc_upgrade(state, nodes, node.a, "caller-escape")
+                }
+            }
+        }
+        return 0
+    }
+    if node.kind == ND_IF {
+        rep_alloc_walk(ctx, nodes, node.a, renv, source, state)
+        shadow branch: RepEnv = renv
+        rep_alloc_walk(ctx, nodes, node.b, branch, source, state)
+        if node.aux == "else" && node.b >= 0 && nodes.get(node.b).c >= 0 {
+            shadow else_env: RepEnv = renv
+            rep_alloc_walk(ctx, nodes, nodes.get(node.b).c, else_env, source, state)
+        }
+        rep_kill_assigned(nodes, idx, renv)
+        return 0
+    }
+    if node.kind == ND_WHILE {
+        rep_alloc_walk(ctx, nodes, node.a, renv, source, state)
+        shadow body_env: RepEnv = renv
+        rep_alloc_walk(ctx, nodes, node.b, body_env, source, state)
+        rep_kill_assigned(nodes, idx, renv)
+        return 0
+    }
+    if node.kind == ND_FOR {
+        rep_alloc_walk(ctx, nodes, node.a, renv, source, state)
+        shadow body_env: RepEnv = renv
+        if node.text != "" {
+            shadow sources: RepSources = rep_classify(ctx, nodes, renv, node.a)
+            atom iter_ty: str = rep_type_of(ctx, nodes, renv, node.a)
+            shadow elem_ty: str = "auto"
+            shadow args: Vec<str> = spawn Vec<str> {}
+            if xpir_type_args(rep_strip_qualifiers(iter_ty), args) == "Vec" && args.len() == 1 {
+                elem_ty = args.get(0)
+            }
+            rep_alloc_note(state, source, node.text, elem_ty, node.lo)
+            rep_env_bind(body_env, node.text, 3, -1, elem_ty, sources)
+        }
+        rep_alloc_walk(ctx, nodes, node.b, body_env, source, state)
+        rep_kill_assigned(nodes, idx, renv)
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        rep_alloc_walk(ctx, nodes, node.a, renv, source, state)
+        atom subj_ty: str = rep_type_of(ctx, nodes, renv, node.a)
+        atom src: RepSources = rep_classify(ctx, nodes, renv, node.a)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            shadow body_env: RepEnv = renv
+            shadow payload_tys: Vec<str> = spawn Vec<str> {}
+            rep_probe_payload_tys(ctx, nodes, subj_ty, arm, payload_tys)
+            if nodes.get(arm).aux != "" {
+                shadow names: Vec<str> = str_split(nodes.get(arm).aux, ",")
+                shadow i: int = 0
+                while i < names.len() {
+                    atom name: str = str_trim(names.get(i))
+                    if name != "" && name != "_" {
+                        shadow bind_ty: str = "auto"
+                        if i < payload_tys.len() && payload_tys.get(i) != "" {
+                            bind_ty = payload_tys.get(i)
+                        }
+                        rep_alloc_note(state, source, name, bind_ty, nodes.get(arm).lo)
+                        rep_env_bind(body_env, name, 3, -1, bind_ty, src)
+                    }
+                    i += 1
+                }
+            }
+            rep_alloc_walk(ctx, nodes, nodes.get(arm).a, body_env, source, state)
+            arm = nodes.get(arm).c
+        }
+        rep_kill_assigned(nodes, idx, renv)
+        return 0
+    }
+    if node.kind == ND_CAPSULE {
+        state.capsule_names.push(node.text)
+        rep_alloc_walk(ctx, nodes, node.a, renv, source, state)
+        shadow popped: str = state.capsule_names.pop()
+        return 0
+    }
+    if node.kind == ND_CLOSURE {
+        shadow inner: RepEnv = renv
+        shadow param: int = node.a
+        while param >= 0 {
+            atom pnode = nodes.get(param)
+            shadow pty: str = "auto"
+            if pnode.aux != "" { pty = xpir_norm_ty(pnode.aux) }
+            shadow sources: RepSources = spawn RepSources {}
+            rep_env_bind(inner, pnode.text, 0, -1, pty, sources)
+            param = pnode.c
+        }
+        rep_alloc_walk(ctx, nodes, node.b, inner, source, state)
+        return 0
+    }
+    if node.kind == ND_ASSIGN {
+        rep_alloc_walk(ctx, nodes, node.b, renv, source, state)
+        rep_alloc_walk_index_reads(ctx, nodes, node.a, renv, source, state)
+        if state.capsule_names.len() == 0 && node.a >= 0 && node.b >= 0 {
+            atom target = nodes.get(node.a)
+            shadow global_target: bool = false
+            if target.kind == ND_IDENT && rep_env_index(renv, target.text) < 0 && rep_global_index(ctx, target.text) >= 0 {
+                global_target = true
+            }
+            if target.kind == ND_FIELD || target.kind == ND_INDEX || global_target {
+                atom got: str = rep_type_of(ctx, nodes, renv, node.b)
+                if !rep_is_scalar(got) {
+                    rep_alloc_upgrade(state, nodes, node.b, "global-escape")
+                }
+            }
+        }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && (node.text == "=" || node.text == "") {
+            atom bound: int = rep_env_index(renv, nodes.get(node.a).text)
+            if bound >= 0 && renv.kinds.get(bound) >= 3 {
+                renv.sources.set(bound, rep_classify(ctx, nodes, renv, node.b))
+                renv.lambdas.set(bound, rep_visible_lambda(ctx, nodes, renv, node.b))
+                renv.field_lambdas.set(bound, rep_field_lambdas_of(ctx, nodes, renv, node.b))
+                renv.receivers.set(bound, -2)
+            }
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        rep_alloc_call_escapes(ctx, nodes, renv, idx, state)
+        if node.a >= 0 {
+            atom callee = nodes.get(node.a)
+            if callee.kind == ND_FIELD {
+                rep_alloc_walk(ctx, nodes, callee.a, renv, source, state)
+            } else { if callee.kind != ND_IDENT {
+                rep_alloc_walk(ctx, nodes, node.a, renv, source, state)
+            } }
+        }
+        shadow arg: int = node.b
+        while arg >= 0 {
+            rep_alloc_walk(ctx, nodes, arg, renv, source, state)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    if node.kind == ND_PULSE {
+        return 0
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 {
+            if node.text == "()" || node.text == "[]" {
+                rep_alloc_walk(ctx, nodes, field, renv, source, state)
+            } else {
+                rep_alloc_walk(ctx, nodes, nodes.get(field).a, renv, source, state)
+            }
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    rep_alloc_walk(ctx, nodes, node.a, renv, source, state)
+    rep_alloc_walk(ctx, nodes, node.b, renv, source, state)
+    return 0
+}
+
+pulse rep_alloc_walk_index_reads(ctx: mut_ref RepCtx, nodes: ref Vec<Node>, idx: int, renv: mut_ref RepEnv, source: str, state: mut_ref RepAllocState) -> int {
+    if idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INDEX {
+        rep_alloc_walk(ctx, nodes, node.b, renv, source, state)
+        rep_alloc_walk_index_reads(ctx, nodes, node.a, renv, source, state)
+    } else { if node.kind == ND_FIELD {
+        rep_alloc_walk_index_reads(ctx, nodes, node.a, renv, source, state)
+    } }
+    return 0
+}
+
+// Is this top-level binding file-scope global storage
+// (flux/const, or scalar/str atom/shadow with a pure
+// literal initializer)? Those are declared in stage 0's
+// collection pass and never noted as allocation bindings;
+// computed top-level bindings are implicit-main locals.
+pulse rep_top_is_global_storage(nodes: ref Vec<Node>, idx: int) -> bool {
+    atom node = nodes.get(idx)
+    if node.kind == ND_SHADOW && node.value % 2 == 1 { return true }
+    if node.kind == ND_ATOM && node.assoc == 1 { return true }
+    if node.kind != ND_ATOM && node.kind != ND_SHADOW { return false }
+    shadow ty: str = ""
+    if node.aux != "" {
+        ty = xpir_norm_ty(node.aux)
+    } else { if node.a >= 0 && nodes.get(node.a).kind == ND_SPAWN {
+        ty = nodes.get(node.a).text
+    } else { if node.a >= 0 {
+        atom init = nodes.get(node.a)
+        if init.kind == ND_STR { ty = "str" }
+        if init.kind == ND_INT { ty = "int" }
+        if init.kind == ND_FLOAT { ty = "float" }
+        if init.kind == ND_BOOL { ty = "bool" }
+        if init.kind == ND_CHAR { ty = "char" }
+        if init.kind == ND_UNARY && init.a >= 0 {
+            atom inner = nodes.get(init.a)
+            if inner.kind == ND_INT { ty = "int" }
+            if inner.kind == ND_FLOAT { ty = "float" }
+        }
+    } } }
+    atom bare: str = rep_strip_qualifiers(ty)
+    atom scalar: bool = bare == "int" || bare == "float" || bare == "bool" || bare == "str" || bare == "char" || rep_is_scalar(bare) || bare == "decimal" || bare == "bigint" || ty_is_simd_name(bare)
+    if !scalar { return false }
+    return node.a < 0 || xpir_pure_literal(nodes, node.a)
+}
+
+pulse rep_alloc_collect(ctx: mut_ref RepCtx, nodes: ref Vec<Node>, module: int, source: str, state: mut_ref RepAllocState) -> int {
+    shadow has_main: bool = false
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.value < 2 && node.kind == ND_PULSE && node.text == "main" && node.b >= 0 {
+            has_main = true
+        }
+        item = node.c
+    }
+    shadow top_env: RepEnv = spawn RepEnv {}
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.value < 2 {
+            if node.kind == ND_PULSE && node.b >= 0 {
+                shadow renv: RepEnv = spawn RepEnv {}
+                shadow param: int = node.a
+                shadow pi: int = 0
+                while param >= 0 {
+                    atom pnode = nodes.get(param)
+                    if pnode.text != "self" && pnode.text != "" {
+                        shadow pty: str = "auto"
+                        if pnode.aux != "" { pty = xpir_norm_ty(pnode.aux) }
+                        shadow sources: RepSources = spawn RepSources {}
+                        atom bound: int = rep_env_bind(renv, pnode.text, 0, pi, pty, sources)
+                        renv.receivers.set(bound, pi)
+                        pi += 1
+                    }
+                    param = pnode.c
+                }
+                state.current_pulse = node.text
+                rep_alloc_walk(ctx, nodes, node.b, renv, source, state)
+                state.current_pulse = "<top-level>"
+            } else { if node.kind == ND_IMPL {
+                shadow target_args: Vec<str> = spawn Vec<str> {}
+                atom target_head: str = xpir_type_args(node.aux, target_args)
+                shadow child: int = node.a
+                while child >= 0 {
+                    atom method = nodes.get(child)
+                    if method.kind == ND_PULSE && method.b >= 0 {
+                        atom assoc: bool = trait_method_is_assoc(nodes, child)
+                        shadow renv: RepEnv = spawn RepEnv {}
+                        if !assoc {
+                            shadow sources: RepSources = spawn RepSources {}
+                            atom bound: int = rep_env_bind(renv, "self", 1, -1, node.aux, sources)
+                            renv.receivers.set(bound, -1)
+                        }
+                        shadow param: int = method.a
+                        shadow pi: int = 0
+                        while param >= 0 {
+                            atom pnode = nodes.get(param)
+                            if pnode.text != "self" && pnode.text != "" {
+                                shadow pty: str = "auto"
+                                if pnode.aux != "" { pty = xpir_norm_ty(pnode.aux) }
+                                shadow sources: RepSources = spawn RepSources {}
+                                atom bound: int = rep_env_bind(renv, pnode.text, 0, pi, pty, sources)
+                                renv.receivers.set(bound, pi)
+                                pi += 1
+                            }
+                            param = pnode.c
+                        }
+                        state.current_pulse = f"{target_head}::{method.text}"
+                        rep_alloc_walk(ctx, nodes, method.b, renv, source, state)
+                        state.current_pulse = "<top-level>"
+                    }
+                    child = method.c
+                }
+                if node.text != "" {
+                    shadow nexus_args: Vec<str> = spawn Vec<str> {}
+                    atom nexus_head: str = xpir_type_args(node.text, nexus_args)
+                    atom nexus_node: int = defs_nexus(ctx.db, nexus_head)
+                    if nexus_node >= 0 {
+                        shadow member: int = nodes.get(nexus_node).a
+                        while member >= 0 {
+                            atom member_node = nodes.get(member)
+                            if member_node.kind == ND_PULSE && member_node.b >= 0 && defs_child(nodes, item, member_node.text) < 0 {
+                                atom assoc: bool = trait_method_is_assoc(nodes, member)
+                                shadow renv: RepEnv = spawn RepEnv {}
+                                if !assoc {
+                                    shadow sources: RepSources = spawn RepSources {}
+                                    atom bound: int = rep_env_bind(renv, "self", 1, -1, node.aux, sources)
+                                    renv.receivers.set(bound, -1)
+                                }
+                                shadow param: int = member_node.a
+                                shadow pi: int = 0
+                                while param >= 0 {
+                                    atom pnode = nodes.get(param)
+                                    if pnode.text != "self" && pnode.text != "" {
+                                        shadow pty: str = "auto"
+                                        if pnode.aux != "" { pty = xpir_norm_ty(pnode.aux) }
+                                        shadow sources: RepSources = spawn RepSources {}
+                                        atom bound: int = rep_env_bind(renv, pnode.text, 0, pi, pty, sources)
+                                        renv.receivers.set(bound, pi)
+                                        pi += 1
+                                    }
+                                    param = pnode.c
+                                }
+                                state.current_pulse = member_node.text
+                                rep_alloc_walk(ctx, nodes, member_node.b, renv, source, state)
+                                state.current_pulse = "<top-level>"
+                            }
+                            member = member_node.c
+                        }
+                    }
+                }
+            } else { if !has_main && node.kind != ND_FORGE && node.kind != ND_ENUM && node.kind != ND_NEXUS && node.kind != ND_USE && node.kind != ND_REALM {
+                if (node.kind == ND_ATOM || node.kind == ND_SHADOW) && rep_top_is_global_storage(nodes, item) {
+                    shadow sources: RepSources = spawn RepSources {}
+                    shadow gty: str = "auto"
+                    atom gi: int = rep_global_index(ctx, node.text)
+                    if gi >= 0 { gty = ctx.global_tys.get(gi) }
+                    rep_env_bind(top_env, node.text, 2, -1, gty, sources)
+                } else {
+                    state.current_pulse = "<top-level>"
+                    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+                        state.suppress_note = true
+                        rep_alloc_walk(ctx, nodes, item, top_env, source, state)
+                        state.suppress_note = false
+                    } else {
+                        rep_alloc_walk(ctx, nodes, item, top_env, source, state)
+                    }
+                }
+            } } }
+        }
+        item = node.c
+    }
+    return state.entries.len()
+}
+
+pulse report_allocation_merged(nodes: mut_ref Vec<Node>, module: int, source: str) -> str {
+    shadow ctx: RepCtx = rep_collect_ctx(nodes, module)
+    shadow out: str = "XPhage allocation report\n"
+    shadow group: int = 0
+    while group < 2 {
+        shadow order: Vec<int> = spawn Vec<int> {}
+        shadow i: int = 0
+        while i < ctx.summaries.len() {
+            atom summary = ctx.summaries.get(i)
+            atom is_method_group: bool = summary.method || summary.assoc
+            if summary.is_own && is_method_group == (group == 1) {
+                shadow at: int = order.len()
+                shadow j: int = 0
+                while j < order.len() {
+                    if summary.name < ctx.summaries.get(order.get(j)).name {
+                        at = j
+                        j = order.len()
+                    } else {
+                        j += 1
+                    }
+                }
+                order.push(i)
+                shadow m: int = order.len() - 1
+                while m > at {
+                    order.set(m, order.get(m - 1))
+                    m -= 1
+                }
+                order.set(at, i)
+            }
+            i += 1
+        }
+        i = 0
+        while i < order.len() {
+            out = f"{out}{rep_region_line(ctx.summaries.get(order.get(i)))}\n"
+            i += 1
+        }
+        group += 1
+    }
+    shadow state: RepAllocState = spawn RepAllocState {}
+    rep_alloc_collect(ctx, nodes, module, source, state)
+    if state.entries.len() == 0 {
+        out = f"{out}  no aggregate bindings\n"
+    } else {
+        shadow classes: Vec<str> = spawn Vec<str> {}
+        classes.push("no-escape")
+        classes.push("capsule")
+        classes.push("caller-escape")
+        classes.push("global-escape")
+        classes.push("thread-escape")
+        classes.push("ffi-escape")
+        shadow counts: Vec<int> = spawn Vec<int> {}
+        shadow ci: int = 0
+        while ci < classes.len() {
+            counts.push(0)
+            ci += 1
+        }
+        shadow i: int = 0
+        while i < state.entries.len() {
+            atom entry = state.entries.get(i)
+            ci = 0
+            while ci < classes.len() {
+                if classes.get(ci) == entry.cls {
+                    counts.set(ci, counts.get(ci) + 1)
+                }
+                ci += 1
+            }
+            out = f"{out}  {entry.pulse_name}  {entry.name}: {entry.ty}  line {entry.line}  {entry.cls}  -> {rep_alloc_strategy(entry.cls)}  region={entry.region}  site=a{i}\n"
+            i += 1
+        }
+        shadow summary_line: str = "  summary:"
+        ci = 0
+        while ci < classes.len() {
+            if counts.get(ci) > 0 {
+                summary_line = f"{summary_line} {classes.get(ci)}={counts.get(ci)}"
+            }
+            ci += 1
+        }
+        out = f"{out}{summary_line}\n"
+    }
+    out = f"{out}{rep_auto_capsule_report(ctx, nodes, module, source)}"
+    return out
+}
