@@ -120,7 +120,7 @@ ifneq ($(findstring MINGW,$(UNAME_S)),)
   LDLIBS += -lws2_32
 endif
 
-OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/xprt/xprt.o
+OBJS := $(patsubst %.cpp,$(BUILD)/%.o,$(SRCS)) $(BUILD)/xprt/xprt.o $(BUILD)/xprt/xprt_numeric.o
 BIN  := $(BUILD)/xphage
 
 .PHONY: all xprt xprt-wasm check check-xprt check-native check-aarch64 check-formal check-fuzz test clean install
@@ -146,6 +146,7 @@ install: $(BIN) xprt
 	install -d $(DESTDIR)$(PREFIX)/xprt
 	install -m 0644 xprt/libxprt.a $(DESTDIR)$(PREFIX)/xprt/libxprt.a
 	install -m 0644 xprt/xprt.h $(DESTDIR)$(PREFIX)/xprt/xprt.h
+	install -m 0644 xprt/xprt_numeric.h $(DESTDIR)$(PREFIX)/xprt/xprt_numeric.h
 	install -d $(DESTDIR)$(PREFIX)/include
 	cp -R include/. $(DESTDIR)$(PREFIX)/include/
 	install -m 0644 LICENSE README.md VERSION $(DESTDIR)$(PREFIX)/
@@ -158,7 +159,11 @@ $(BUILD)/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INCS) -c $< -o $@
 
-$(BUILD)/xprt/xprt.o: xprt/xprt.c
+$(BUILD)/xprt/xprt.o: xprt/xprt.c xprt/xprt_numeric.h
+	@mkdir -p $(dir $@)
+	$(CC) -O2 -MMD -MP -Ixprt -c $< -o $@
+
+$(BUILD)/xprt/xprt_numeric.o: xprt/xprt_numeric.c xprt/xprt_numeric.h
 	@mkdir -p $(dir $@)
 	$(CC) -O2 -MMD -MP -Ixprt -c $< -o $@
 
@@ -176,28 +181,31 @@ xprt-wasm: xprt/libxprt-wasm32.a
 # this fails loudly in the SDK clang today; the target exists
 # so the archive builds unchanged the day upstream lands one.
 xprt-wasm64: xprt/libxprt-wasm64.a
-xprt/libxprt-wasm64.a: xprt/xprt.c xprt/xprt.h
+xprt/libxprt-wasm64.a: xprt/xprt.c xprt/xprt_numeric.c xprt/xprt.h xprt/xprt_numeric.h
 	@if [ -z "$(WASI_SDK)" ]; then echo "make xprt-wasm64 needs WASI_SDK=<wasi-sdk install dir>"; exit 1; fi
 	@mkdir -p build/xprt-wasm64
 	$(WASI_SDK)/bin/clang --target=wasm64-wasi -O2 \
 	    -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_SIGNAL \
 	    -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_PTHREAD \
 	    -Ixprt -c xprt/xprt.c -o build/xprt-wasm64/xprt.o
-	$(WASI_SDK)/bin/llvm-ar rcs $@ build/xprt-wasm64/xprt.o
-xprt/libxprt-wasm32.a: xprt/xprt.c xprt/xprt.h
+	$(WASI_SDK)/bin/clang --target=wasm64-wasi -O2 -Ixprt -c xprt/xprt_numeric.c -o build/xprt-wasm64/xprt_numeric.o
+	$(WASI_SDK)/bin/llvm-ar rcs $@ build/xprt-wasm64/xprt.o build/xprt-wasm64/xprt_numeric.o
+xprt/libxprt-wasm32.a: xprt/xprt.c xprt/xprt_numeric.c xprt/xprt.h xprt/xprt_numeric.h
 	@if [ -z "$(WASI_SDK)" ]; then echo "make xprt-wasm needs WASI_SDK=<wasi-sdk install dir>"; exit 1; fi
 	@mkdir -p build/xprt-wasm
 	$(WASI_SDK)/bin/clang --target=wasm32-wasi -O2 \
 	    -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_SIGNAL \
 	    -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_PTHREAD \
 	    -Ixprt -c xprt/xprt.c -o build/xprt-wasm/xprt.o
-	$(WASI_SDK)/bin/llvm-ar rcs $@ build/xprt-wasm/xprt.o
+	$(WASI_SDK)/bin/clang --target=wasm32-wasi -O2 -Ixprt -c xprt/xprt_numeric.c -o build/xprt-wasm/xprt_numeric.o
+	$(WASI_SDK)/bin/llvm-ar rcs $@ build/xprt-wasm/xprt.o build/xprt-wasm/xprt_numeric.o
 
 xprt: xprt/libxprt.a
-xprt/libxprt.a: xprt/xprt.c xprt/xprt.h
+xprt/libxprt.a: xprt/xprt.c xprt/xprt_numeric.c xprt/xprt.h xprt/xprt_numeric.h
 	@mkdir -p build
 	$(CC) -O2 -Ixprt -c xprt/xprt.c -o build/xprt_lib.o
-	ar rcs $@ build/xprt_lib.o
+	$(CC) -O2 -Ixprt -c xprt/xprt_numeric.c -o build/xprt_numeric_lib.o
+	ar rcs $@ build/xprt_lib.o build/xprt_numeric_lib.o
 
 check: $(BIN) xprt
 	XPHAGE=$(abspath $(BIN)) bash tests/golden/run_golden.sh --backend=$(BACKEND)
