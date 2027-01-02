@@ -205,11 +205,11 @@ pulse tc_check_int_literal_range(node: ref Node, ty: str, negated: bool, diags: 
     shadow shown: str = value
     if negated && value != "0" { shown = f"-{value}" }
     if negated && (ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" || ty == "byte") && value != "0" {
-        diag_emit(diags, "XP2051", f"literal `{shown}` is out of range for type `{ty}`", node.lo, node.hi)
+        diag_emit_help(diags, "XP2051", f"literal `{shown}` is out of range for type `{ty}`", node.lo, node.hi, 1, "")
         return 1
     }
     if tc_decimal_cmp(value, limit) > 0 {
-        diag_emit(diags, "XP2051", f"literal `{shown}` is out of range for type `{ty}`", node.lo, node.hi)
+        diag_emit_help(diags, "XP2051", f"literal `{shown}` is out of range for type `{ty}`", node.lo, node.hi, 1, "")
         return 1
     }
     return 0
@@ -242,7 +242,7 @@ pulse tc_float_literal(ctx: mut_ref TypeCtx, node: ref Node, diags: mut_ref Vec<
         return infer_con(ctx.infer, suffix)
     }
     if ty_is_int_family(suffix) || suffix == "bigint" || ty_is_simd_name(suffix) {
-        diag_emit(diags, "XP2054", f"a float literal cannot have the integer suffix `{suffix}`", node.lo, node.hi)
+        diag_emit_help(diags, "XP2054", f"a float literal cannot have the integer suffix `{suffix}`", node.lo, node.hi, 1, "")
         return infer_con(ctx.infer, suffix)
     }
     return infer_new_var(ctx.infer, VAR_FLOAT_LIT)
@@ -298,7 +298,7 @@ pulse tc_construct_extended(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx
     if !ty_is_extended_name(name) { return -1 }
     if name == "decimal" || name == "bigint" {
         if arg_nodes.len() != 1 {
-            diag_emit(diags, "XP2058", f"`{name}` construction takes 1 argument, found {arg_nodes.len()}", callee.lo, callee.hi)
+            diag_emit_help(diags, "XP2058", f"`{name}` construction takes 1 argument, found {arg_nodes.len()}", callee.lo, callee.hi, 1, "")
             tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
             return infer_con(ctx.infer, name)
         }
@@ -312,13 +312,15 @@ pulse tc_construct_extended(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, call_idx
             ok = true
         }
         if !ok {
-            diag_emit(diags, "XP2050", f"mismatched types in `{name}` construction: found `{infer_render(ctx.infer, arg_ty)}`", nodes.get(arg_nodes.get(0)).lo, nodes.get(arg_nodes.get(0)).hi)
+            shadow construct_help: str = "construct from str or int"
+            if name == "decimal" { construct_help = "construct from str, int, float or bigint" }
+            diag_emit_help(diags, "XP2050", f"mismatched types in `{name}` construction: found `{infer_render(ctx.infer, arg_ty)}`", nodes.get(arg_nodes.get(0)).lo, nodes.get(arg_nodes.get(0)).hi, 1, construct_help)
         }
         return infer_con(ctx.infer, name)
     }
     atom lanes: int = ty_simd_lanes(name)
     if arg_nodes.len() != 1 && arg_nodes.len() != lanes {
-        diag_emit(diags, "XP2058", f"`{name}` construction takes 1 (splat) or {lanes} lane arguments, found {arg_nodes.len()}", callee.lo, callee.hi)
+        diag_emit_help(diags, "XP2058", f"`{name}` construction takes 1 (splat) or {lanes} lane arguments, found {arg_nodes.len()}", callee.lo, callee.hi, 1, "")
         tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
         return infer_con(ctx.infer, name)
     }
