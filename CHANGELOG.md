@@ -30,8 +30,7 @@ of the release notes, not an afterthought.
   (LLVM IR text, compiled with clang) and `--emit=obj` /
   `build --backend=lysogen` (own x86_64 machine-code
   emitter writing ELF64 objects directly, linked with the
-  system cc). Unsupported constructs fail loudly by name;
-  AArch64 machine-code emission is still to come.
+  system cc). Unsupported constructs fail loudly by name.
 - xpcompiler's LLVM and Lysogen backends now compile
   forge and enum values with probe/diverge -- spawn with
   named fields and defaults, field access/assignment,
@@ -921,9 +920,9 @@ of the release notes, not an afterthought.
   ignore it, Lysogen accepts x86_64 and rejects other
   triples with the main compiler's errors, LLVM stamps
   the triple and passes it to clang, so an aarch64
-  module assembles to an AArch64 object; AArch64
-  Lysogen and 32-bit LLVM targets fail loudly by name
-  instead of emitting the wrong architecture), the
+  module assembles to an AArch64 object; 32-bit LLVM
+  targets fail loudly by name instead of emitting the
+  wrong architecture), the
   `link` subcommand links objects/archives with the own
   Lysogen linker (below), `--allocation-report`, `--unsafe-report`
   and `--layout-report` print the main compiler's
@@ -957,11 +956,26 @@ of the release notes, not an afterthought.
   executable as the main compiler does; `--emit=obj` and
   `--emit=xcu` append the extension to `-o` exactly as
   the main compiler does. Corrupt XCU fails with a named
-  error. The AArch64 machine-code emitter is still to
-  come and fails loudly by name. The standard library
+  error. The standard library
   gained `str_from_bytes` (exact-bytes construction by
   pairwise merging), and `io_read` of a multi-megabyte
   binary file no longer takes minutes.
+
+- xpcompiler's Lysogen backend now emits AArch64 machine
+  code: `--backend=lysogen --target=aarch64-...` and
+  `--emit=obj`/`--emit=xcu` with an AArch64 triple write
+  EM_AARCH64 ELF and AArch64 XCU objects with the same
+  construct coverage as x86_64 (scalar, forge/enum/probe,
+  Vec/Map/Set, closures, `?`, vortex/catch/finally,
+  extern including AAPCS64 HFA and by-reference
+  composites, decimal/bigint/SIMD), and builds link with
+  the own linker for Linux glibc/musl, Android and the
+  BSDs given a target-architecture xprt archive
+  (`XPHAGE_CROSS_XPRT`). Gated by running the native
+  case list and examples 01-10 under qemu-aarch64
+  byte-identical against the x86_64 build (target
+  OpenSSL/display libraries aside); an HFA extern
+  argument past v7 fails loudly by name.
 
 ### Changed
 
