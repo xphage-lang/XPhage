@@ -46,6 +46,17 @@ atom ND_USE: int = 35
 // told apart from catch when there is no catch).
 atom ND_VORTEX: int = 36
 atom ND_FINALLY: int = 37
+// capsule [name] { body }: text is the optional region
+// name, `a` is the body block. Aggregates allocated
+// inside are released in bulk at block exit; XP3009
+// rejects one escaping the capsule.
+atom ND_CAPSULE: int = 38
+// unsafe { body }: `a` is the body block, transparent
+// to code generation, a deliberate trust boundary.
+atom ND_UNSAFE: int = 39
+// Ambient authority expression: text is the keyword
+// (bypass/proc/env/glob/ether), `a` the operand.
+atom ND_AMBIENT: int = 40
 
 forge Node {
     kind: int = 0
@@ -145,6 +156,9 @@ pulse ast_kind_name(kind: int) -> str {
     if kind == 35 { return "use" }
     if kind == 36 { return "vortex" }
     if kind == 37 { return "finally" }
+    if kind == 38 { return "capsule" }
+    if kind == 39 { return "unsafe" }
+    if kind == 40 { return "ambient" }
     return "node"
 }
 
