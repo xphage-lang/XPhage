@@ -188,6 +188,22 @@ pulse lys_extern_canon(ctx: mut_ref LysCtx, raw: str, pulse_name: str, is_param:
 
 // Load the leaf at `path` of the forge ptr in rax into
 // rax/xmm0.
+// AAPCS64 homogeneous floating-point aggregate: every
+// leaf the same FP type, at most four members. Such a
+// composite rides one v register per member instead of
+// the eightbyte packing System V uses.
+pulse lys_ffi_is_hfa(tys: ref Vec<str>) -> int {
+    if tys.len() == 0 || tys.len() > 4 { return 0 }
+    atom first: str = tys.get(0)
+    if first != "float" && first != "f32" { return 0 }
+    shadow i: int = 1
+    while i < tys.len() {
+        if tys.get(i) != first { return 0 }
+        i += 1
+    }
+    return 1
+}
+
 pulse lys_ffi_load_leaf(ctx: mut_ref LysCtx, ty: str, path: str, leaf_ty: str) -> int {
     shadow parts: Vec<str> = str_split(path, ".")
     shadow i: int = 0
@@ -253,25 +269,14 @@ pulse lys_ffi_store_typed(ctx: mut_ref LysCtx, base: int, offset: int, leaf_ty: 
     }
     if leaf_ty == "f32" {
         // movss [base+offset], xmm0
-        lys_e(ctx, 243)
-        lys_e(ctx, 15)
-        lys_e(ctx, 17)
-        lys_mem_operand(ctx, 0, base, offset)
+        lys_movss_store_mem(ctx, base, offset)
         return 0
     }
     if size == 1 {
         lys_store_mem_byte(ctx, base, offset)
-    } elif size == 2 {
-        // mov [base+offset], ax
-        lys_e(ctx, 102)
-        if base >= 8 { lys_e(ctx, 65) }
-        lys_e(ctx, 137)
-        lys_mem_operand(ctx, LYS_RAX, base, offset)
-    } elif size == 4 {
-        // mov [base+offset], eax
-        if base >= 8 { lys_e(ctx, 65) }
-        lys_e(ctx, 137)
-        lys_mem_operand(ctx, LYS_RAX, base, offset)
+    } elif size == 2 || size == 4 {
+        // mov [base+offset], ax/eax
+        lys_store_mem_width(ctx, base, offset, size)
     } else {
         lys_store_mem(ctx, LYS_RAX, base, offset)
     }
@@ -287,10 +292,7 @@ pulse lys_ffi_load_typed(ctx: mut_ref LysCtx, base: int, offset: int, leaf_ty: s
     }
     if leaf_ty == "f32" {
         // movss xmm0, [base+offset]
-        lys_e(ctx, 243)
-        lys_e(ctx, 15)
-        lys_e(ctx, 16)
-        lys_mem_operand(ctx, 0, base, offset)
+        lys_movss_load_mem(ctx, base, offset)
         return 0
     }
     lys_load_mem(ctx, LYS_RAX, base, offset)
@@ -306,9 +308,7 @@ pulse lys_ffi_marshal(ctx: mut_ref LysCtx, ty: str, base_slot: int, buffer_disp:
         lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(base_slot))
         lys_ffi_load_leaf(ctx, ty, paths.get(i), tys.get(i))
         // lea rcx, [rbp+buffer_disp]
-        lys_e(ctx, 72)
-        lys_e(ctx, 141)
-        lys_rbp_operand(ctx, LYS_RCX, buffer_disp)
+        lys_lea_rbp(ctx, LYS_RCX, buffer_disp)
         lys_ffi_store_typed(ctx, LYS_RCX, offsets.get(i), tys.get(i))
         i += 1
     }
@@ -321,9 +321,7 @@ pulse lys_ffi_unmarshal(ctx: mut_ref LysCtx, ty: str, base_slot: int, buffer_dis
     shadow i: int = 0
     while i < offsets.len() {
         // lea rcx, [rbp+buffer_disp]
-        lys_e(ctx, 72)
-        lys_e(ctx, 141)
-        lys_rbp_operand(ctx, LYS_RCX, buffer_disp)
+        lys_lea_rbp(ctx, LYS_RCX, buffer_disp)
         lys_ffi_load_typed(ctx, LYS_RCX, offsets.get(i), tys.get(i))
         lys_ffi_store_leaf(ctx, ty, base_slot, paths.get(i), tys.get(i))
         i += 1
@@ -342,18 +340,22 @@ pulse lys_emit_task_box_helpers(ctx: mut_ref LysCtx) -> int {
     lys_begin_fn(ctx, ctx.fn_task_trampoline)
     lys_push_reg(ctx, LYS_RBP)
     lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    if ctx.arch == 1 {
+        // A fresh thread enters from C: the expression
+        // stack starts at this frame (mov x28, sp).
+        arm_w(ctx, 0x910003FC)
+    }
     lys_push_reg(ctx, LYS_RBX)
     lys_sub_rsp(ctx, 8)
     lys_load_mem(ctx, LYS_RBX, LYS_RDI, 0)
-    lys_load_mem(ctx, LYS_RAX, LYS_RBX, 0)
+    lys_load_mem(ctx, 11, LYS_RBX, 0)
     lys_load_mem(ctx, LYS_RDI, LYS_RBX, 8)
-    // call rax
-    lys_e(ctx, 255)
-    lys_modrm(ctx, 3, 2, LYS_RAX)
+    // call r11 (not rax: on AArch64 rax and rdi are x0)
+    lys_call_reg(ctx, 11)
     lys_add_rsp(ctx, 8)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_task_trampoline)
     lys_begin_fn(ctx, ctx.fn_task_box)
     lys_push_reg(ctx, LYS_RBP)
@@ -364,10 +366,7 @@ pulse lys_emit_task_box_helpers(ctx: mut_ref LysCtx) -> int {
     lys_sub_rsp(ctx, 8)
     lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
     // cmp qword [rbx], 0; je null
-    lys_e(ctx, 72)
-    lys_e(ctx, 131)
-    lys_mem_operand(ctx, 7, LYS_RBX, 0)
-    lys_e(ctx, 0)
+    lys_cmp_mem_imm8(ctx, LYS_RBX, 0, 0)
     atom null_label: int = lys_new_label(ctx)
     atom done_label: int = lys_new_label(ctx)
     lys_jcc(ctx, 4, null_label)
@@ -384,15 +383,14 @@ pulse lys_emit_task_box_helpers(ctx: mut_ref LysCtx) -> int {
     lys_mov_rr(ctx, LYS_RAX, 13)
     lys_jmp(ctx, done_label)
     lys_bind_label(ctx, null_label)
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_zero_reg(ctx, LYS_RAX)
     lys_bind_label(ctx, done_label)
     lys_add_rsp(ctx, 8)
     lys_pop_reg(ctx, 13)
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_task_box)
     return 0
 }
