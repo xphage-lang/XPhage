@@ -1,0 +1,404 @@
+// xpcompiler_codegen_lysogen/bytes -- shared context and
+// byte-buffer helpers for the Lysogen backend.
+//
+// Lysogen is XPhage's own native backend: stage 0 lowers IR
+// to an XCU relocatable object plus its own linker, with
+// ELF64 objects for interop (compiler/xphage_codegen_
+// lysogen). This xpcompiler port is the first chunk of that
+// backend written in XPhage itself: an x86_64 machine-code
+// emitter that builds an ELF64 relocatable object (.o)
+// directly as bytes -- no assembler, no LLVM, no C++
+// intermediate. The object links with the system cc and
+// libc, the same interop route stage 0's ELF output takes.
+// The XCU object format, the Lysogen linker and AArch64
+// emission are later chunks; until they land, asking for
+// them stays a loud error in the driver, never a silent
+// fallback to another backend.
+//
+// The result carries the object as a Vec<int> of byte values
+// (0-255), not a str: a str can hold NUL bytes and io_write
+// writes its full length, but building one byte by byte
+// would need a byte-to-str primitive this module does not
+// otherwise depend on, and a byte list is the honest shape
+// for machine code. The driver converts with str_from_byte
+// (library/string) and writes the object with io_write.
+//
+// Supported subset (anything else reachable from main is a
+// loud error naming the construct; unreached declarations
+// are ignored, as stage 0's Lysogen does): int (i64), float
+// (f64, SSE2), bool, str (C string pointer), void; pulses
+// with scalar/str parameters and returns under the System V
+// AMD64 ABI, recursion, explicit main() -> int and implicit
+// main, globals with constant initialisers in .data/.rodata
+// (non-constant initialisers run in an init pulse before
+// main; beside an explicit main only global initialisers
+// run from the top level); locals, assignment and compound
+// assignment, if/elif/else, while, for-range over `..`
+// (`..=` is not stage-0 syntax and fails loudly), break and
+// continue, return, beam; literals, arithmetic, comparison,
+// short-circuit logic, bitwise and shift, unary - ! ~,
+// user pulse calls, extern "C" calls (the libc surface:
+// puts/printf/fprintf/malloc/strcpy/strcat/strcmp/strlen/
+// exit and friends) through PLT relocations, str concat and
+// comparison, f-string interpolation, float arithmetic and
+// comparison. beam formats int as %lld, float as %g, bool
+// as true/false and str as-is, each with a newline, exactly
+// as stage 0 prints them. Integer division or remainder by
+// zero prints `panic: division by zero` to stderr and exits
+// 101, stage 0's contract.
+
+forge LysogenResult {
+    bytes: Vec<int>
+    error: str = ""
+}
+
+// One emission in progress. Parallel Vec columns throughout,
+// the shape the other xpcompiler modules use: signatures,
+// globals, locals, symbols, relocations and patches are all
+// index-addressed tables, never nested aggregates.
+forge LysCtx {
+    error: str = ""
+    // Section contents under construction.
+    text: Vec<int>
+    rodata: Vec<int>
+    data: Vec<int>
+    // .rela.text entries: field offset in .text, ELF
+    // relocation type, symbol name (".text" / ".rodata" /
+    // ".data" name the section symbols), addend.
+    rel_off: Vec<int>
+    rel_type: Vec<int>
+    rel_add: Vec<int>
+    rel_sym: Vec<str>
+    // .rela.data entries (str global initialisers point into
+    // .rodata through R_X86_64_64).
+    drel_off: Vec<int>
+    drel_type: Vec<int>
+    drel_add: Vec<int>
+    drel_sym: Vec<str>
+    // Branch labels: id -> .text offset (-1 unbound), and the
+    // rel32 fields waiting on each label.
+    label_off: Vec<int>
+    patch_off: Vec<int>
+    patch_label: Vec<int>
+    // Direct calls to functions in this object: rel32 field
+    // offset and function-table index, patched once every
+    // function offset is known (no relocation needed).
+    call_patch_off: Vec<int>
+    call_patch_fn: Vec<int>
+    // Function table: symbol name, .text offset (-1 until
+    // emitted), size, and whether the symbol is global
+    // (only the `main` wrapper is).
+    fn_sym: Vec<str>
+    fn_off: Vec<int>
+    fn_size: Vec<int>
+    fn_global: Vec<int>
+    // String-literal pool in .rodata, deduplicated by
+    // content: flat bytes plus each entry's start and length
+    // (the NUL terminator lives only in .rodata).
+    pool_all: Vec<int>
+    pool_start: Vec<int>
+    pool_len: Vec<int>
+    pool_off: Vec<int>
+    // Float-constant pool in .rodata, deduplicated by the
+    // exact IEEE-754 bit pattern (hi/lo 32-bit halves).
+    fpool_hi: Vec<int>
+    fpool_lo: Vec<int>
+    fpool_off: Vec<int>
+    // Pulse signatures from the concrete module: raw return
+    // and parameter type texts (newline-joined), the
+    // declaration node, extern mark, reachability from main
+    // and the function-table index once registered.
+    sig_name: Vec<str>
+    sig_ret: Vec<str>
+    sig_params: Vec<str>
+    sig_node: Vec<int>
+    sig_extern: Vec<int>
+    sig_reach: Vec<int>
+    sig_fn: Vec<int>
+    // Top-level bindings: one 8-byte .data slot each.
+    glob_name: Vec<str>
+    glob_ty: Vec<str>
+    glob_off: Vec<int>
+    glob_node: Vec<int>
+    glob_const: Vec<int>
+    // Local scope stack of the pulse being emitted (looked
+    // up from the top, truncated on block exit). Slots are
+    // assigned monotonically within a pulse and never reused
+    // across scopes; the frame size is patched into the
+    // prologue once the pulse is done.
+    loc_name: Vec<str>
+    loc_ty: Vec<str>
+    loc_slot: Vec<int>
+    next_slot: int = 0
+    // Bytes pushed by expression evaluation beyond the
+    // frame, tracked so call sites can keep rsp 16-byte
+    // aligned as the ABI requires.
+    depth: int = 0
+    frame_patch: int = -1
+    ret_label: int = -1
+    ret_ty: str = "void"
+    owner: str = ""
+    loop_break: Vec<int>
+    loop_cont: Vec<int>
+    // Runtime helpers, emitted only when reached.
+    need_strcat: int = 0
+    need_fmt_int: int = 0
+    need_fmt_float: int = 0
+    need_panic: int = 0
+    fn_strcat: int = -1
+    fn_fmt_int: int = -1
+    fn_fmt_float: int = -1
+    fn_panic: int = -1
+    fn_init: int = -1
+    fn_wrap: int = -1
+    has_main: int = 0
+}
+
+// First error wins: it names the construct that actually
+// stopped emission, later cascades never replace it.
+pulse lys_fail(ctx: mut_ref LysCtx, message: str) -> int {
+    if ctx.error == "" { ctx.error = message }
+    return 0
+}
+
+pulse lys_has_prefix(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    return text.slice(0, prefix.len()) == prefix
+}
+
+pulse lys_has_suffix(text: str, suffix: str) -> bool {
+    if text.len() < suffix.len() { return false }
+    return text.slice(text.len() - suffix.len(), text.len()) == suffix
+}
+
+pulse lys_trim(text: str) -> str {
+    shadow lo: int = 0
+    shadow hi: int = text.len()
+    while lo < hi && (cast(text.byte_at(lo), int) == 32 || cast(text.byte_at(lo), int) == 9) {
+        lo += 1
+    }
+    while hi > lo && (cast(text.byte_at(hi - 1), int) == 32 || cast(text.byte_at(hi - 1), int) == 9) {
+        hi -= 1
+    }
+    return text.slice(lo, hi)
+}
+
+// Append one byte (the low 8 bits of `value`).
+pulse lys_b8(buf: mut_ref Vec<int>, value: int) -> int {
+    buf.push(value & 255)
+    return buf.len()
+}
+
+// Append a little-endian 16/32/64-bit value. Shifting a
+// negative int is arithmetic, and lys_b8 masks each byte,
+// so two's-complement patterns come out exact.
+pulse lys_b16(buf: mut_ref Vec<int>, value: int) -> int {
+    lys_b8(buf, value)
+    lys_b8(buf, value >> 8)
+    return buf.len()
+}
+
+pulse lys_b32(buf: mut_ref Vec<int>, value: int) -> int {
+    lys_b16(buf, value)
+    lys_b16(buf, value >> 16)
+    return buf.len()
+}
+
+pulse lys_b64(buf: mut_ref Vec<int>, value: int) -> int {
+    lys_b32(buf, value)
+    lys_b32(buf, value >> 32)
+    return buf.len()
+}
+
+// Overwrite the 32-bit field at `off` (frame-size and
+// branch-displacement patching).
+pulse lys_set32(buf: mut_ref Vec<int>, off: int, value: int) -> int {
+    shadow i: int = 0
+    while i < 4 {
+        buf.set(off + i, (value >> (i * 8)) & 255)
+        i += 1
+    }
+    return off
+}
+
+// Zero-pad until the buffer length is a multiple of `align`.
+pulse lys_pad_to(buf: mut_ref Vec<int>, align: int) -> int {
+    while buf.len() % align != 0 { buf.push(0) }
+    return buf.len()
+}
+
+pulse lys_hex_value(byte: int) -> int {
+    if byte >= 48 && byte <= 57 { return byte - 48 }
+    if byte >= 97 && byte <= 102 { return byte - 87 }
+    if byte >= 65 && byte <= 70 { return byte - 55 }
+    return -1
+}
+
+// Append the UTF-8 encoding of code point `cp`.
+pulse lys_push_utf8(buf: mut_ref Vec<int>, cp: int) -> int {
+    if cp < 128 {
+        buf.push(cp)
+    } else { if cp < 2048 {
+        buf.push(192 + cp / 64)
+        buf.push(128 + cp % 64)
+    } else { if cp < 65536 {
+        buf.push(224 + cp / 4096)
+        buf.push(128 + (cp / 64) % 64)
+        buf.push(128 + cp % 64)
+    } else {
+        buf.push(240 + cp / 262144)
+        buf.push(128 + (cp / 4096) % 64)
+        buf.push(128 + (cp / 64) % 64)
+        buf.push(128 + cp % 64)
+    } } }
+    return buf.len()
+}
+
+// Decode the inside of a "..." literal (escapes resolved)
+// to raw bytes. An embedded NUL is a loud error: str values
+// in this backend are C string pointers, so a NUL would
+// silently truncate every later operation -- stage 0's
+// Lysogen rejects it the same way.
+pulse lys_unescape(ctx: mut_ref LysCtx, inner: str) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < inner.len() {
+        atom byte: int = cast(inner.byte_at(i), int)
+        if byte != 92 {
+            out.push(byte)
+            i += 1
+        } else {
+            if i + 1 >= inner.len() {
+                lys_fail(ctx, "string literal ending in a backslash")
+                return out
+            }
+            atom esc: int = cast(inner.byte_at(i + 1), int)
+            if esc == 110 { out.push(10) i += 2 }
+            else { if esc == 116 { out.push(9) i += 2 }
+            else { if esc == 114 { out.push(13) i += 2 }
+            else { if esc == 92 { out.push(92) i += 2 }
+            else { if esc == 34 { out.push(34) i += 2 }
+            else { if esc == 39 { out.push(39) i += 2 }
+            else { if esc == 48 { out.push(0) i += 2 }
+            else { if esc == 120 {
+                // \xHH, exactly two hex digits.
+                if i + 3 >= inner.len() {
+                    lys_fail(ctx, "string escape \\x without two hex digits")
+                    return out
+                }
+                atom hi: int = lys_hex_value(cast(inner.byte_at(i + 2), int))
+                atom lo: int = lys_hex_value(cast(inner.byte_at(i + 3), int))
+                if hi < 0 || lo < 0 {
+                    lys_fail(ctx, "string escape \\x without two hex digits")
+                    return out
+                }
+                out.push(hi * 16 + lo)
+                i += 4
+            } else { if esc == 117 {
+                // \u{HEX} code point, UTF-8 encoded.
+                if i + 2 >= inner.len() || cast(inner.byte_at(i + 2), int) != 123 {
+                    lys_fail(ctx, "string escape \\u without {..}")
+                    return out
+                }
+                shadow j: int = i + 3
+                shadow cp: int = 0
+                shadow digits: int = 0
+                while j < inner.len() && cast(inner.byte_at(j), int) != 125 {
+                    atom digit: int = lys_hex_value(cast(inner.byte_at(j), int))
+                    if digit < 0 {
+                        lys_fail(ctx, "string escape \\u{..} with a non-hex digit")
+                        return out
+                    }
+                    cp = cp * 16 + digit
+                    digits += 1
+                    j += 1
+                }
+                if j >= inner.len() || digits == 0 || cp > 1114111 {
+                    lys_fail(ctx, "string escape \\u{..} out of range")
+                    return out
+                }
+                lys_push_utf8(out, cp)
+                i = j + 1
+            } else {
+                lys_fail(ctx, f"string escape \\{inner.slice(i + 1, i + 2)}")
+                return out
+            } } } } } } } } }
+        }
+    }
+    shadow k: int = 0
+    while k < out.len() {
+        if out.get(k) == 0 {
+            lys_fail(ctx, "string literal containing an embedded NUL")
+            return out
+        }
+        k += 1
+    }
+    return out
+}
+
+// Intern decoded string bytes in .rodata (deduplicated) and
+// return their .rodata offset. The bytes are copied into
+// the pool table so later literals can compare by content.
+pulse lys_pool_str(ctx: mut_ref LysCtx, bytes: ref Vec<int>) -> int {
+    shadow i: int = 0
+    while i < ctx.pool_off.len() {
+        if ctx.pool_len.get(i) == bytes.len() {
+            shadow same: int = 1
+            shadow j: int = 0
+            while j < bytes.len() {
+                if ctx.pool_all.get(ctx.pool_start.get(i) + j) != bytes.get(j) {
+                    same = 0
+                    j = bytes.len()
+                } else {
+                    j += 1
+                }
+            }
+            if same == 1 { return ctx.pool_off.get(i) }
+        }
+        i += 1
+    }
+    atom off: int = ctx.rodata.len()
+    ctx.pool_start.push(ctx.pool_all.len())
+    ctx.pool_len.push(bytes.len())
+    ctx.pool_off.push(off)
+    shadow j: int = 0
+    while j < bytes.len() {
+        ctx.pool_all.push(bytes.get(j))
+        ctx.rodata.push(bytes.get(j))
+        j += 1
+    }
+    ctx.rodata.push(0)
+    return off
+}
+
+// Intern a plain ASCII string (format strings, "true", the
+// panic message) in .rodata.
+pulse lys_pool_text(ctx: mut_ref LysCtx, text: str) -> int {
+    shadow bytes: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < text.len() {
+        bytes.push(cast(text.byte_at(i), int))
+        i += 1
+    }
+    return lys_pool_str(ctx, bytes)
+}
+
+// Intern an exact float bit pattern in .rodata (8-byte
+// aligned for movsd) and return its offset.
+pulse lys_pool_float(ctx: mut_ref LysCtx, hi: int, lo: int) -> int {
+    shadow i: int = 0
+    while i < ctx.fpool_off.len() {
+        if ctx.fpool_hi.get(i) == hi && ctx.fpool_lo.get(i) == lo {
+            return ctx.fpool_off.get(i)
+        }
+        i += 1
+    }
+    lys_pad_to(ctx.rodata, 8)
+    atom off: int = ctx.rodata.len()
+    ctx.fpool_hi.push(hi)
+    ctx.fpool_lo.push(lo)
+    ctx.fpool_off.push(off)
+    lys_b32(ctx.rodata, lo)
+    lys_b32(ctx.rodata, hi)
+    return off
+}
