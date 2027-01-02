@@ -24,6 +24,9 @@ forge Session {
     fmt_check: bool = false
     out_dir: str = ""
     dry_run: bool = false
+    backend: str = ""
+    target: str = ""
+    message_format: str = "human"
 }
 
 pulse session_from_args(args: ref Vec<str>) -> Session {
@@ -31,7 +34,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
     shadow i: int = 1
     while i < args.len() {
         atom arg: str = args.get(i)
-        if (arg == "fmt" || arg == "doc" || arg == "split") && session.inputs.len() == 0 && session.command == "check" {
+        if (arg == "fmt" || arg == "doc" || arg == "split" || arg == "repl" || arg == "lsp") && session.inputs.len() == 0 && session.command == "check" {
             session.command = arg
         } else { if str_starts_with(arg, "--out=") {
             session.out_dir = arg.slice(6, arg.len())
@@ -76,6 +79,22 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
             session.dump_ast = true
         } else { if arg == "--dump-mir" {
             session.dump_mir = true
+        } else { if arg == "--emit=xil" || arg == "--emit=cpp" {
+            session.emit_xil = true
+            session.check_only = false
+        } else { if arg == "--emit=ast" {
+            session.dump_ast = true
+        } else { if arg == "--backend=xil" {
+            session.backend = "xil"
+            session.emit_xil = true
+            session.check_only = false
+        } else { if str_starts_with(arg, "--backend=") {
+            session.backend = arg.slice(10, arg.len())
+            session.command = "backend_unsupported"
+        } else { if str_starts_with(arg, "--target=") {
+            session.target = arg.slice(9, arg.len())
+        } else { if str_starts_with(arg, "--message-format=") {
+            session.message_format = arg.slice(17, arg.len())
         } else { if arg == "--emit=xil" {
             session.emit_xil = true
             session.check_only = false
@@ -91,7 +110,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else {
             if session.input == "" { session.input = arg }
             session.inputs.push(arg)
-        } } } } } } } } } } } } } } } } } } } } } }
+        } } } } } } } } } } } } } } } } } } } } } } } } } } } }
         i += 1
     }
     return session
