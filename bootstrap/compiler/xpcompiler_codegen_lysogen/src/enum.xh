@@ -112,7 +112,7 @@ pulse lys_store_payload_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str
         lys_copy_value(ctx, nodes, ty)
         if ctx.error != "" { return 0 }
     }
-    if ty == "float" {
+    if ty == "float" || ty == "f32" {
         lys_movq_rax_xmm0(ctx)
     }
     lys_load_rsp(ctx, LYS_RCX, 0)
@@ -124,7 +124,7 @@ pulse lys_store_payload_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str
 // result in rax, or xmm0 for a float payload.
 pulse lys_load_payload(ctx: mut_ref LysCtx, ty: str, index: int) -> int {
     lys_load_mem(ctx, LYS_RAX, LYS_RAX, (index + 1) * 8)
-    if ty == "float" {
+    if ty == "float" || ty == "f32" {
         lys_movq_xmm0_rax(ctx)
     }
     return 0
@@ -219,7 +219,7 @@ pulse lys_enum_construct(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, enum_name: s
     while i < payload.len() {
         atom offset: int = 8 + (payload.len() - 1 - i) * 8
         lys_load_rsp(ctx, LYS_RAX, offset)
-        if payload.get(i) == "float" {
+        if payload.get(i) == "float" || payload.get(i) == "f32" {
             lys_movq_xmm0_rax(ctx)
         }
         lys_store_payload_stack(ctx, nodes, payload.get(i), i)
@@ -323,7 +323,7 @@ pulse lys_enum_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, 
                     lys_copy_value(ctx, nodes, payload.get(pi))
                     if ctx.error != "" { return 0 }
                 }
-                if payload.get(pi) == "float" {
+                if payload.get(pi) == "float" || payload.get(pi) == "f32" {
                     lys_movq_rax_xmm0(ctx)
                 }
                 lys_load_rsp(ctx, LYS_RCX, 8)
@@ -505,23 +505,35 @@ pulse lys_pattern_literal(ctx: mut_ref LysCtx, pattern: str) -> str {
             negative = 1
             body = pattern.slice(1, pattern.len())
         }
-        if str_contains(body, ".") || str_contains(body, "e") || str_contains(body, "E") {
+        if str_contains(body, ".") || lys_has_suffix(body, "f32") || lys_has_suffix(body, "f64") || (lys_parse_int_literal(body).ok == 0 && (str_contains(body, "e") || str_contains(body, "E"))) {
             atom bits: LysFloatBits = lys_parse_float_literal(body)
             if bits.ok == 0 {
                 lys_fail(ctx, f"probe pattern {pattern}")
                 return ""
             }
-            lys_movsd_load_section(ctx, 0, ".rodata", lys_pool_float(ctx, bits.hi, bits.lo))
+            if bits.ty == "f32" {
+                lys_mov32(ctx, LYS_RAX, bits.hi)
+                lys_e(ctx, 102)
+                lys_e(ctx, 15)
+                lys_e(ctx, 110)
+                lys_modrm(ctx, 3, 0, LYS_RAX)
+            } else {
+                lys_movsd_load_section(ctx, 0, ".rodata", lys_pool_float(ctx, bits.hi, bits.lo))
+            }
             if negative == 1 {
                 lys_movq_rax_xmm0(ctx)
                 lys_e(ctx, 72)
                 lys_e(ctx, 15)
                 lys_e(ctx, 186)
                 lys_modrm(ctx, 3, 7, LYS_RAX)
-                lys_e(ctx, 63)
+                if bits.ty == "f32" {
+                    lys_e(ctx, 31)
+                } else {
+                    lys_e(ctx, 63)
+                }
                 lys_movq_xmm0_rax(ctx)
             }
-            return "float"
+            return bits.ty
         }
         atom lit: LysIntLit = lys_parse_int_literal(body)
         if lit.ok == 0 {
@@ -530,8 +542,8 @@ pulse lys_pattern_literal(ctx: mut_ref LysCtx, pattern: str) -> str {
         }
         shadow value: int = lit.value
         if negative == 1 { value = 0 - value }
-        lys_mov_imm(ctx, LYS_RAX, value)
-        return "int"
+        lys_mov_imm(ctx, LYS_RAX, lys_wrap_value(value, lit.ty))
+        return lit.ty
     }
     if (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95 {
         lys_lea_section(ctx, LYS_RAX, ".rodata", lys_pool_text(ctx, pattern))
@@ -560,7 +572,7 @@ pulse lys_probe(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
     }
     atom slot: int = ctx.next_slot
     ctx.next_slot += 1
-    if scrutinee_ty == "float" {
+    if scrutinee_ty == "float" || scrutinee_ty == "f32" {
         lys_movsd_store_rbp(ctx, 0, lys_slot_disp(slot))
     } else {
         lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
@@ -603,7 +615,7 @@ pulse lys_probe(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
                 lys_fail(ctx, f"probe pattern {pattern} on {scrutinee_ty}")
                 return 0
             }
-            if scrutinee_ty == "float" {
+            if scrutinee_ty == "float" || scrutinee_ty == "f32" {
                 lys_movsd_load_rbp(ctx, 0, lys_slot_disp(slot))
             } else {
                 lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
