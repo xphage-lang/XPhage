@@ -20,6 +20,7 @@ forge Session {
     incremental: bool = true
     check_only: bool = true
     quiet: bool = false
+    zone_mode: str = "warn"
 }
 
 pulse session_from_args(args: ref Vec<str>) -> Session {
@@ -67,6 +68,8 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else { if arg == "--emit=xil" {
             session.emit_xil = true
             session.check_only = false
+        } else { if str_starts_with(arg, "--zone=") {
+            session.zone_mode = arg.slice(7, arg.len())
         } else { if arg == "--no-incremental" {
             session.incremental = false
         } else { if arg == "--check" {
@@ -77,7 +80,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else {
             if session.input == "" { session.input = arg }
             session.inputs.push(arg)
-        } } } } } } } } } } } } } } } } }
+        } } } } } } } } } } } } } } } } } }
         i += 1
     }
     return session
