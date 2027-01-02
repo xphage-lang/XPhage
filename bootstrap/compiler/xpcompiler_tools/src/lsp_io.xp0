@@ -1,0 +1,52 @@
+// xpcompiler_tools/lsp_io -- byte-exact stdin for the LSP
+// server. Engine-zone (.xp0) because it declares the raw
+// getchar extern; lsp.xh calls these two safe pulses.
+
+// ---- stdio framing ------------------------------------------
+// Content-Length framing is byte-exact: a message body is not
+// newline-terminated, so line-based stdin reading would run
+// into the next header. Read raw bytes with getchar (the same
+// stdin FILE the rest of the runtime uses).
+
+extern "C" {
+    pulse getchar() -> int
+}
+
+// One header line without its terminator; eof_flag gets 1
+// pushed when EOF arrives before any byte.
+pulse lsp_read_header_line(eof_flag: mut_ref Vec<int>) -> str {
+    shadow line: str = ""
+    shadow any: bool = false
+    shadow done: bool = false
+    while !done {
+        atom c: int = getchar()
+        if c < 0 {
+            if !any { eof_flag.push(1) }
+            done = true
+        } else { if c == 10 {
+            done = true
+        } else {
+            any = true
+            if c != 13 { line = line + str_from_byte(c) }
+        } }
+    }
+    return line
+}
+
+// Exactly `length` body bytes (fewer only at EOF).
+pulse lsp_read_exact(length: int) -> str {
+    shadow body: str = ""
+    shadow i: int = 0
+    shadow done: bool = false
+    while i < length && !done {
+        atom c: int = getchar()
+        if c < 0 {
+            done = true
+        } else {
+            body = body + str_from_byte(c)
+            i += 1
+        }
+    }
+    return body
+}
+
