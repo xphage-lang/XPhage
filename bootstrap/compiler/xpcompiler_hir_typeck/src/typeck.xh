@@ -212,8 +212,100 @@ pulse tc_block(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, block: int, diags: mu
     return 1
 }
 
+// Does written type text contain a closure type anywhere
+// (stage 0 fntype::contains_fn_type)?
+pulse tc_type_contains_fn(text: str) -> bool {
+    shadow i: int = 0
+    while i + 6 < text.len() {
+        if text.slice(i, i + 6) == "pulse(" {
+            if i == 0 { return true }
+            atom before: int = cast(text.byte_at(i - 1), int)
+            shadow ident_byte: bool = before == 95 || (before >= 48 && before <= 57) || (before >= 65 && before <= 90) || (before >= 97 && before <= 122)
+            if !ident_byte { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+// XP2064: a closure cannot be a Map key or a Set element,
+// at any nesting depth of written type text (stage 0
+// validate_type_string). Recurses generic arguments, tuple
+// elements and a closure type's own parameters/return.
+pulse tc_validate_type_text(text: str, node: ref Node, diags: mut_ref Vec<Diag>) -> int {
+    shadow t: str = str_trim(text)
+    if t == "" { return 0 }
+    if str_starts_with(t, "ref ") { t = str_trim(t.slice(4, t.len())) }
+    if str_starts_with(t, "mut_ref ") { t = str_trim(t.slice(8, t.len())) }
+    if str_starts_with(t, "own ") { t = str_trim(t.slice(4, t.len())) }
+    shadow emitted: int = 0
+    if str_starts_with(t, "pulse(") {
+        // Parameters up to the matching close paren, then
+        // the return type after `->`.
+        shadow depth: int = 0
+        shadow close: int = -1
+        shadow i: int = 5
+        while i < t.len() && close < 0 {
+            atom b: int = cast(t.byte_at(i), int)
+            if b == 40 { depth += 1 }
+            if b == 41 {
+                depth -= 1
+                if depth == 0 { close = i }
+            }
+            i += 1
+        }
+        if close > 6 {
+            shadow params: Vec<str> = spawn Vec<str> {}
+            tc_split_payload(t.slice(6, close), params)
+            shadow pi: int = 0
+            while pi < params.len() {
+                emitted += tc_validate_type_text(params.get(pi), node, diags)
+                pi += 1
+            }
+        }
+        if close >= 0 {
+            atom arrow: int = str_find(t.slice(close, t.len()), "->")
+            if arrow >= 0 {
+                emitted += tc_validate_type_text(t.slice(close + arrow + 2, t.len()), node, diags)
+            }
+        }
+        return emitted
+    }
+    if str_starts_with(t, "(") && t.slice(t.len() - 1, t.len()) == ")" {
+        shadow elems: Vec<str> = spawn Vec<str> {}
+        tc_split_payload(t.slice(1, t.len() - 1), elems)
+        shadow ei: int = 0
+        while ei < elems.len() {
+            emitted += tc_validate_type_text(elems.get(ei), node, diags)
+            ei += 1
+        }
+        return emitted
+    }
+    atom lt: int = str_find(t, "<")
+    if lt > 0 && t.slice(t.len() - 1, t.len()) == ">" {
+        atom head: str = str_trim(t.slice(0, lt))
+        shadow args: Vec<str> = spawn Vec<str> {}
+        tc_split_payload(t.slice(lt + 1, t.len() - 1), args)
+        if head == "Map" && args.len() == 2 && tc_type_contains_fn(args.get(0)) {
+            diag_emit(diags, "XP2064", "a closure cannot be a Map key: closures have no equality or ordering", node.lo, node.hi)
+            emitted += 1
+        }
+        if head == "Set" && args.len() == 1 && tc_type_contains_fn(args.get(0)) {
+            diag_emit(diags, "XP2064", "a closure cannot be a Set element: closures have no equality or ordering", node.lo, node.hi)
+            emitted += 1
+        }
+        shadow ai: int = 0
+        while ai < args.len() {
+            emitted += tc_validate_type_text(args.get(ai), node, diags)
+            ai += 1
+        }
+    }
+    return emitted
+}
+
 pulse tc_binding(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
     atom node = nodes.get(idx)
+    if node.aux != "" { tc_validate_type_text(node.aux, node, diags) }
     shadow declared: int = -1
     if node.aux != "" { declared = tc_type_text(ctx, node.aux) }
     shadow ty: int = declared
@@ -418,6 +510,7 @@ pulse tc_pulse(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int, self
     ctx.param_names = names
     ctx.param_bounds = bounds
     ctx.self_ty = self_ty
+    tc_validate_type_text(node.aux, node, diags)
     ctx.return_ty = tc_type_text(ctx, node.aux)
     ctx.fn_depth += 1
     atom mark: int = ctx.names.len()
@@ -432,6 +525,7 @@ pulse tc_pulse(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int, self
             param_ty = self_ty
         } else {
             if param_node.aux != "" {
+                tc_validate_type_text(param_node.aux, param_node, diags)
                 param_ty = tc_type_text(ctx, param_node.aux)
             } else {
                 param_ty = infer_fresh(ctx.infer)
@@ -468,6 +562,7 @@ pulse tc_decl_defaults(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, decl_node: in
     shadow child: int = node.a
     while child >= 0 {
         atom child_node = nodes.get(child)
+        if child_node.aux != "" { tc_validate_type_text(child_node.aux, child_node, diags) }
         if child_node.a >= 0 {
             shadow expected: int = -1
             if child_node.aux != "" && node.kind == ND_FORGE {
@@ -510,10 +605,32 @@ pulse typeck_module_with_libs(nodes: ref Vec<Node>, module: int, lib_names: ref 
     }
     // Top-level bindings (flux/atom/shadow) are globals: a
     // pulse may read one declared below it.
+    shadow has_main: bool = false
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && node.text == "main" && node.value < 2 { has_main = true }
+        item = node.c
+    }
     item = nodes.get(module).a
     while item >= 0 {
         atom node = nodes.get(item)
         if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            // XP2063/XP2061 (stage 0 declarations): a closure
+            // cannot be stored in a flux/const yet, and a
+            // top-level closure cannot sit beside an explicit
+            // pulse main (the implicit main is its home).
+            shadow closure_valued: bool = tc_type_contains_fn(node.aux)
+            if node.a >= 0 && nodes.get(node.a).kind == ND_CLOSURE { closure_valued = true }
+            shadow is_flux: bool = node.kind == ND_SHADOW && node.value % 2 == 1
+            shadow is_const: bool = node.kind == ND_ATOM && node.assoc == 1
+            if closure_valued && is_flux {
+                diag_emit(diags, "XP2063", "a closure cannot be stored in a `flux` yet", node.lo, node.hi)
+            } else { if closure_valued && is_const {
+                diag_emit(diags, "XP2063", "a closure cannot be stored in a `const` yet", node.lo, node.hi)
+            } else { if has_main && node.value < 2 && (closure_valued || (node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && defs_pulse(ctx.db, nodes.get(node.a).text) >= 0)) {
+                diag_emit(diags, "XP2061", f"top-level closure `{node.text}` cannot be used with an explicit `pulse main`", node.lo, node.hi)
+            } } }
             tc_binding(ctx, nodes, item, diags)
         }
         item = node.c
