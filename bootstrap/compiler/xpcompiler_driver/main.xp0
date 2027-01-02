@@ -341,6 +341,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     shadow body: MirBody = spawn MirBody {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
     atom summary: CompileSummary = run_compiler_with_link_sources(source, lib_names, lib_sources, toks, nodes, hir, body, diags)
+    borrowck_zone_module(nodes, summary.module, path, session.zone_mode, diags)
     if session.dump_tokens {
         shadow i: int = 0
         while i < toks.len() {
@@ -363,8 +364,9 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         atom line: str = f"{diag_render(source, path, diag)}\n"
         rendered = f"{rendered}{line}"
         eprint(line)
-        // XP4xxx are lint warnings; they never fail the build.
-        if !str_starts_with(diag.code, "XP4") { errors += 1 }
+        // Warnings (XP4xxx lint, zone findings, XP3018)
+        // never fail the build.
+        if diag.severity != "warning" && !str_starts_with(diag.code, "XP4") { errors += 1 }
         i += 1
     }
     if use_cache {
@@ -646,7 +648,7 @@ pulse driver_emit_multi(session: Session, lib_names: ref Vec<str>) -> int {
     while i < diags.len() {
         atom diag = diags.get(i)
         eprint(f"{diag_render(sources.get(0), session.inputs.get(0), diag)}\n")
-        if !str_starts_with(diag.code, "XP4") { errors += 1 }
+        if diag.severity != "warning" && !str_starts_with(diag.code, "XP4") { errors += 1 }
         i += 1
     }
     if errors > 0 { return 1 }
