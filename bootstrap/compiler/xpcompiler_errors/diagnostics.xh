@@ -27,3 +27,40 @@ pulse diag_render(source: str, file: str, d: Diag) -> str {
     atom lc = span_line_col(source, d.lo)
     return f"{file}:{lc.line}:{lc.col}: {d.severity}[{d.code}]: {d.message}"
 }
+
+pulse diag_json_escape(s: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < s.len() {
+        atom c: int = cast(s.byte_at(i), int)
+        if c == 34 { out = f"{out}\\\"" } else { if c == 92 {
+            out = f"{out}\\\\"
+        } else { if c == 10 {
+            out = f"{out}\\n"
+        } else { if c == 13 {
+            out = f"{out}\\r"
+        } else { if c == 9 {
+            out = f"{out}\\t"
+        } else {
+            out = f"{out}{s.slice(i, i + 1)}"
+        } } } } }
+        i += 1
+    }
+    return out
+}
+
+// rustc-style JSON diagnostic, one object per diagnostic,
+// matching stage 0's --message-format=json shape.
+pulse diag_render_json(source: str, file: str, d: Diag) -> str {
+    atom lc = span_line_col(source, d.lo)
+    atom lc_end = span_line_col(source, d.hi)
+    atom rendered: str = f"{d.severity}[{d.code}]: {d.message}\n  --> {file}:{lc.line}:{lc.col}\n"
+    shadow out: str = "{"
+    out = f"{out}\"message\":\"{diag_json_escape(d.message)}\","
+    out = out + "\"code\":{" + "\"code\":\"" + d.code + "\",\"explanation\":null},"
+    out = f"{out}\"level\":\"{d.severity}\","
+    out = out + "\"spans\":[{" + "\"file_name\":\"" + diag_json_escape(file) + "\",\"line_start\":" + f"{lc.line}" + ",\"line_end\":" + f"{lc_end.line}" + ",\"column_start\":" + f"{lc.col}" + ",\"column_end\":" + f"{lc_end.col}" + ",\"is_primary\":true,\"label\":null}],"
+    out = f"{out}\"children\":[],\"rendered\":\"{diag_json_escape(rendered)}\""
+    out = f"{out}" + "}"
+    return out
+}
