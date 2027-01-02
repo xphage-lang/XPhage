@@ -82,7 +82,9 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_tools/src/fmt.xh \
        bootstrap/compiler/xpcompiler_tools/src/doc.xh \
        bootstrap/compiler/xpcompiler_tools/src/split.xh \
-       bootstrap/compiler/xpcompiler_tools/src/lsp.xh \
+       bootstrap/compiler/xpcompiler_tools/src/lsp.xh bootstrap/compiler/xpcompiler_tools/src/lsp_io.xp0 \
+       bootstrap/compiler/xpcompiler_tools/src/reports.xh \
+       bootstrap/compiler/xpcompiler_tools/src/pgo.xh \
        bootstrap/compiler/xpcompiler_mir/src/mir.xh \
        bootstrap/compiler/xpcompiler_mir/src/operand.xh \
        bootstrap/compiler/xpcompiler_mir_build/src/build.xh \
@@ -156,7 +158,13 @@ Flags: `--dump-tokens`, `--dump-ast`, `--dump-mir`,
 `--check` (default). Driver commands mirror stage 0:
 `build <files...> [-o <out>]` compiles to a binary
 (honouring `$CXX`, linking the xprt runtime object when
-the emitted code needs it), `--version`/`-vV`, `--help`,
+the emitted code needs it), `--backend=xil|llvm|lysogen`,
+`--target=<triple>` (stage 0's per-backend meaning),
+`link -o <out> <objs/archives...>` for host ELF objects,
+`--allocation-report`/`--unsafe-report`/`--layout-report`,
+`--pgo-generate=<file>`/`--pgo-use=<file>`, the `lsp`
+language server (hover/completion/definition/symbols/
+formatting over stdio), `--version`/`-vV`, `--help`,
 `--explain XPxxxx` and `--libs`. Checks are incremental by default: an
 unchanged file (source + path + linked names + compiler
 version fingerprint) replays its recorded result from
@@ -274,9 +282,11 @@ extended numeric types (`decimal`, `bigint` and the
 `f32x4`/`f64x2`/`i32x4`/`i64x2` lane vectors as heap
 objects over the xprt numeric runtime, with stage 0's
 semantics and panic contract),
-gated byte-identical against stage 0; the Lysogen XCU
-format, own linker, AArch64 and `--target=` fail loudly
-by name there until ported.
+gated byte-identical against stage 0; `--target=`
+follows stage 0 per backend (LLVM stamps the triple
+for clang, Lysogen accepts x86_64 triples), and the
+Lysogen XCU format, own linker and AArch64 emitter
+fail loudly by name there until ported.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 
