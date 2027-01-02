@@ -88,6 +88,44 @@ pulse str_from_byte(v: int) -> str {
     return xprt_byte_str(v)
 }
 
+// The exact-bytes str for a byte list -- the bulk inverse of
+// byte_at, for binary payloads (file contents, object files,
+// network frames). Built by pairwise merging 128-byte chunks:
+// appending one byte at a time to a growing str copies the
+// whole prefix on every step in the transpiled backend, so a
+// multi-megabyte payload took minutes; merging keeps the
+// total copying at n log n. Panics on a value outside 0-255,
+// like str_from_byte.
+pulse str_from_bytes(bytes: ref Vec<int>) -> str {
+    shadow parts: Vec<str> = spawn Vec<str> { }
+    shadow i: int = 0
+    while i < bytes.len() {
+        shadow chunk: str = ""
+        shadow j: int = 0
+        while j < 128 && i + j < bytes.len() {
+            chunk = chunk + str_from_byte(bytes.get(i + j))
+            j += 1
+        }
+        parts.push(chunk)
+        i += 128
+    }
+    while parts.len() > 1 {
+        shadow merged: Vec<str> = spawn Vec<str> { }
+        shadow k: int = 0
+        while k < parts.len() {
+            if k + 1 < parts.len() {
+                merged.push(parts.get(k) + parts.get(k + 1))
+            } else {
+                merged.push(parts.get(k))
+            }
+            k += 2
+        }
+        parts = merged
+    }
+    if parts.len() == 0 { return "" }
+    return parts.get(0)
+}
+
 // ============================================================ private helpers
 
 pulse strx_is_space_byte(b: u8) -> bool {
