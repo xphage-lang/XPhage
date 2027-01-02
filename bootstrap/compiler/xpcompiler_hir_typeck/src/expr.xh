@@ -27,7 +27,7 @@ pulse tc_binary_result(ctx: mut_ref TypeCtx, op: str, left: int, right: int, nod
         if ty_is_extended_name(lh) || ty_is_extended_name(rh) {
             shadow bad: str = lh
             if !ty_is_extended_name(bad) { bad = rh }
-            diag_emit(diags, "XP2053", f"a range bound must be an integer, found `{bad}`", node.lo, node.hi)
+            diag_emit_help(diags, "XP2053", f"a range bound must be an integer, found `{bad}`", node.lo, node.hi, 1, "")
             return ty_con1(ctx.infer.tys, "Range", infer_con(ctx.infer, "int"))
         }
         tc_expect(ctx, left, right, node, "range bounds", false, diags)
@@ -47,11 +47,11 @@ pulse tc_binary_result(ctx: mut_ref TypeCtx, op: str, left: int, right: int, nod
         // left operands; the amount is an int-family count.
         atom left_head2: str = infer_head(ctx.infer, left)
         if ty_is_float_family(left_head2) || left_head2 == "decimal" || ty_is_simd_name(left_head2) {
-            diag_emit(diags, "XP2053", f"shift is not defined for the type `{left_head2}`", node.lo, node.hi)
+            diag_emit_help(diags, "XP2053", f"shift is not defined for the type `{left_head2}`", node.lo, node.hi, 1, "")
         }
         atom right_head: str = infer_head(ctx.infer, right)
         if right_head != "" && !ty_is_int_family(right_head) && !infer_is_var(ctx.infer, right) {
-            diag_emit(diags, "XP2053", f"a shift count must be an integer, found `{infer_render(ctx.infer, right)}`", node.lo, node.hi)
+            diag_emit_help(diags, "XP2053", f"a shift count must be an integer, found `{infer_render(ctx.infer, right)}`", node.lo, node.hi, 1, "")
         }
         if infer_is_var(ctx.infer, right) {
             atom int_ty: int = infer_con(ctx.infer, "int")
@@ -71,11 +71,11 @@ pulse tc_binary_result(ctx: mut_ref TypeCtx, op: str, left: int, right: int, nod
         return right
     }
     if left_head == "char" || right_head == "char" {
-        diag_emit(diags, "XP2055", "operator not defined for `char`: convert with cast(c, int) for arithmetic on the codepoint", node.lo, node.hi)
+        diag_emit_help(diags, "XP2055", f"operator `{op}` is not defined for `char`", node.lo, node.hi, 1, "convert with `cast(c, u32)` to compute on the code point, and `cast(n, char)` back")
         return infer_unknown(ctx.infer)
     }
     if (op == "&" || op == "|" || op == "^") && (ty_is_float_family(left_head) || ty_is_float_family(right_head) || left_head == "decimal" || right_head == "decimal" || ty_is_simd_name(left_head) || ty_is_simd_name(right_head)) {
-        diag_emit(diags, "XP2053", f"bitwise `{op}` is not defined for decimal, float or SIMD types", node.lo, node.hi)
+        diag_emit_help(diags, "XP2053", f"bitwise `{op}` is not defined for decimal, float or SIMD types", node.lo, node.hi, 1, "")
         return infer_unknown(ctx.infer)
     }
     if !tc_expect(ctx, left, right, node, "operand", false, diags) {
@@ -228,7 +228,7 @@ pulse tc_field_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expect
         if enum_node >= 0 {
             atom variant: int = defs_child(nodes, enum_node, node.text)
             if variant < 0 {
-                diag_emit(diags, "XP2019", f"no variant `{node.text}` on type `{recv_node.text}`", node.lo, node.hi)
+                diag_emit_help(diags, "XP2019", f"enum `{recv_node.text}` has no variant `{node.text}`", node.lo + 1, node.hi, node.text.len(), "")
                 return infer_unknown(ctx.infer)
             }
             shadow names: Vec<str> = spawn Vec<str> {}
@@ -270,7 +270,7 @@ pulse tc_field_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expect
     if recv.kind == TY_TUPLE {
         atom index: int = tc_tuple_index(node.text)
         if index >= 0 && index < recv.args.len() { return recv.args.get(index) }
-        diag_emit(diags, "XP2019", f"no field `{node.text}` on type `{infer_render(ctx.infer, resolved)}`", node.lo, node.hi)
+        diag_emit_help(diags, "XP2019", f"no field `{node.text}` on type `{infer_render(ctx.infer, resolved)}`", node.lo + 1, node.hi, node.text.len(), "")
         return infer_unknown(ctx.infer)
     }
     atom head: str = infer_head(ctx.infer, resolved)
@@ -278,7 +278,10 @@ pulse tc_field_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expect
     if forge_node >= 0 {
         atom field: int = defs_child(nodes, forge_node, node.text)
         if field < 0 {
-            diag_emit(diags, "XP2019", f"no field `{node.text}` on type `{head}`", node.lo, node.hi)
+            atom avail: str = tc_available_names(ctx, nodes, head, false)
+            shadow help: str = f"available fields: {avail}"
+            if avail == "" { help = f"`{head}` declares no fields" }
+            diag_emit_help(diags, "XP2019", f"no field `{node.text}` on type `{head}`", node.lo + 1, node.hi, node.text.len(), help)
             return infer_unknown(ctx.infer)
         }
         shadow names: Vec<str> = spawn Vec<str> {}
@@ -299,7 +302,7 @@ pulse tc_field_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expect
     if head == "" || infer_is_unknown(ctx.infer, resolved) { return infer_unknown(ctx.infer) }
     if recv.kind == TY_PARAM { return infer_unknown(ctx.infer) }
     if ty_is_primitive_name(head) || head == "Vec" || head == "Map" || head == "Set" {
-        diag_emit(diags, "XP2019", f"no field `{node.text}` on type `{head}`", node.lo, node.hi)
+        diag_emit_help(diags, "XP2019", f"no field `{node.text}` on type `{head}`", node.lo + 1, node.hi, node.text.len(), "")
         return infer_unknown(ctx.infer)
     }
     // A type whose fields are not in this module: unknown.
@@ -459,8 +462,14 @@ pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expe
         closure_param_count += 1
         count_param = nodes.get(count_param).c
     }
+    if expected >= 0 && expected_ret < 0 {
+        atom expected_kind: int = ctx.infer.tys.get(infer_resolve(ctx.infer, expected)).kind
+        if expected_kind != TY_VAR && expected_kind != TY_UNKNOWN && expected_kind != TY_PARAM {
+            diag_emit_col(diags, "XP2065", f"mismatched types: expected `{infer_render(ctx.infer, expected)}`, found a closure", node.lo, node.hi, 1, "a closure's type is written `pulse(int) -> int`", 0)
+        }
+    }
     if expected_ret >= 0 && closure_param_count != expected_params.len() {
-        diag_emit(diags, "XP2065", f"this closure takes {closure_param_count} parameter(s) but the expected type `{infer_render(ctx.infer, expected)}` takes {expected_params.len()}", node.lo, node.hi)
+        diag_emit_col(diags, "XP2065", f"this closure takes {closure_param_count} parameter(s) but the expected type `{infer_render(ctx.infer, expected)}` takes {expected_params.len()}", node.lo, node.hi, 1, "a closure's signature must match the expected type exactly", 0)
     }
     atom mark: int = ctx.names.len()
     shadow param_tys: Vec<int> = spawn Vec<int> {}
@@ -481,7 +490,7 @@ pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expe
                     atom want_text: str = infer_render(ctx.infer, want)
                     atom found_text: str = infer_render(ctx.infer, param_ty)
                     if want_text != found_text && !str_contains(want_text, "?") {
-                        diag_emit(diags, "XP2065", f"mismatched types in closure parameter: expected `{want_text}`, found `{found_text}`", param_node.lo, param_node.hi)
+                        diag_emit_col(diags, "XP2065", f"mismatched types in closure parameter: expected `{want_text}`, found `{found_text}`", node.lo, node.hi, 1, f"check the value's type against the declared type `{want_text}`", 0)
                     }
                 }
             }
@@ -489,7 +498,9 @@ pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expe
             if position < expected_params.len() {
                 param_ty = expected_params.get(position)
             } else {
-                diag_emit(diags, "XP2060", f"cannot infer the type of closure parameter `{param_node.text}`", param_node.lo, param_node.hi)
+                shadow binding: str = ctx.binding_name
+                if binding == "" { binding = "f" }
+                diag_emit_col(diags, "XP2060", f"cannot infer the type of closure parameter `{param_node.text}`", param_node.lo, param_node.hi, param_node.text.len(), f"annotate it, e.g. `|{param_node.text}: int| ...`, or annotate the binding: `atom {binding}: pulse(int) -> int = |{param_node.text}| ...`", 0)
                 param_ty = infer_unknown(ctx.infer)
             }
         }
@@ -588,14 +599,14 @@ pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
         }
         atom head: str = infer_head(ctx.infer, operand)
         if node.text == "-" && (head == "u8" || head == "u16" || head == "u32" || head == "u64" || head == "usize" || head == "uint") {
-            diag_emit(diags, "XP2052", f"unary `-` on an unsigned type `{head}`", node.lo, node.hi)
+            diag_emit_help(diags, "XP2052", f"cannot apply unary `-` to the unsigned type `{head}`", node.lo, node.hi, 1, f"negate a signed type, or use `cast(0, {head})` arithmetic explicitly")
         }
         if head == "char" {
-            diag_emit(diags, "XP2055", "operator not defined for `char`", node.lo, node.hi)
+            diag_emit_help(diags, "XP2055", f"`{node.text}` is not defined for `char`", node.lo, node.hi, 1, "convert with `cast(c, u32)` to compute on the code point")
             return infer_unknown(ctx.infer)
         }
         if node.text == "~" && (ty_is_float_family(head) || head == "decimal" || ty_is_simd_name(head)) {
-            diag_emit(diags, "XP2053", f"bitwise `~` is not defined for the type `{head}`", node.lo, node.hi)
+            diag_emit_help(diags, "XP2053", f"bitwise `~` is not defined for the type `{head}`", node.lo, node.hi, 1, "")
             return infer_unknown(ctx.infer)
         }
         return operand
