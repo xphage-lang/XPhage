@@ -121,6 +121,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/try.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/vortex.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/expr.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/extern.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/bytes.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/literal.xh \
@@ -135,6 +136,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/vortex.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/expr.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/extern.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
@@ -261,10 +263,14 @@ with probe/diverge, Vec/Map/Set containers (full method
 sets, indexing, for-in, copy semantics, stage-0 panic
 messages), closures (snapshot captures in a shared
 environment, named pulses as values, empty-closure
-panic) and the `?` propagate operator, gated
-byte-identical against stage 0; vortex/catch/finally
-and extern pulses/heap values fail loudly by name there
-until ported.
+panic), the `?` propagate operator, vortex/catch/finally,
+declared-only `extern` pulses (runtime, libm and user
+`extern "C"`, with forge-by-value, raw pointers and the
+task-closure box), the sized integer types and `f32`,
+the `str` builtin methods and binary-safe strings,
+gated byte-identical against stage 0; the Lysogen XCU
+format, own linker, AArch64 and `--target=` fail loudly
+by name there until ported.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 
