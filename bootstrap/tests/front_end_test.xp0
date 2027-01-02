@@ -698,6 +698,69 @@ pulse main() -> int {
     check("explain: code list covers XP3021", explain_codes().len() == 79)
     check("libs: listing names all modules", str_contains(libs_listing(), "~link \"proptest\"") && str_contains(libs_listing(), "DECLARED ONLY"))
 
+    // Bitwise/shift precedence (stage 0 Pratt levels):
+    // & ^ | bind tighter than ==, & > ^ > |, shifts looser
+    // than + and tighter than &, comparison tighter than
+    // equality. The golden bitwise_precedence program.
+    check("precedence: bitwise program is clean", run_front_end("pulse main() { atom a = 2 if a & 1 == 0 { beam \"even\" } beam a | 1 == 3 beam a ^ 1 == 3 beam 1 << 1 + 1 beam 6 & 3 | 8 beam 1 | 2 ^ 3 & 1 beam 2 < 3 == true beam 1 << 2 & 4 }") == 0)
+    check("precedence: levels match stage 0", p_binary_prec("|") > p_binary_prec("==") && p_binary_prec("^") > p_binary_prec("|") && p_binary_prec("&") > p_binary_prec("^") && p_binary_prec("<<") > p_binary_prec("&") && p_binary_prec("+") > p_binary_prec("<<") && p_binary_prec("<") > p_binary_prec("==") && p_binary_prec("&&") > p_binary_prec("||"))
+
+    // --target= / reports / PGO / link session parsing.
+    atom target_args: Vec<str> = spawn Vec<str> {}
+    target_args.push("xpcompiler") target_args.push("build")
+    target_args.push("--backend=lysogen") target_args.push("--target=x86_64-unknown-linux-gnu")
+    target_args.push("main.xp")
+    atom target_session: Session = session_from_args(target_args)
+    check("driver: --target= parsed", target_session.target == "x86_64-unknown-linux-gnu" && target_session.backend == "lysogen")
+    check("target: arch/platform/width", target_arch("arm64-apple-darwin") == "aarch64" && target_platform("x86_64-unknown-linux-musl") == "linux-musl" && target_platform("aarch64-unknown-freebsd") == "freebsd" && target_pointer_bits("wasm32-wasi") == 32 && target_pointer_bits("wasm64-wasi") == 64)
+    atom report_args: Vec<str> = spawn Vec<str> {}
+    report_args.push("xpcompiler") report_args.push("--layout-report") report_args.push("main.xp")
+    check("driver: --layout-report parsed", session_from_args(report_args).report == "layout")
+    atom pgo_args: Vec<str> = spawn Vec<str> {}
+    pgo_args.push("xpcompiler") pgo_args.push("build") pgo_args.push("--pgo-generate=app.xprof") pgo_args.push("main.xp")
+    check("driver: --pgo-generate= parsed", session_from_args(pgo_args).pgo_generate == "app.xprof")
+    atom link_args: Vec<str> = spawn Vec<str> {}
+    link_args.push("xpcompiler") link_args.push("link") link_args.push("-o") link_args.push("app")
+    link_args.push("--platform=linux-gnu") link_args.push("--needed=libm.so.6") link_args.push("main.o") link_args.push("-lm")
+    atom link_session: Session = session_from_args(link_args)
+    check("driver: link command parsed", link_session.command == "link" && link_session.output == "app" && link_session.link_platform == "linux-gnu" && link_session.link_needed.len() == 1 && link_session.inputs.len() == 1 && link_session.link_libs.len() == 1)
+    atom bad_platform_args: Vec<str> = spawn Vec<str> {}
+    bad_platform_args.push("xpcompiler") bad_platform_args.push("link") bad_platform_args.push("--platform=banana")
+    check("driver: bad --platform is an option error", session_from_args(bad_platform_args).command == "option_error")
+    atom bad_zone_args: Vec<str> = spawn Vec<str> {}
+    bad_zone_args.push("xpcompiler") bad_zone_args.push("--zone=banana") bad_zone_args.push("main.xp")
+    check("driver: bad --zone is an option error", session_from_args(bad_zone_args).command == "option_error")
+
+    // Reports: stage 0 headings and line shapes.
+    atom alloc_report: str = report_allocation("forge Point {\n x: int\n y: int\n}\npulse add(a: int, b: int) -> int { return a + b }\npulse main() -> int { atom p = spawn Point { x: 1 y: 2 } beam add(p.x, p.y) return 0 }")
+    check("report: allocation shape", str_contains(alloc_report, "XPhage allocation report") && str_contains(alloc_report, "pulse add: (int, int) -> int") && str_contains(alloc_report, "main  p: Point") && str_contains(alloc_report, "summary: no-escape=1"))
+    atom layout_report: str = report_layout("forge Point {\n x: int\n y: int\n}\npulse main() -> int { atom p = spawn Point { x: 1 y: 2 } beam p.x return 0 }")
+    check("report: layout shape", str_contains(layout_report, "forge Point: 16 bytes (2 words, 1 cache line), flat scalar block") && str_contains(layout_report, "+0 x: int  accesses=1"))
+    shadow empty_libs: Vec<str> = spawn Vec<str> {}
+    atom unsafe_report: str = report_unsafe("pulse main() -> int { return 0 }", "/tmp/main.xp", empty_libs, empty_libs)
+    check("report: unsafe shape", str_contains(unsafe_report, "XPhage unsafe-surface report (Tri-Modular Trust Zone)") && str_contains(unsafe_report, "Total unsafe surface: 0") && str_contains(unsafe_report, "Findings: 0"))
+
+    // PGO: instrumentation keys and profile parsing.
+    atom instrumented: str = pgo_instrument("pulse add(a: int, b: int) -> int { return a + b }\npulse main() -> int { beam add(1, 2) return 0 }", "main.xp", "app.xprof")
+    check("pgo: instrumented source", str_contains(instrumented, "xprt_pgo_init(\"app.xprof\")") && str_contains(instrumented, "pulse|add|main.xp|1") && str_contains(instrumented, "pulse|main|main.xp|2") && str_contains(instrumented, "xprt_pgo_hit_id"))
+    check("pgo: no main is empty", pgo_instrument("pulse add(a: int) -> int { return a }", "main.xp", "app.xprof") == "")
+    atom prof: PgoProfile = pgo_parse_profile("# xphage profile v2 (Lysogen Phase 7 PGO)\nhit pulse|add|main.xp|1 3\nhit pulse|main|main.xp|2 1\nalloc|vec_new 0\n", "app.xprof")
+    check("pgo: profile parsed", prof.error == "" && pgo_pulse_hits(prof, "add") == 3 && prof.alloc_keys.len() == 1)
+    check("pgo: missing profile error", str_contains(pgo_parse_profile("", "app.xprof").error, "cannot open profile"))
+    check("pgo: empty profile error", str_contains(pgo_parse_profile("# xphage profile v2\n", "app.xprof").error, "has no site counts"))
+
+    // LSP: JSON parsing with client whitespace, declarations,
+    // word-at-position and incremental changes.
+    shadow lsp_vals: Vec<LspJson> = spawn Vec<LspJson> {}
+    shadow lsp_pos: Vec<int> = spawn Vec<int> {}
+    lsp_pos.push(0)
+    atom lsp_root: int = lsp_json_parse("{ \"jsonrpc\" : \"2.0\" , \"id\" : 7 , \"method\" : \"textDocument/hover\" , \"params\" : { \"position\" : { \"line\" : 6 , \"character\" : 10 } } }", lsp_pos, lsp_vals)
+    check("lsp: json with whitespace", lsp_json_str(lsp_vals, lsp_root, "method") == "textDocument/hover" && lsp_json_id(lsp_vals, lsp_root) == "7" && lsp_json_int(lsp_vals, lsp_json_get(lsp_vals, lsp_json_get(lsp_vals, lsp_root, "params"), "position"), "character") == 10)
+    shadow lsp_decls: Vec<LspDecl> = spawn Vec<LspDecl> {}
+    lsp_collect_decls("pulse add(a: int, b: int) -> int { return a + b }\nforge Point {\n x: int\n}", "file:///tmp/main.xp", lsp_decls)
+    check("lsp: declarations and signatures", lsp_decls.len() == 2 && lsp_decls.get(0).signature == "pulse add(a: int, b: int) -> int" && lsp_decls.get(1).kind == "forge")
+    check("lsp: word at position", lsp_word_at("beam add(1, 2)", 0, 6) == "add" && lsp_word_at("beam add(1, 2)", 0, 4) == "beam")
+
     if failures > 0 {
         beam f"{failures} test(s) failed"
         return 1
