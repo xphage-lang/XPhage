@@ -7,11 +7,14 @@
 // The subset this backend covers today, honestly: int (i64),
 // float (double), bool (i1, in an alloca slot like every
 // other local), str (ptr to a NUL-terminated C string),
-// char (i32 Unicode scalar), void, and forge/enum values
+// char (i32 Unicode scalar), void, forge/enum values
 // (forge.xh / enum.xh: a heap ptr to the named struct type,
-// deep-copied on every value store so copy semantics hold).
-// Anything else -- Vec/Map/Set, closures, sized integers,
-// f32, decimal/bigint/SIMD, raw pointers -- fails loudly by
+// deep-copied on every value store so copy semantics hold)
+// and Vec/Map/Set containers (container.xh /
+// container_method.xh: a heap header over element words,
+// deep-copied the same way). Anything else -- closures,
+// sized integers, f32, decimal/bigint/SIMD, raw pointers
+// -- fails loudly by
 // name at the reachable use site, never as silent wrong IR.
 // A str is a plain C string here, so a string literal with
 // an embedded NUL is a loud error too, and heap strings
@@ -84,6 +87,15 @@ forge LlvmCtx {
     decl_kinds: Vec<str>
     decl_nodes: Vec<int>
     decl_valid: Vec<int>
+    // Per-type copy/assign/compare helper functions
+    // (forge.xh): requested keys ("copy|<ty>",
+    // "assign|<ty>", "cmp|<op>|<ty>") and the keys already
+    // generated. A heap value's copy/compare is a call to
+    // its type's helper, so a recursive type (Node { kids:
+    // Vec<Node> }) generates one function per type instead
+    // of recursing forever at codegen time.
+    helper_queue: Vec<str>
+    helper_done: Vec<str>
     // Enclosing loops, innermost last: the labels break and
     // continue branch to.
     loop_break: Vec<str>
