@@ -1,0 +1,209 @@
+// xpcompiler_tools/doc -- API documentation from /// doc
+// comments, ported from stage 0's tools: one HTML page
+// per input file plus index.html and index.json, plain
+// files a registry can serve as-is.
+
+forge DocItem {
+    name: str = ""
+    kind: str = ""
+    signature: str = ""
+    doc: str = ""
+    file: str = ""
+    line: int = 0
+}
+
+pulse doc_html_escape(s: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < s.len() {
+        atom c: int = cast(s.byte_at(i), int)
+        if c == 38 { out = f"{out}&amp;" } else { if c == 60 {
+            out = f"{out}&lt;"
+        } else { if c == 62 {
+            out = f"{out}&gt;"
+        } else { if c == 34 {
+            out = f"{out}&quot;"
+        } else {
+            out = f"{out}{s.slice(i, i + 1)}"
+        } } } }
+        i += 1
+    }
+    return out
+}
+
+pulse doc_json_escape(s: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < s.len() {
+        atom c: int = cast(s.byte_at(i), int)
+        if c == 34 { out = f"{out}\\\"" } else { if c == 92 {
+            out = f"{out}\\\\"
+        } else { if c == 10 {
+            out = f"{out}\\n"
+        } else { if c == 13 {
+            out = f"{out}\\r"
+        } else { if c == 9 {
+            out = f"{out}\\t"
+        } else {
+            out = f"{out}{s.slice(i, i + 1)}"
+        } } } } }
+        i += 1
+    }
+    return out
+}
+
+pulse doc_inline(s: str) -> str {
+    shadow out: str = ""
+    shadow code: bool = false
+    shadow i: int = 0
+    while i < s.len() {
+        atom c: int = cast(s.byte_at(i), int)
+        if c == 96 {
+            if code { out = f"{out}</code>" } else { out = f"{out}<code>" }
+            code = !code
+        } else { if c == 38 {
+            out = f"{out}&amp;"
+        } else { if c == 60 {
+            out = f"{out}&lt;"
+        } else { if c == 62 {
+            out = f"{out}&gt;"
+        } else {
+            out = f"{out}{s.slice(i, i + 1)}"
+        } } } }
+        i += 1
+    }
+    if code { out = f"{out}</code>" }
+    return out
+}
+
+pulse doc_to_html(doc: str) -> str {
+    shadow out: str = ""
+    shadow lines: Vec<str> = str_split(doc, "\n")
+    shadow in_fence: bool = false
+    shadow in_list: bool = false
+    shadow in_para: bool = false
+    shadow i: int = 0
+    while i < lines.len() {
+        atom raw: str = lines.get(i)
+        atom line: str = fmt_trim(raw)
+        if str_starts_with(line, "```") {
+            if in_para { out = f"{out}</p>\n" in_para = false }
+            if in_list { out = f"{out}</ul>\n" in_list = false }
+            if in_fence { out = f"{out}</code></pre>\n" } else { out = f"{out}<pre><code>" }
+            in_fence = !in_fence
+        } else { if in_fence {
+            out = f"{out}{doc_html_escape(raw)}\n"
+        } else { if line == "" {
+            if in_para { out = f"{out}</p>\n" in_para = false }
+            if in_list { out = f"{out}</ul>\n" in_list = false }
+        } else { if str_starts_with(line, "- ") {
+            if in_para { out = f"{out}</p>\n" in_para = false }
+            if !in_list { out = f"{out}<ul>\n" in_list = true }
+            out = f"{out}<li>{doc_inline(fmt_trim(line.slice(2, line.len())))}</li>\n"
+        } else {
+            if in_list { out = f"{out}</ul>\n" in_list = false }
+            if !in_para { out = f"{out}<p>" in_para = true } else { out = f"{out} " }
+            out = f"{out}{doc_inline(line)}"
+        } } } }
+        i += 1
+    }
+    if in_para { out = f"{out}</p>\n" }
+    if in_list { out = f"{out}</ul>\n" }
+    if in_fence { out = f"{out}</code></pre>\n" }
+    return out
+}
+
+pulse doc_decl_of(line: str, kind_out: mut_ref Vec<str>) -> str {
+    atom t: str = fmt_trim(line)
+    shadow kinds: Vec<str> = spawn Vec<str> {}
+    kinds.push("async pulse") kinds.push("pulse") kinds.push("forge")
+    kinds.push("enum") kinds.push("nexus") kinds.push("atom")
+    kinds.push("shadow") kinds.push("const") kinds.push("global")
+    kinds.push("flux") kinds.push("impl") kinds.push("realm")
+    shadow i: int = 0
+    while i < kinds.len() {
+        atom kind: str = kinds.get(i)
+        if str_starts_with(t, f"{kind} ") {
+            shadow rest: str = fmt_trim(t.slice(kind.len(), t.len()))
+            shadow end: int = 0
+            while end < rest.len() && fmt_is_word_byte(cast(rest.byte_at(end), int)) {
+                end += 1
+            }
+            atom name: str = rest.slice(0, end)
+            if name != "" {
+                if kind == "async pulse" { kind_out.push("pulse") } else { kind_out.push(kind) }
+                return name
+            }
+        }
+        i += 1
+    }
+    return ""
+}
+
+pulse doc_extract(path: str, src: str, items: mut_ref Vec<DocItem>) -> int {
+    shadow lines: Vec<str> = str_split(src, "\n")
+    shadow doc: str = ""
+    shadow i: int = 0
+    while i < lines.len() {
+        atom t: str = fmt_trim(lines.get(i))
+        if str_starts_with(t, "///") {
+            shadow text: str = t.slice(3, t.len())
+            if str_starts_with(text, " ") { text = text.slice(1, text.len()) }
+            if doc != "" { doc = f"{doc}\n" }
+            doc = f"{doc}{text}"
+        } else {
+            shadow kind_out: Vec<str> = spawn Vec<str> {}
+            atom name: str = doc_decl_of(lines.get(i), kind_out)
+            if doc != "" && name != "" {
+                shadow sig: str = fmt_trim(lines.get(i))
+                if str_ends_with(sig, "{") { sig = fmt_trim(sig.slice(0, sig.len() - 1)) }
+                items.push(spawn DocItem {
+                    name: name
+                    kind: kind_out.get(0)
+                    signature: sig
+                    doc: doc
+                    file: path
+                    line: i + 1
+                })
+                doc = ""
+            } else { if t != "" && !str_starts_with(t, "//") {
+                doc = ""
+            } }
+        }
+        i += 1
+    }
+    return items.len()
+}
+
+pulse doc_page_name(path: str) -> str {
+    shadow base: str = path
+    shadow i: int = path.len() - 1
+    while i >= 0 {
+        if cast(path.byte_at(i), int) == 47 {
+            base = path.slice(i + 1, path.len())
+            i = -1
+        } else {
+            i -= 1
+        }
+    }
+    shadow out: str = ""
+    shadow j: int = 0
+    while j < base.len() {
+        atom c: int = cast(base.byte_at(j), int)
+        if fmt_is_word_byte(c) || c == 45 {
+            out = f"{out}{base.slice(j, j + 1)}"
+        } else {
+            out = f"{out}_"
+        }
+        j += 1
+    }
+    return f"{out}.html"
+}
+
+pulse doc_css() -> str {
+    return "body{font-family:system-ui,sans-serif;max-width:52em;margin:2em auto;padding:0 1em;line-height:1.55;color:#1a1a2e;background:#fdfdfd}h1{font-size:1.6em}h2{font-size:1.15em;margin-top:1.8em}code{background:#eef;padding:.1em .3em;border-radius:3px}pre{background:#16162a;color:#e8e8f0;padding:1em;border-radius:6px;overflow-x:auto}pre code{background:none;color:inherit;padding:0}.sig{font-family:ui-monospace,monospace;background:#eef;padding:.6em .8em;border-radius:6px}.kind{color:#666;font-size:.85em}a{color:#3050c8}"
+}
+
+pulse doc_page(title: str, body: str) -> str {
+    return f"<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{doc_html_escape(title)}</title><style>{doc_css()}</style></head><body>{body}</body></html>\n"
+}
