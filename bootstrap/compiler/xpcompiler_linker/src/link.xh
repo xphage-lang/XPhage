@@ -1,0 +1,306 @@
+// xpcompiler_linker/link -- relocation application and
+// the link entry point.
+//
+// lnk_link_executable reads the inputs (XCU, ELF64
+// relocatable, ar archives), resolves symbols with archive
+// pulling, classifies undefined symbols, lays out and
+// emits the executable image (emit_image.xh), applies
+// every input relocation against final addresses, and
+// writes the result executable. Error wording matches
+// stage 0's linker so the two binaries diagnose the same
+// link the same way.
+
+pulse lnk_apply_relocs(ctx: mut_ref LinkCtx, linker_defined: ref Vec<str>) -> bool {
+    atom tls_block: int = lnk_align_up(ctx.tls_memsz, ctx.tls_align)
+    shadow oi: int = 0
+    while oi < ctx.objects.len() {
+        atom obj: LinkObject = ctx.objects.get(oi)
+        shadow ri: int = 0
+        while ri < obj.rel_sym.len() {
+            atom placed: int = ctx.sec_placed.get(oi).get(obj.rel_sec.get(ri))
+            if placed >= 0 {
+                if !lnk_apply_one(ctx, obj, oi, ri, placed, tls_block) { return false }
+            }
+            ri += 1
+        }
+        oi += 1
+    }
+    return true
+}
+
+pulse lnk_apply_one(ctx: mut_ref LinkCtx, obj: ref LinkObject, oi: int, ri: int, placed: int, tls_block: int) -> bool {
+    atom si: int = obj.rel_sym.get(ri)
+    atom name: str = obj.sym_name.get(si)
+    atom rel_type: int = obj.rel_type.get(ri)
+    atom addend: int = obj.rel_add.get(ri)
+    atom place_addr: int = ctx.p_addr.get(placed) + obj.rel_off.get(ri)
+    shadow defined: bool = false
+    shadow sym_addr: int = 0
+    if obj.sym_sec.get(si) >= 0 {
+        sym_addr = lnk_section_addr(ctx, oi, obj.sym_sec.get(si)) + obj.sym_value.get(si)
+        defined = true
+    } else { if lnk_sym_common(obj, si) {
+        atom gi: int = lnk_global_index(ctx, name)
+        if gi >= 0 && ctx.g_common.get(gi) == 1 {
+            sym_addr = ctx.g_addr.get(gi)
+            defined = true
+        }
+    } }
+    if !defined {
+        atom resolved: int = lnk_symbol_addr(ctx, name)
+        if resolved >= 0 {
+            sym_addr = resolved
+            defined = true
+        }
+    }
+    // Address-of target: the definition, its copy, a
+    // synthesized helper, or the PLT entry as the
+    // canonical address of an undefined function.
+    shadow target: int = sym_addr
+    if !defined {
+        shadow synth: int = -1
+        shadow i: int = 0
+        while i < ctx.synth_helpers.len() {
+            if ctx.synth_helpers.get(i) == name { synth = ctx.synth_addr.get(i) }
+            i += 1
+        }
+        if synth >= 0 { target = synth } else { target = lnk_plt_entry(ctx, name) }
+    }
+    if !defined && !ctx.plt_index.has(name) && lnk_index_of(ctx.synth_helpers, name) < 0 && lnk_needs_plt(rel_type) {
+        lnk_fail(ctx, f"lysogen link: address relocation to undefined symbol '{name}' in {obj.origin} has no PLT entry")
+        return false
+    }
+    shadow err: str = ""
+    if rel_type == LNK_R_PC32 || rel_type == LNK_R_PLT32 || rel_type == LNK_R_PREL32 {
+        atom value: int = target + addend - place_addr
+        if value < -2147483648 || value > 2147483647 {
+            lnk_fail(ctx, f"lysogen link: PC32 relocation to '{name}' out of range in {obj.origin}")
+            return false
+        }
+        lnk_img_u32(ctx, place_addr, value)
+    } else { if rel_type == LNK_R_ABS64 {
+        // Undefined: the ABS64 dynamic relocation fills it.
+        if defined { lnk_img_u64(ctx, place_addr, sym_addr + addend) } else { lnk_img_u64(ctx, place_addr, 0) }
+    } else { if rel_type == LNK_R_ABS32 || rel_type == LNK_R_ABS32S {
+        if !defined {
+            lnk_fail(ctx, f"lysogen link: ABS32 relocation to undefined symbol '{name}' in {obj.origin} cannot be resolved dynamically")
+            return false
+        }
+        lnk_img_u32(ctx, place_addr, sym_addr + addend)
+    } else { if rel_type == LNK_R_TPOFF32 {
+        if !defined {
+            lnk_fail(ctx, f"lysogen link: local-exec TLS relocation to undefined symbol '{name}' in {obj.origin}")
+            return false
+        }
+        lnk_img_u32(ctx, place_addr, (sym_addr - ctx.tls_addr) + addend - tls_block)
+    } else { if rel_type == LNK_R_GOTPCREL || rel_type == LNK_R_TLSIE_GOTPCREL {
+        if !ctx.got_index.has(name) {
+            lnk_fail(ctx, f"lysogen link: GOT relocation to '{name}' in {obj.origin} has no GOT slot")
+            return false
+        }
+        atom slot: int = ctx.got_addr + 8 * (3 + ctx.got_index.get(name))
+        atom value: int = slot + addend - place_addr
+        if value < -2147483648 || value > 2147483647 {
+            lnk_fail(ctx, f"lysogen link: GOTPCREL to '{name}' out of range in {obj.origin}")
+            return false
+        }
+        lnk_img_u32(ctx, place_addr, value)
+    } else { if rel_type == LNK_R_CALL26 || rel_type == LNK_R_JUMP26 {
+        err = lnk_patch_call26(ctx, place_addr, target + addend)
+    } else { if rel_type == LNK_R_ADR_PG_HI21 {
+        err = lnk_patch_adrp(ctx, place_addr, target + addend)
+    } else { if rel_type == LNK_R_ADD_LO12 {
+        err = lnk_patch_imm12(ctx, place_addr, target + addend, 1)
+    } else { if rel_type == LNK_R_LDST64_LO12 {
+        err = lnk_patch_imm12(ctx, place_addr, target + addend, 8)
+    } else { if rel_type == LNK_R_LDST32_LO12 {
+        err = lnk_patch_imm12(ctx, place_addr, target + addend, 4)
+    } else { if rel_type == LNK_R_LDST16_LO12 {
+        err = lnk_patch_imm12(ctx, place_addr, target + addend, 2)
+    } else { if rel_type == LNK_R_LDST8_LO12 {
+        err = lnk_patch_imm12(ctx, place_addr, target + addend, 1)
+    } else { if rel_type == LNK_R_LDST128_LO12 {
+        err = lnk_patch_imm12(ctx, place_addr, target + addend, 16)
+    } else { if rel_type == LNK_R_GOT_PAGE || rel_type == LNK_R_TLSIE_GOT_PAGE {
+        if !ctx.got_index.has(name) {
+            lnk_fail(ctx, f"lysogen link: GOT relocation to '{name}' in {obj.origin} has no GOT slot")
+            return false
+        }
+        err = lnk_patch_adrp(ctx, place_addr, ctx.got_addr + 8 * (3 + ctx.got_index.get(name)))
+    } else { if rel_type == LNK_R_GOT_LO12 || rel_type == LNK_R_TLSIE_GOT_LO12 {
+        if !ctx.got_index.has(name) {
+            lnk_fail(ctx, f"lysogen link: GOT relocation to '{name}' in {obj.origin} has no GOT slot")
+            return false
+        }
+        err = lnk_patch_imm12(ctx, place_addr, ctx.got_addr + 8 * (3 + ctx.got_index.get(name)), 8)
+    } else { if lnk_is_tprel(rel_type) {
+        if !defined {
+            lnk_fail(ctx, f"lysogen link: local-exec TLS relocation to undefined symbol '{name}' in {obj.origin}")
+            return false
+        }
+        // AArch64 variant-I TLS: TPIDR_EL0 points at the
+        // 16-byte TCB head; variables follow it.
+        atom tprel: int = (sym_addr - ctx.tls_addr) + 16 + addend
+        if tprel < 0 || tprel >= 16777216 {
+            lnk_fail(ctx, f"lysogen link: TLS offset for '{name}' out of range in {obj.origin}")
+            return false
+        }
+        if rel_type == LNK_R_TPREL_HI12 {
+            err = lnk_patch_imm12(ctx, place_addr, tprel / 4096, 1)
+        } else { if rel_type == LNK_R_TPREL_LO12 {
+            err = lnk_patch_imm12(ctx, place_addr, tprel, 1)
+        } else {
+            shadow scale: int = 1
+            if rel_type == LNK_R_TPREL_LDST64_LO12 { scale = 8 }
+            if rel_type == LNK_R_TPREL_LDST32_LO12 { scale = 4 }
+            if rel_type == LNK_R_TPREL_LDST16_LO12 { scale = 2 }
+            err = lnk_patch_imm12(ctx, place_addr, tprel, scale)
+        } }
+    } else {
+        lnk_fail(ctx, f"lysogen link: unsupported relocation type {rel_type} in {obj.origin}")
+        return false
+    } } } } } } } } } } } } } } } }
+    if err != "" {
+        lnk_fail(ctx, f"lysogen link: relocation to '{name}' in {obj.origin}: {err}")
+        return false
+    }
+    return true
+}
+
+pulse lnk_needs_plt(rel_type: int) -> bool {
+    return rel_type == LNK_R_PC32 || rel_type == LNK_R_PLT32 || rel_type == LNK_R_PREL32 || rel_type == LNK_R_CALL26 || rel_type == LNK_R_JUMP26 || rel_type == LNK_R_LDST128_LO12 || rel_type == LNK_R_ADR_PG_HI21 || rel_type == LNK_R_ADD_LO12 || rel_type == LNK_R_LDST64_LO12 || rel_type == LNK_R_LDST32_LO12 || rel_type == LNK_R_LDST16_LO12 || rel_type == LNK_R_LDST8_LO12
+}
+
+pulse lnk_is_tprel(rel_type: int) -> bool {
+    return rel_type == LNK_R_TPREL_HI12 || rel_type == LNK_R_TPREL_LO12 || rel_type == LNK_R_TPREL_LDST64_LO12 || rel_type == LNK_R_TPREL_LDST32_LO12 || rel_type == LNK_R_TPREL_LDST16_LO12 || rel_type == LNK_R_TPREL_LDST8_LO12
+}
+
+// Link XCU/ELF objects and ar archives into an ELF64
+// executable for opts.platform and the inputs'
+// architecture (mixed architectures are a hard error).
+pulse lnk_link_executable(inputs: ref Vec<str>, opts: LinkOptions) -> LinkResult {
+    shadow result: LinkResult = spawn LinkResult {}
+    shadow ctx: LinkCtx = spawn LinkCtx {}
+    ctx.opts = opts
+    shadow archives: Vec<LinkArchive> = spawn Vec<LinkArchive> {}
+    shadow i: int = 0
+    while i < inputs.len() {
+        atom path: str = inputs.get(i)
+        shadow bytes: str = ""
+        shadow read_ok: bool = false
+        probe io_read_bytes(path) {
+            diverge Result.Ok(text) -> { bytes = text read_ok = true }
+            diverge Result.Err(e) -> { read_ok = false }
+        }
+        if !read_ok {
+            result.error = f"lysogen link: cannot read {path}"
+            return result
+        }
+        if lnk_is_xcu(bytes) {
+            atom obj: LinkObject = lnk_read_xcu(bytes, path)
+            if obj.error != "" {
+                result.error = f"lysogen link: {obj.error}"
+                return result
+            }
+            ctx.objects.push(obj)
+        } else { if lnk_is_archive(bytes) {
+            atom archive: LinkArchive = lnk_parse_archive(bytes, path)
+            if archive.error != "" {
+                result.error = f"lysogen link: {archive.error}"
+                return result
+            }
+            archives.push(archive)
+        } else {
+            atom obj: LinkObject = lnk_read_elf_reloc(bytes, path)
+            if obj.error != "" {
+                result.error = f"lysogen link: {obj.error}"
+                return result
+            }
+            ctx.objects.push(obj)
+        } }
+        i += 1
+    }
+    if ctx.objects.len() == 0 {
+        result.error = "lysogen link: no input objects"
+        return result
+    }
+    ctx.arch = ctx.objects.get(0).arch
+    ctx.aarch64 = ctx.arch == LNK_ARCH_AARCH64
+    i = 0
+    while i < ctx.objects.len() {
+        if ctx.objects.get(i).arch != ctx.arch {
+            result.error = f"lysogen link: mixed architectures: {ctx.objects.get(0).origin} is {lnk_arch_name(ctx.arch)} but {ctx.objects.get(i).origin} is {lnk_arch_name(ctx.objects.get(i).arch)} (for a cross build, point XPHAGE_CROSS_XPRT at a target-architecture libxprt.a)"
+            return result
+        }
+        i += 1
+    }
+    atom platform: int = opts.platform
+    if !ctx.aarch64 && !lnk_platform_is_linux(platform) {
+        result.error = f"lysogen link: platform '{lnk_platform_name(platform)}' is supported by the Lysogen linker on AArch64 only; x86_64 {lnk_platform_name(platform)} builds use the system linker driver"
+        return result
+    }
+    if opts.interp != "" {
+        ctx.interp = opts.interp
+    } else {
+        ctx.interp = lnk_platform_interp(platform, ctx.aarch64)
+    }
+    ctx.note_bytes = lnk_platform_notes(platform)
+    atom linker_defined: Vec<str> = lnk_linker_defined_names(ctx)
+    i = 0
+    while i < ctx.objects.len() {
+        if !lnk_scan_object(ctx, i) {
+            result.error = ctx.error
+            return result
+        }
+        i += 1
+    }
+    if !lnk_pull_archives(ctx, archives, linker_defined) {
+        result.error = ctx.error
+        return result
+    }
+    result.pulled = ctx.pulled
+    if lnk_global_index(ctx, opts.entry) < 0 {
+        result.error = f"lysogen link: entry symbol '{opts.entry}' not defined"
+        return result
+    }
+    if !lnk_classify(ctx, linker_defined) {
+        result.error = ctx.error
+        return result
+    }
+    lnk_sort_undefs(ctx)
+    if !lnk_synthesize_helpers(ctx) {
+        result.error = ctx.error
+        return result
+    }
+    if !lnk_resolve_needed(ctx, linker_defined) {
+        result.error = ctx.error
+        return result
+    }
+    if !lnk_emit_image(ctx, linker_defined) {
+        result.error = ctx.error
+        return result
+    }
+    // Write the image and mark it executable.
+    atom img_copy: Vec<int> = ctx.img
+    atom content: str = str_from_bytes(img_copy)
+    shadow write_ok: bool = false
+    probe io_write_bytes(opts.output, content) {
+        diverge Result.Ok(n) -> { write_ok = true }
+        diverge Result.Err(e) -> { write_ok = false }
+    }
+    if !write_ok {
+        result.error = f"lysogen link: cannot write {opts.output}"
+        return result
+    }
+    shadow mode: int = 493
+    probe io_permissions(opts.output) {
+        diverge Result.Ok(current) -> { mode = current | 73 }
+        diverge Result.Err(e) -> { }
+    }
+    io_set_permissions(opts.output, mode)
+    if opts.verbose {
+        result.verbose_line = f"[lysogen] linked {ctx.objects.len()} objects ({lnk_platform_name(platform)}), {ctx.plt_syms.len()} PLT symbols, {ctx.copy_syms.len()} copy relocs -> {opts.output}"
+    }
+    result.success = true
+    return result
+}
