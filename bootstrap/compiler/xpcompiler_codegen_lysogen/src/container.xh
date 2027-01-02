@@ -1,0 +1,1103 @@
+// xpcompiler_codegen_lysogen/container -- Vec/Map/Set
+// representation, validation, deep copy, snapshots and
+// comparison for the Lysogen backend, mirroring the LLVM
+// backend's container.xh and the XIL backend's semantics
+// (the reference): insertion-ordered dense entries,
+// copy semantics on every value store, stage 0's panic
+// messages with exit 101, order-independent Map/Set
+// equality and sorted-key/entry ordering.
+//
+// Representation: a container value is a heap ptr
+// (malloc, leaked like this backend's aggregates) to a
+// 24-byte header -- length at +0, capacity at +8, data
+// ptr at +16. The data block holds 8-byte element words:
+// one word per Vec/Set entry, two per Map entry (key
+// then value). An element word encodes exactly as an
+// enum payload does (enum.xh): int/bool/char as
+// themselves, float as its bit pattern, str and heap
+// values as the ptr. Every value store deep-copies the
+// container through its type's copy helper (forge.xh),
+// so copy semantics match stage 0 exactly, nested
+// containers and recursion through a container included.
+//
+// Stack/slot discipline: loop state and operands live in
+// frame slots (allocated monotonically, the frame size
+// patched in the epilogue), never in caller-saved
+// registers across a call. Header/index arguments to the
+// primitives below are slot indices; results land in rax
+// (or xmm0 for a float element).
+
+// ---- type shape --------------------------------------------
+
+pulse lys_container_kind(ty: str) -> str {
+    atom bare: str = lys_trim(ty)
+    if lys_has_prefix(bare, "Vec<") { return "Vec" }
+    if lys_has_prefix(bare, "Map<") { return "Map" }
+    if lys_has_prefix(bare, "Set<") { return "Set" }
+    return ""
+}
+
+pulse lys_is_container(ty: str) -> bool {
+    return lys_container_kind(ty) != ""
+}
+
+// A heap value rides as a ptr and deep-copies on every
+// value store: a forge/enum aggregate or a container.
+pulse lys_is_heap(ctx: ref LysCtx, ty: str) -> bool {
+    if lys_is_container(ty) { return true }
+    return lys_is_aggregate(ctx, ty)
+}
+
+// The type arguments of a container type text, as
+// written (Vec<int> -> ["int"], Map<str, int> ->
+// ["str", "int"]); empty when not a container shape.
+pulse lys_container_args(ty: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom kind: str = lys_container_kind(ty)
+    if kind == "" { return out }
+    atom bare: str = lys_trim(ty)
+    if !lys_has_suffix(bare, ">") { return out }
+    atom inner: str = bare.slice(kind.len() + 1, bare.len() - 1)
+    return lys_split_types(inner)
+}
+
+// Canonical form of a type text without validating it:
+// scalar aliases fold, container arguments normalise
+// recursively, anything else is its bare text. The pure
+// type inference (lys_expr_type) reports this shape;
+// lys_validate_type decides support.
+pulse lys_normalize_type(ty: str) -> str {
+    atom bare: str = lys_bare_type(ty)
+    atom scalar: str = lys_norm_ty_quiet(bare)
+    if scalar != "" { return scalar }
+    atom kind: str = lys_container_kind(bare)
+    if kind != "" {
+        atom args: Vec<str> = lys_container_args(bare)
+        shadow out: str = f"{kind}<"
+        shadow i: int = 0
+        while i < args.len() {
+            if i > 0 { out = f"{out}," }
+            out = f"{out}{lys_normalize_type(args.get(i))}"
+            i += 1
+        }
+        return f"{out}>"
+    }
+    return bare
+}
+
+// Canonical element types of a canonical container type:
+// Vec/Set one, Map key then value.
+pulse lys_container_elems(ty: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom args: Vec<str> = lys_container_args(ty)
+    shadow i: int = 0
+    while i < args.len() {
+        out.push(lys_normalize_type(args.get(i)))
+        i += 1
+    }
+    return out
+}
+
+pulse lys_container_words(ty: str) -> int {
+    if lys_container_kind(ty) == "Map" { return 2 }
+    return 1
+}
+
+// Whether a type may key a Map or element a Set (stage
+// 0's XP2074 rule): int/bool/char/str, or a forge/enum
+// built recursively from those -- no float, container or
+// closure anywhere inside. A recursive aggregate is not
+// key-supported (its expansion never bottoms out).
+pulse lys_key_supported(ctx: ref LysCtx, ty: str, path: str) -> bool {
+    atom canon: str = lys_normalize_type(ty)
+    if canon == "int" || canon == "bool" || canon == "char" || canon == "str" {
+        return true
+    }
+    if !lys_is_aggregate(ctx, canon) { return false }
+    shadow seen: Vec<str> = spawn Vec<str> {}
+    if path != "" { seen = lys_split_params(path) }
+    shadow i: int = 0
+    while i < seen.len() {
+        if seen.get(i) == canon { return false }
+        i += 1
+    }
+    shadow next_path: str = canon
+    if path != "" { next_path = f"{path}\n{canon}" }
+    atom decl: int = lys_decl_index(ctx, canon)
+    atom node = ctx.module_nodes.get(ctx.decl_node.get(decl))
+    if ctx.decl_kind.get(decl) == "forge" {
+        shadow field: int = node.a
+        while field >= 0 {
+            atom fnode = ctx.module_nodes.get(field)
+            shadow raw: str = fnode.aux
+            if raw == "" && fnode.a >= 0 {
+                raw = lys_expr_type(ctx, ctx.module_nodes, fnode.a)
+            }
+            if !lys_key_supported(ctx, raw, next_path) { return false }
+            field = fnode.c
+        }
+        return true
+    }
+    shadow variant: int = node.a
+    while variant >= 0 {
+        atom payload: Vec<str> = lys_split_types(ctx.module_nodes.get(variant).aux)
+        shadow pi: int = 0
+        while pi < payload.len() {
+            if !lys_key_supported(ctx, payload.get(pi), next_path) { return false }
+            pi += 1
+        }
+        variant = ctx.module_nodes.get(variant).c
+    }
+    return true
+}
+
+// Validate a type text for this backend and return its
+// canonical form, "" when unsupported (the caller fails
+// loudly with the original text). `path` is the
+// newline-joined aggregate chain being validated and
+// `in_container` marks that a container layer was crossed
+// since the last aggregate: recursion through a
+// container (Node { kids: Vec<Node> }) needs no complete
+// type and validates, while a by-value cycle fails with
+// the cycle named, as the XIL backend does.
+pulse lys_validate_type(ctx: mut_ref LysCtx, ty: str, path: str, in_container: int) -> str {
+    if ctx.error != "" { return "" }
+    atom bare: str = lys_bare_type(ty)
+    atom scalar: str = lys_norm_ty_quiet(bare)
+    if scalar != "" { return scalar }
+    atom kind: str = lys_container_kind(bare)
+    if kind != "" {
+        atom args: Vec<str> = lys_container_args(bare)
+        shadow want: int = 1
+        if kind == "Map" { want = 2 }
+        if args.len() != want {
+            lys_fail(ctx, f"type {ty}")
+            return ""
+        }
+        shadow elems: Vec<str> = spawn Vec<str> {}
+        shadow i: int = 0
+        while i < args.len() {
+            atom elem: str = lys_validate_type(ctx, args.get(i), path, 1)
+            if elem == "" || elem == "void" {
+                if ctx.error == "" {
+                    lys_fail(ctx, f"type {args.get(i)} (element of {ty})")
+                }
+                return ""
+            }
+            elems.push(elem)
+            i += 1
+        }
+        if kind == "Map" && !lys_key_supported(ctx, elems.get(0), "") {
+            lys_fail(ctx, f"Map key type {elems.get(0)}")
+            return ""
+        }
+        if kind == "Set" && !lys_key_supported(ctx, elems.get(0), "") {
+            lys_fail(ctx, f"Set element type {elems.get(0)}")
+            return ""
+        }
+        shadow canon: str = f"{kind}<{elems.get(0)}"
+        if kind == "Map" { canon = f"{canon},{elems.get(1)}" }
+        return f"{canon}>"
+    }
+    if lys_is_aggregate(ctx, bare) {
+        if in_container == 1 && path != "" {
+            atom seen: Vec<str> = lys_split_params(path)
+            shadow i: int = 0
+            while i < seen.len() {
+                if seen.get(i) == bare { return bare }
+                i += 1
+            }
+        }
+        lys_validate_decl(ctx, bare, path)
+        if ctx.error != "" { return "" }
+        return bare
+    }
+    return ""
+}
+
+// ---- small encoding helpers --------------------------------
+
+pulse lys_new_slot(ctx: mut_ref LysCtx) -> int {
+    atom slot: int = ctx.next_slot
+    ctx.next_slot += 1
+    return slot
+}
+
+// cmp rax, imm32.
+pulse lys_cmp_rax_imm32(ctx: mut_ref LysCtx, value: int) -> int {
+    lys_e(ctx, 72)
+    lys_e(ctx, 61)
+    lys_e32(ctx, value)
+    return ctx.text.len()
+}
+
+// imul rax, rax, imm32.
+pulse lys_imul_rax_imm32(ctx: mut_ref LysCtx, value: int) -> int {
+    lys_e(ctx, 72)
+    lys_e(ctx, 105)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_e32(ctx, value)
+    return ctx.text.len()
+}
+
+// shl rax, imm8.
+pulse lys_shl_rax(ctx: mut_ref LysCtx, bits: int) -> int {
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 4, LYS_RAX)
+    lys_e(ctx, bits)
+    return ctx.text.len()
+}
+
+// Load a header field (0 len, 8 cap, 16 data) of the
+// container in `header_slot` into rax.
+pulse lys_cont_load_field(ctx: mut_ref LysCtx, header_slot: int, offset: int) -> int {
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(header_slot))
+    lys_load_mem(ctx, LYS_RAX, LYS_RCX, offset)
+    return 0
+}
+
+// Store rax into a header field of the container in
+// `header_slot` (rax preserved).
+pulse lys_cont_store_field(ctx: mut_ref LysCtx, header_slot: int, offset: int) -> int {
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(header_slot))
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, offset)
+    return 0
+}
+
+// A fresh empty container header in rax. The data block
+// starts as a small non-null allocation so growth can
+// memcpy from it unconditionally.
+pulse lys_cont_new(ctx: mut_ref LysCtx) -> int {
+    lys_mov_imm32(ctx, LYS_RDI, 24)
+    lys_call_libc(ctx, "malloc")
+    lys_push_rax(ctx)
+    lys_mov_imm32(ctx, LYS_RDI, 8)
+    lys_call_libc(ctx, "malloc")
+    lys_load_rsp(ctx, LYS_RCX, 0)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 16)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 8)
+    lys_pop_into(ctx, LYS_RAX)
+    return 0
+}
+
+// Grow the container in `header_slot` to hold at least
+// the entry count in rax (a non-positive count, or one
+// the capacity already covers, is a no-op -- reserve's
+// contract). Growth is geometric; the old data block
+// leaks, as this backend's heap values do.
+pulse lys_cont_ensure_cap(ctx: mut_ref LysCtx, ty: str, header_slot: int) -> int {
+    atom needed_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(needed_slot))
+    lys_cont_load_field(ctx, header_slot, 8)
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(needed_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    atom done_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 13, done_label)
+    // new_cap = max(needed, max(4, cap * 2))
+    lys_cont_load_field(ctx, header_slot, 8)
+    lys_rr(ctx, 1, LYS_RAX, LYS_RAX)
+    lys_cmp_rax_imm32(ctx, 4)
+    atom cap_ok_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 13, cap_ok_label)
+    lys_mov_imm32(ctx, LYS_RAX, 4)
+    lys_bind_label(ctx, cap_ok_label)
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(needed_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    atom cap_done_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 13, cap_done_label)
+    lys_mov_rr(ctx, LYS_RAX, LYS_RCX)
+    lys_bind_label(ctx, cap_done_label)
+    atom newcap_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(newcap_slot))
+    lys_imul_rax_imm32(ctx, lys_container_words(ty) * 8)
+    lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+    lys_call_libc(ctx, "malloc")
+    atom newdata_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(newdata_slot))
+    // memcpy(new_data, old_data, len * words * 8)
+    lys_load_rbp(ctx, LYS_RDI, lys_slot_disp(newdata_slot))
+    lys_cont_load_field(ctx, header_slot, 16)
+    lys_mov_rr(ctx, LYS_RSI, LYS_RAX)
+    lys_cont_load_field(ctx, header_slot, 0)
+    lys_imul_rax_imm32(ctx, lys_container_words(ty) * 8)
+    lys_mov_rr(ctx, LYS_RDX, LYS_RAX)
+    lys_call_libc(ctx, "memcpy")
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(newdata_slot))
+    lys_cont_store_field(ctx, header_slot, 16)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(newcap_slot))
+    lys_cont_store_field(ctx, header_slot, 8)
+    lys_bind_label(ctx, done_label)
+    return 0
+}
+
+// Address of entry `index_slot`'s word `part` in rax.
+pulse lys_cont_word_ptr(ctx: mut_ref LysCtx, ty: str, header_slot: int, index_slot: int, part: int) -> int {
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    if lys_container_words(ty) == 2 {
+        lys_rr(ctx, 1, LYS_RAX, LYS_RAX)
+    }
+    if part != 0 {
+        lys_add_rax_imm32(ctx, part)
+    }
+    lys_shl_rax(ctx, 3)
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(header_slot))
+    lys_load_mem(ctx, LYS_RCX, LYS_RCX, 16)
+    lys_rr(ctx, 1, LYS_RAX, LYS_RCX)
+    return 0
+}
+
+// The element word at entry `index_slot`, part `part`,
+// in rax.
+pulse lys_cont_load_word(ctx: mut_ref LysCtx, ty: str, header_slot: int, index_slot: int, part: int) -> int {
+    lys_cont_word_ptr(ctx, ty, header_slot, index_slot, part)
+    lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+    return 0
+}
+
+// Encode the value in rax/xmm0 as an element word in
+// rax, deep-copying a heap value so the container owns
+// it (self-insertion copies before any growth can move
+// the data block).
+pulse lys_cont_encode_word(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
+    if lys_is_heap(ctx, ty) {
+        lys_copy_value(ctx, nodes, ty)
+        if ctx.error != "" { return 0 }
+    }
+    if ty == "float" {
+        lys_movq_rax_xmm0(ctx)
+    }
+    return 0
+}
+
+// Load entry `index_slot`'s part as a value of `part_ty`
+// in rax/xmm0, aliasing the stored heap value.
+pulse lys_cont_load_elem(ctx: mut_ref LysCtx, ty: str, header_slot: int, index_slot: int, part: int, part_ty: str) -> int {
+    lys_cont_load_word(ctx, ty, header_slot, index_slot, part)
+    if part_ty == "float" {
+        lys_movq_xmm0_rax(ctx)
+    }
+    return 0
+}
+
+// As lys_cont_load_elem, but the owned copy stage 0's
+// get/at/index/first/last/pop/remove_at return: mutating
+// a returned nested container never reaches the stored
+// element.
+pulse lys_cont_load_elem_copy(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, header_slot: int, index_slot: int, part: int, part_ty: str) -> int {
+    lys_cont_load_elem(ctx, ty, header_slot, index_slot, part, part_ty)
+    if lys_is_heap(ctx, part_ty) {
+        lys_copy_value(ctx, nodes, part_ty)
+        if ctx.error != "" { return 0 }
+    }
+    return 0
+}
+
+// Store the word in `word_slot` at entry `index_slot`'s
+// part.
+pulse lys_cont_store_word(ctx: mut_ref LysCtx, ty: str, header_slot: int, index_slot: int, part: int, word_slot: int) -> int {
+    lys_cont_word_ptr(ctx, ty, header_slot, index_slot, part)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(word_slot))
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+    return 0
+}
+
+// Stage 0's container panic: `panic: <msg>`, exit 101.
+pulse lys_cont_panic(ctx: mut_ref LysCtx, message: str) -> int {
+    ctx.need_panic_msg = 1
+    lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, message))
+    lys_call_helper(ctx, ctx.fn_panic_msg)
+    return 0
+}
+
+// Bounds-check `index_slot` against the container in
+// `header_slot`, panicking with `message` outside
+// [0, len).
+pulse lys_cont_check_index(ctx: mut_ref LysCtx, header_slot: int, index_slot: int, message: str) -> int {
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_cmp_rax_imm32(ctx, 0)
+    atom ok_label: int = lys_new_label(ctx)
+    atom panic_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 12, panic_label)
+    lys_cont_load_field(ctx, header_slot, 0)
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(index_slot))
+    lys_rr(ctx, 57, LYS_RCX, LYS_RAX)
+    lys_jcc(ctx, 12, ok_label)
+    lys_bind_label(ctx, panic_label)
+    lys_cont_panic(ctx, message)
+    lys_bind_label(ctx, ok_label)
+    return 0
+}
+
+// Panic with `message` when the container is empty.
+pulse lys_cont_check_nonempty(ctx: mut_ref LysCtx, header_slot: int, message: str) -> int {
+    lys_cont_load_field(ctx, header_slot, 0)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    atom ok_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 5, ok_label)
+    lys_cont_panic(ctx, message)
+    lys_bind_label(ctx, ok_label)
+    return 0
+}
+
+// Remove entry `index_slot` (already bounds-checked),
+// shifting later entries down so insertion order holds.
+pulse lys_cont_remove_at(ctx: mut_ref LysCtx, ty: str, header_slot: int, index_slot: int) -> int {
+    atom dst_slot: int = lys_new_slot(ctx)
+    lys_cont_word_ptr(ctx, ty, header_slot, index_slot, 0)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    atom next_slot: int = lys_new_slot(ctx)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_add_rax_imm32(ctx, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(next_slot))
+    atom src_slot: int = lys_new_slot(ctx)
+    lys_cont_word_ptr(ctx, ty, header_slot, next_slot, 0)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(src_slot))
+    // memmove(dst, src, (len - index - 1) * words * 8)
+    lys_cont_load_field(ctx, header_slot, 0)
+    lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(index_slot))
+    lys_rr(ctx, 41, LYS_RAX, LYS_RCX)
+    lys_add_rax_imm32(ctx, -1)
+    lys_imul_rax_imm32(ctx, lys_container_words(ty) * 8)
+    lys_mov_rr(ctx, LYS_RDX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RDI, lys_slot_disp(dst_slot))
+    lys_load_rbp(ctx, LYS_RSI, lys_slot_disp(src_slot))
+    lys_call_libc(ctx, "memmove")
+    lys_cont_load_field(ctx, header_slot, 0)
+    lys_add_rax_imm32(ctx, -1)
+    lys_cont_store_field(ctx, header_slot, 0)
+    return 0
+}
+
+// The index of the first entry whose key word (part 0)
+// equals `key_word_slot` under `key_ty` equality, or -1
+// in rax. Linear in insertion order, as stage 0's dense
+// Map/Set lookup is.
+pulse lys_cont_find(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, header_slot: int, key_word_slot: int, key_ty: str) -> int {
+    atom i_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    atom cond_label: int = lys_new_label(ctx)
+    atom body_label: int = lys_new_label(ctx)
+    atom found_label: int = lys_new_label(ctx)
+    atom done_label: int = lys_new_label(ctx)
+    lys_bind_label(ctx, cond_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, header_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, done_label)
+    lys_bind_label(ctx, body_label)
+    lys_cont_load_word(ctx, ty, header_slot, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(key_word_slot))
+    lys_push_rax(ctx)
+    lys_compare_values_stack(ctx, nodes, "==", key_ty)
+    if ctx.error != "" { return 0 }
+    lys_drop_stack(ctx, 16)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    lys_jcc(ctx, 5, found_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_add_rax_imm32(ctx, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_jmp(ctx, cond_label)
+    lys_bind_label(ctx, found_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_jmp(ctx, done_label)
+    lys_bind_label(ctx, done_label)
+    // Reached from the loop exit with rax = i == len, or
+    // from found with rax = i. Distinguish by re-testing:
+    // the found path stored its index in rax and the exit
+    // path falls through with i == len; both reload i and
+    // compare against len.
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, header_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    atom have_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 12, have_label)
+    lys_mov_imm(ctx, LYS_RAX, -1)
+    lys_bind_label(ctx, have_label)
+    return 0
+}
+
+// ---- copy, assign, snapshot, sorted copy -------------------
+
+// Deep-copy the container ptr in rax; copied ptr in rax.
+// The body of a container type's copy helper.
+pulse lys_cont_copy(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
+    atom src_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(src_slot))
+    lys_cont_new(ctx)
+    atom dst_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    lys_cont_load_field(ctx, src_slot, 0)
+    lys_cont_ensure_cap(ctx, ty, dst_slot)
+    atom elems: Vec<str> = lys_container_elems(ty)
+    atom i_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    atom cond_label: int = lys_new_label(ctx)
+    atom done_label: int = lys_new_label(ctx)
+    lys_bind_label(ctx, cond_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, src_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, done_label)
+    shadow part: int = 0
+    while part < elems.len() {
+        lys_cont_load_elem(ctx, ty, src_slot, i_slot, part, elems.get(part))
+        lys_cont_encode_word(ctx, nodes, elems.get(part))
+        if ctx.error != "" { return 0 }
+        atom word_slot: int = lys_new_slot(ctx)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(word_slot))
+        lys_cont_store_word(ctx, ty, dst_slot, i_slot, part, word_slot)
+        part += 1
+    }
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_add_rax_imm32(ctx, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_jmp(ctx, cond_label)
+    lys_bind_label(ctx, done_label)
+    lys_cont_load_field(ctx, src_slot, 0)
+    lys_cont_store_field(ctx, dst_slot, 0)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    return 0
+}
+
+// Copy contents src -> dst, dst at [rsp], src at
+// [rsp+8]: deep-copy the source, then take over its
+// header fields so aliases of dst (a ref/mut_ref
+// parameter) see the new contents.
+pulse lys_cont_assign_contents(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> int {
+    atom dst_slot: int = lys_new_slot(ctx)
+    lys_load_rsp(ctx, LYS_RAX, 0)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    atom src_slot: int = lys_new_slot(ctx)
+    lys_load_rsp(ctx, LYS_RAX, 8)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(src_slot))
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(src_slot))
+    lys_copy_value(ctx, nodes, ty)
+    if ctx.error != "" { return 0 }
+    atom copied_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(copied_slot))
+    shadow offset: int = 0
+    while offset < 24 {
+        lys_cont_load_field(ctx, copied_slot, offset)
+        lys_cont_store_field(ctx, dst_slot, offset)
+        offset += 8
+    }
+    return 0
+}
+
+// A shallow copy of the container in `src_slot` with its
+// entries insertion-sorted by key/element `<`, for
+// Map/Set ordering. Elements are shared read-only;
+// sorting swaps whole entries and never mutates them.
+// The sorted header ptr lands in rax.
+pulse lys_cont_sorted_copy(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, src_slot: int) -> int {
+    atom key_ty: str = lys_container_elems(ty).get(0)
+    lys_cont_new(ctx)
+    atom dst_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    lys_cont_load_field(ctx, src_slot, 0)
+    lys_cont_ensure_cap(ctx, ty, dst_slot)
+    // memcpy(dst data, src data, len * words * 8)
+    lys_cont_load_field(ctx, dst_slot, 16)
+    lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+    lys_cont_load_field(ctx, src_slot, 16)
+    lys_mov_rr(ctx, LYS_RSI, LYS_RAX)
+    lys_cont_load_field(ctx, src_slot, 0)
+    lys_imul_rax_imm32(ctx, lys_container_words(ty) * 8)
+    lys_mov_rr(ctx, LYS_RDX, LYS_RAX)
+    lys_call_libc(ctx, "memcpy")
+    lys_cont_load_field(ctx, src_slot, 0)
+    lys_cont_store_field(ctx, dst_slot, 0)
+    atom i_slot: int = lys_new_slot(ctx)
+    lys_mov_imm32(ctx, LYS_RAX, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    atom outer_label: int = lys_new_label(ctx)
+    atom outer_done: int = lys_new_label(ctx)
+    lys_bind_label(ctx, outer_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, dst_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, outer_done)
+    atom j_slot: int = lys_new_slot(ctx)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(j_slot))
+    atom inner_label: int = lys_new_label(ctx)
+    atom inner_done: int = lys_new_label(ctx)
+    lys_bind_label(ctx, inner_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(j_slot))
+    lys_cmp_rax_imm32(ctx, 0)
+    lys_jcc(ctx, 14, inner_done)
+    atom jm1_slot: int = lys_new_slot(ctx)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(j_slot))
+    lys_add_rax_imm32(ctx, -1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(jm1_slot))
+    lys_cont_load_word(ctx, ty, dst_slot, j_slot, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_word(ctx, ty, dst_slot, jm1_slot, 0)
+    lys_push_rax(ctx)
+    lys_compare_values_stack(ctx, nodes, "<", key_ty)
+    if ctx.error != "" { return 0 }
+    lys_drop_stack(ctx, 16)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    lys_jcc(ctx, 4, inner_done)
+    shadow part: int = 0
+    while part < lys_container_words(ty) {
+        atom tmp_slot: int = lys_new_slot(ctx)
+        lys_cont_load_word(ctx, ty, dst_slot, j_slot, part)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(tmp_slot))
+        atom prev_slot: int = lys_new_slot(ctx)
+        lys_cont_load_word(ctx, ty, dst_slot, jm1_slot, part)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(prev_slot))
+        lys_cont_store_word(ctx, ty, dst_slot, j_slot, part, prev_slot)
+        lys_cont_store_word(ctx, ty, dst_slot, jm1_slot, part, tmp_slot)
+        part += 1
+    }
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(j_slot))
+    lys_add_rax_imm32(ctx, -1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(j_slot))
+    lys_jmp(ctx, inner_label)
+    lys_bind_label(ctx, inner_done)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_add_rax_imm32(ctx, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_jmp(ctx, outer_label)
+    lys_bind_label(ctx, outer_done)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    return 0
+}
+
+// A fresh Vec<part_ty> snapshot of part `part` of every
+// entry of the container in `src_slot`, insertion order,
+// elements deep-copied (Map.keys/values, Set.to_vec).
+// The Vec header ptr lands in rax.
+pulse lys_cont_snapshot(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, src_slot: int, part: int, part_ty: str) -> int {
+    atom vec_ty: str = f"Vec<{part_ty}>"
+    lys_cont_new(ctx)
+    atom dst_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    lys_cont_load_field(ctx, src_slot, 0)
+    lys_cont_ensure_cap(ctx, vec_ty, dst_slot)
+    atom i_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    atom cond_label: int = lys_new_label(ctx)
+    atom done_label: int = lys_new_label(ctx)
+    lys_bind_label(ctx, cond_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, src_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, done_label)
+    lys_cont_load_elem(ctx, ty, src_slot, i_slot, part, part_ty)
+    lys_cont_encode_word(ctx, nodes, part_ty)
+    if ctx.error != "" { return 0 }
+    atom word_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(word_slot))
+    lys_cont_store_word(ctx, vec_ty, dst_slot, i_slot, 0, word_slot)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_add_rax_imm32(ctx, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_jmp(ctx, cond_label)
+    lys_bind_label(ctx, done_label)
+    lys_cont_load_field(ctx, src_slot, 0)
+    lys_cont_store_field(ctx, dst_slot, 0)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(dst_slot))
+    return 0
+}
+
+// ---- comparison --------------------------------------------
+// Operands on the expression stack: rhs at [rsp], lhs at
+// [rsp+8]. Result bool in rax, stack balanced. Vec
+// equality is length plus elementwise ==; Vec ordering
+// is lexicographic by element < equivalence (a pair
+// where neither side is < -- NaN included -- is skipped,
+// then the shorter Vec is less), with >, <=, >= derived
+// from < exactly as stage 0 derives them. Map/Set
+// equality is order-independent; Map/Set ordering is a
+// three-way compare over sorted entries (first non-==
+// key/element, then for a Map the value, decides by <;
+// a NaN value is not == and not <, so it decides +1),
+// and every operator reads the compare's sign. That is
+// stage 0's operator shape, NaN cases included.
+
+pulse lys_vec_eq(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, lhs_slot: int, rhs_slot: int) -> int {
+    atom elem_ty: str = lys_container_elems(ty).get(0)
+    atom result_slot: int = lys_new_slot(ctx)
+    lys_mov_imm32(ctx, LYS_RAX, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    atom merge_label: int = lys_new_label(ctx)
+    lys_cont_load_field(ctx, lhs_slot, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_field(ctx, rhs_slot, 0)
+    lys_pop_into(ctx, LYS_RCX)
+    lys_rr(ctx, 57, LYS_RCX, LYS_RAX)
+    atom loop_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, loop_label)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_jmp(ctx, merge_label)
+    lys_bind_label(ctx, loop_label)
+    atom i_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    atom cond_label: int = lys_new_label(ctx)
+    lys_bind_label(ctx, cond_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, lhs_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, merge_label)
+    lys_cont_load_word(ctx, ty, lhs_slot, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_word(ctx, ty, rhs_slot, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_compare_values_stack(ctx, nodes, "==", elem_ty)
+    if ctx.error != "" { return 0 }
+    lys_drop_stack(ctx, 16)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    atom next_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 5, next_label)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_jmp(ctx, merge_label)
+    lys_bind_label(ctx, next_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_add_rax_imm32(ctx, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_jmp(ctx, cond_label)
+    lys_bind_label(ctx, merge_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    return 0
+}
+
+pulse lys_vec_lt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, lhs_slot: int, rhs_slot: int) -> int {
+    atom elem_ty: str = lys_container_elems(ty).get(0)
+    atom result_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    atom merge_label: int = lys_new_label(ctx)
+    atom i_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    atom cond_label: int = lys_new_label(ctx)
+    atom tail_label: int = lys_new_label(ctx)
+    lys_bind_label(ctx, cond_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, lhs_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, tail_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, rhs_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, tail_label)
+    // lhs[i] < rhs[i] decides true.
+    lys_cont_load_word(ctx, ty, lhs_slot, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_word(ctx, ty, rhs_slot, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_compare_values_stack(ctx, nodes, "<", elem_ty)
+    if ctx.error != "" { return 0 }
+    lys_drop_stack(ctx, 16)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    atom check_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, check_label)
+    lys_mov_imm32(ctx, LYS_RAX, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_jmp(ctx, merge_label)
+    lys_bind_label(ctx, check_label)
+    // rhs[i] < lhs[i] decides false; neither (equal, or
+    // NaN-incomparable) continues to the next element.
+    lys_cont_load_word(ctx, ty, rhs_slot, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_word(ctx, ty, lhs_slot, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_compare_values_stack(ctx, nodes, "<", elem_ty)
+    if ctx.error != "" { return 0 }
+    lys_drop_stack(ctx, 16)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    lys_jcc(ctx, 5, merge_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_add_rax_imm32(ctx, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_jmp(ctx, cond_label)
+    lys_bind_label(ctx, tail_label)
+    lys_cont_load_field(ctx, lhs_slot, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_field(ctx, rhs_slot, 0)
+    lys_pop_into(ctx, LYS_RCX)
+    lys_cmp_rax_rcx(ctx, 15)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_bind_label(ctx, merge_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    return 0
+}
+
+pulse lys_mapset_eq(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, lhs_slot: int, rhs_slot: int) -> int {
+    atom elems: Vec<str> = lys_container_elems(ty)
+    atom result_slot: int = lys_new_slot(ctx)
+    lys_mov_imm32(ctx, LYS_RAX, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    atom merge_label: int = lys_new_label(ctx)
+    lys_cont_load_field(ctx, lhs_slot, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_field(ctx, rhs_slot, 0)
+    lys_pop_into(ctx, LYS_RCX)
+    lys_rr(ctx, 57, LYS_RCX, LYS_RAX)
+    atom loop_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, loop_label)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_jmp(ctx, merge_label)
+    lys_bind_label(ctx, loop_label)
+    atom i_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    atom cond_label: int = lys_new_label(ctx)
+    lys_bind_label(ctx, cond_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, lhs_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, merge_label)
+    atom key_slot: int = lys_new_slot(ctx)
+    lys_cont_load_word(ctx, ty, lhs_slot, i_slot, 0)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(key_slot))
+    lys_cont_find(ctx, nodes, ty, rhs_slot, key_slot, elems.get(0))
+    if ctx.error != "" { return 0 }
+    atom found_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
+    lys_cmp_rax_imm32(ctx, 0)
+    atom present_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 13, present_label)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_jmp(ctx, merge_label)
+    lys_bind_label(ctx, present_label)
+    if lys_container_kind(ty) == "Map" {
+        lys_cont_load_word(ctx, ty, lhs_slot, i_slot, 1)
+        lys_push_rax(ctx)
+        lys_cont_load_word(ctx, ty, rhs_slot, found_slot, 1)
+        lys_push_rax(ctx)
+        lys_compare_values_stack(ctx, nodes, "==", elems.get(1))
+        if ctx.error != "" { return 0 }
+        lys_drop_stack(ctx, 16)
+        lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+        atom next_label: int = lys_new_label(ctx)
+        lys_jcc(ctx, 5, next_label)
+        lys_e(ctx, 49)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        lys_jmp(ctx, merge_label)
+        lys_bind_label(ctx, next_label)
+    }
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_add_rax_imm32(ctx, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_jmp(ctx, cond_label)
+    lys_bind_label(ctx, merge_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    return 0
+}
+
+// Three-way compare of two Map/Set values, -1/0/1 in
+// rax, over sorted copies of both sides.
+pulse lys_mapset_cmp(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, lhs_slot: int, rhs_slot: int) -> int {
+    atom elems: Vec<str> = lys_container_elems(ty)
+    lys_cont_sorted_copy(ctx, nodes, ty, lhs_slot)
+    if ctx.error != "" { return 0 }
+    atom sorted_lhs: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(sorted_lhs))
+    lys_cont_sorted_copy(ctx, nodes, ty, rhs_slot)
+    if ctx.error != "" { return 0 }
+    atom sorted_rhs: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(sorted_rhs))
+    atom result_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    atom merge_label: int = lys_new_label(ctx)
+    atom i_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    atom cond_label: int = lys_new_label(ctx)
+    atom tail_label: int = lys_new_label(ctx)
+    lys_bind_label(ctx, cond_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, sorted_lhs, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, tail_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_cont_load_field(ctx, sorted_rhs, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, tail_label)
+    // Keys equal? Then a Map compares values; a Set
+    // continues.
+    lys_cont_load_word(ctx, ty, sorted_lhs, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_word(ctx, ty, sorted_rhs, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_compare_values_stack(ctx, nodes, "==", elems.get(0))
+    if ctx.error != "" { return 0 }
+    lys_drop_stack(ctx, 16)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    atom key_decide: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, key_decide)
+    if lys_container_kind(ty) == "Map" {
+        lys_cont_load_word(ctx, ty, sorted_lhs, i_slot, 1)
+        lys_push_rax(ctx)
+        lys_cont_load_word(ctx, ty, sorted_rhs, i_slot, 1)
+        lys_push_rax(ctx)
+        lys_compare_values_stack(ctx, nodes, "==", elems.get(1))
+        if ctx.error != "" { return 0 }
+        lys_drop_stack(ctx, 16)
+        lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+        atom value_decide: int = lys_new_label(ctx)
+        lys_jcc(ctx, 4, value_decide)
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+        lys_add_rax_imm32(ctx, 1)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+        lys_jmp(ctx, cond_label)
+        lys_bind_label(ctx, value_decide)
+        lys_cont_load_word(ctx, ty, sorted_lhs, i_slot, 1)
+        lys_push_rax(ctx)
+        lys_cont_load_word(ctx, ty, sorted_rhs, i_slot, 1)
+        lys_push_rax(ctx)
+        lys_compare_values_stack(ctx, nodes, "<", elems.get(1))
+        if ctx.error != "" { return 0 }
+        lys_drop_stack(ctx, 16)
+        lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+        atom value_pos: int = lys_new_label(ctx)
+        lys_jcc(ctx, 4, value_pos)
+        lys_mov_imm(ctx, LYS_RAX, -1)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        lys_jmp(ctx, merge_label)
+        lys_bind_label(ctx, value_pos)
+        lys_mov_imm32(ctx, LYS_RAX, 1)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        lys_jmp(ctx, merge_label)
+    } else {
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+        lys_add_rax_imm32(ctx, 1)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(i_slot))
+        lys_jmp(ctx, cond_label)
+    }
+    lys_bind_label(ctx, key_decide)
+    lys_cont_load_word(ctx, ty, sorted_lhs, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_word(ctx, ty, sorted_rhs, i_slot, 0)
+    lys_push_rax(ctx)
+    lys_compare_values_stack(ctx, nodes, "<", elems.get(0))
+    if ctx.error != "" { return 0 }
+    lys_drop_stack(ctx, 16)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    atom key_pos: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, key_pos)
+    lys_mov_imm(ctx, LYS_RAX, -1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_jmp(ctx, merge_label)
+    lys_bind_label(ctx, key_pos)
+    lys_mov_imm32(ctx, LYS_RAX, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_jmp(ctx, merge_label)
+    lys_bind_label(ctx, tail_label)
+    lys_cont_load_field(ctx, sorted_lhs, 0)
+    lys_push_rax(ctx)
+    lys_cont_load_field(ctx, sorted_rhs, 0)
+    lys_pop_into(ctx, LYS_RCX)
+    lys_rr(ctx, 57, LYS_RCX, LYS_RAX)
+    atom tail_eq: int = lys_new_label(ctx)
+    atom tail_lt: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, tail_eq)
+    lys_jcc(ctx, 12, tail_lt)
+    lys_mov_imm32(ctx, LYS_RAX, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_jmp(ctx, merge_label)
+    lys_bind_label(ctx, tail_lt)
+    lys_mov_imm(ctx, LYS_RAX, -1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_bind_label(ctx, tail_eq)
+    lys_bind_label(ctx, merge_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    return 0
+}
+
+// One comparison operator over two container operands on
+// the stack (rhs [rsp], lhs [rsp+8]); bool in rax.
+pulse lys_container_compare(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, ty: str) -> int {
+    atom lhs_slot: int = lys_new_slot(ctx)
+    lys_load_rsp(ctx, LYS_RAX, 8)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(lhs_slot))
+    atom rhs_slot: int = lys_new_slot(ctx)
+    lys_load_rsp(ctx, LYS_RAX, 0)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(rhs_slot))
+    if lys_container_kind(ty) == "Vec" {
+        if op == "==" {
+            return lys_vec_eq(ctx, nodes, ty, lhs_slot, rhs_slot)
+        }
+        if op == "<" {
+            return lys_vec_lt(ctx, nodes, ty, lhs_slot, rhs_slot)
+        }
+        if op == ">" {
+            return lys_vec_lt(ctx, nodes, ty, rhs_slot, lhs_slot)
+        }
+        if op == "<=" {
+            lys_vec_lt(ctx, nodes, ty, rhs_slot, lhs_slot)
+            if ctx.error != "" { return 0 }
+            lys_normalise_bool(ctx, 1)
+            return 0
+        }
+        lys_vec_lt(ctx, nodes, ty, lhs_slot, rhs_slot)
+        if ctx.error != "" { return 0 }
+        lys_normalise_bool(ctx, 1)
+        return 0
+    }
+    if op == "==" {
+        return lys_mapset_eq(ctx, nodes, ty, lhs_slot, rhs_slot)
+    }
+    lys_mapset_cmp(ctx, nodes, ty, lhs_slot, rhs_slot)
+    if ctx.error != "" { return 0 }
+    lys_cmp_rax_imm32(ctx, 0)
+    if op == "<" { lys_setcc_rax(ctx, 12) }
+    elif op == ">" { lys_setcc_rax(ctx, 15) }
+    elif op == "<=" { lys_setcc_rax(ctx, 14) }
+    else { lys_setcc_rax(ctx, 13) }
+    return 0
+}
