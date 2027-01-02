@@ -787,6 +787,9 @@ pulse llvm_expr_exp(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, expect
         return llvm_expr(ctx, nodes, idx)
     }
     atom node = nodes.get(idx)
+    if llvm_is_extended(expected) && llvm_is_flex_literal(nodes, idx) {
+        return llvm_numeric_flex(ctx, nodes, idx, expected)
+    }
     if node.kind == ND_CLOSURE {
         return llvm_closure_expr(ctx, nodes, idx, expected)
     }
