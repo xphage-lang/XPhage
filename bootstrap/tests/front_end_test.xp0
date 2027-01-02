@@ -140,6 +140,20 @@ pulse main() -> int {
     atom scalar_ok: str = "pulse take(n: own int) -> int { return n } pulse main() -> int { shadow n: int = 7 beam take(n) beam n return n }"
     check("ownership: scalars copy, never move", run_front_end(scalar_ok) == 0)
 
+    // Borrowck XP3009-XP3021 families: capsule escape,
+    // task Send/Sync, FFI contracts, loan liveness and
+    // placeholder origins agree with stage 0, code for code.
+    check("XP3009 capsule assign escape", count_code("pulse main() -> int { shadow out = \"\" capsule request { atom body = \"hello\" out = body } beam out return 0 }", "XP3009") == 1)
+    check("capsule scalar + str append ok", run_front_end("pulse main() -> int { shadow total = 0 shadow out = \"\" capsule request { atom body = \"hello\" total = body.len() out += body } beam total beam out return 0 }") == 0)
+    check("XP3015 task touches flux", count_code("flux counter: int = 0 pulse main() -> int { atom e = echo_spawn(|| -> int { counter += 1 return counter }) return echo_wait(e) }", "XP3015") >= 1)
+    check("XP3016 task captures borrow", count_code("pulse f(v: mut_ref Vec<int>) -> int { atom e = echo_spawn(|| -> int { v.push(9) return v.len() }) return echo_wait(e) } pulse main() -> int { return 0 }", "XP3016") >= 1)
+    check("XP3017 malformed FFI contract", count_code("extern \"C\" pulse xp_demo_read(p: *mut u8, n: int) -> int contract { nonnull(q) owner(nobody) } pulse main() -> int { return 0 }", "XP3017") == 2)
+    check("XP3018 risky extern no contract", count_code("extern \"C\" pulse xp_demo_ptr(p: *mut u8) -> *mut u8 pulse main() -> int { return 0 }", "XP3018") == 1)
+    check("XP3019 shared closure mutation", count_code("pulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} shadow seen: Vec<int> = spawn Vec<int> {} shadow out = task_map_int(xs, |x: int| -> int { seen.push(x) return x }) return out.len() }", "XP3019") == 1)
+    check("XP3020 loan invalidated", count_code("pulse bump(v: mut_ref Vec<int>) { v.push(9) } pulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} xs.push(1) shadow r: ref Vec<int> = xs bump(xs) beam r.len() return 0 }", "XP3020") == 1)
+    check("loan use before mutation ok", run_front_end("pulse bump(v: mut_ref Vec<int>) { v.push(9) } pulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} xs.push(1) shadow r: ref Vec<int> = xs beam r.len() bump(xs) return 0 }") == 0)
+    check("XP3021 local loan into placeholder", count_code("pulse bad(x: mut_ref Vec<int>) -> int { shadow v: Vec<int> = spawn Vec<int> {} shadow r: ref Vec<int> = v x = r return x.len() } pulse main() -> int { return 0 }", "XP3021") == 1)
+
     // Type inference + nexus selection (xpcompiler_infer,
     // xpcompiler_trait_selection): generic instantiation,
     // bounds, method/associated selection, impl validation.
@@ -223,6 +237,26 @@ pulse main() -> int {
     check("mir: branch+return terminators", saw_branch >= 2 && saw_return >= 1)
     check("mir: liveness tracks loop variable", live_total >= 2)
     check("mir: dump renders blocks", str_contains(mir_dump(mir_body), "bb0"))
+    check("mir: operands lowered", mir_summary.mir_operands >= 5 && str_contains(mir_dump(mir_body), "binary"))
+    // Move-path dataflow: a place moved into an `own` sink
+    // in one branch is moved-in at the join; assignment
+    // re-initialises it.
+    shadow mp_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow mp_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow mp_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow mp_body: MirBody = spawn MirBody {}
+    shadow mp_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom mp_src: str = "pulse consume(xs: own Vec<int>) -> int { return xs.len() } pulse main() -> int { shadow xs: Vec<int> = spawn Vec<int> {} if xs.len() > 0 { beam consume(xs) } shadow ys: Vec<int> = spawn Vec<int> {} beam ys.len() return 0 }"
+    run_compiler(mp_src, mp_toks, mp_nodes, mp_hir, mp_body, mp_diags)
+    atom mp_flow: MirDataflow = mir_dataflow(mp_nodes, mp_body)
+    shadow mp_moved_total: int = 0
+    shadow mp_bi: int = 0
+    while mp_bi < mp_flow.moved_in.len() {
+        mp_moved_total += mp_flow.moved_in.get(mp_bi)
+        mp_bi += 1
+    }
+    check("mir: move-path tracks branch move", mp_moved_total >= 1)
+    check("mir: operands include call", str_contains(mir_dump(mp_body), "call"))
 
     // Codegen (xpcompiler_codegen_xil): MIR -> goto C++.
     atom xil: XilResult = xil_emit_module(mir_nodes, mir_summary.module, mir_body)
