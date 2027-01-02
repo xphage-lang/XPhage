@@ -72,8 +72,28 @@ of the release notes, not an afterthought.
   Result-like enums included) returning the failure
   rebuilt in the enclosing return enum with the payload
   unchanged -- gated byte-identical against the main
-  compiler on both backends, with vortex/catch/finally
-  and extern still failing loudly by name.
+  compiler on both backends, with extern still failing
+  loudly by name.
+- xpcompiler's LLVM and Lysogen backends now compile
+  vortex/catch/finally with the main compiler's
+  semantics exact: the finally block runs on every exit
+  path -- fallthrough, catch, return (value computed
+  first), break, continue and `?` propagation -- after
+  the catch block, in the enclosing scope, and `panic`
+  exits 101 without running it or being caught. The
+  mechanism is a handler stack (setjmp frames in the
+  LLVM backend, an own register/stack-saving frame
+  chain in Lysogen) plus finally blocks inlined on
+  every normal exit edge, so a throw inside finally
+  reaches the outer handler; no operation in either
+  backend's subset throws yet (extern is next), so
+  catch is wired and proven at the runtime level but
+  has no throwing source to catch today. Realm pulse
+  calls (`Geo::area(...)`, including through `use`)
+  also compile on both backends now, and a try-local
+  name no longer leaks into finally during checking
+  (XP2001, as the main compiler). Gated byte-identical
+  against the main compiler on both backends.
 
 - xpcompiler gained `repl` and `lsp` commands plus
   `--emit=cpp`, `--emit=ast`, `--backend=xil` and
