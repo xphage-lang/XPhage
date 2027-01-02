@@ -726,7 +726,10 @@ pulse main() -> int {
     check("driver: link command parsed", link_session.command == "link" && link_session.output == "app" && link_session.link_platform == "linux-gnu" && link_session.link_needed.len() == 1 && link_session.inputs.len() == 1 && link_session.link_libs.len() == 1)
     atom bad_platform_args: Vec<str> = spawn Vec<str> {}
     bad_platform_args.push("xpcompiler") bad_platform_args.push("link") bad_platform_args.push("--platform=banana")
-    check("driver: bad --platform is an option error", session_from_args(bad_platform_args).command == "option_error")
+    // --platform= is validated by the linker (triples
+    // containing a platform name are accepted, as stage 0
+    // does); the session records it verbatim.
+    check("driver: --platform= recorded for linker", session_from_args(bad_platform_args).link_platform == "banana" && lnk_parse_platform("banana") == -1)
     atom bad_zone_args: Vec<str> = spawn Vec<str> {}
     bad_zone_args.push("xpcompiler") bad_zone_args.push("--zone=banana") bad_zone_args.push("main.xp")
     check("driver: bad --zone is an option error", session_from_args(bad_zone_args).command == "option_error")
@@ -760,6 +763,46 @@ pulse main() -> int {
     lsp_collect_decls("pulse add(a: int, b: int) -> int { return a + b }\nforge Point {\n x: int\n}", "file:///tmp/main.xp", lsp_decls)
     check("lsp: declarations and signatures", lsp_decls.len() == 2 && lsp_decls.get(0).signature == "pulse add(a: int, b: int) -> int" && lsp_decls.get(1).kind == "forge")
     check("lsp: word at position", lsp_word_at("beam add(1, 2)", 0, 6) == "add" && lsp_word_at("beam add(1, 2)", 0, 4) == "beam")
+
+
+    // XCU format + own linker (xpcompiler_linker): session
+    // parsing, platform table, SysV hash, XCU reader
+    // validation, archive recognition, atomic helpers.
+    atom xcu_args: Vec<str> = spawn Vec<str> {}
+    xcu_args.push("xpcompiler") xcu_args.push("--emit=xcu") xcu_args.push("-o") xcu_args.push("app") xcu_args.push("main.xp")
+    atom xcu_session: Session = session_from_args(xcu_args)
+    check("driver: --emit=xcu parsed", xcu_session.emit_xcu && xcu_session.emit_obj && xcu_session.backend == "lysogen")
+    check("linker: platform parse", lnk_parse_platform("linux-gnu") == LNK_PLATFORM_LINUX_GNU && lnk_parse_platform("aarch64-unknown-freebsd") == LNK_PLATFORM_FREEBSD && lnk_parse_platform("x86_64-unknown-linux-musl") == LNK_PLATFORM_LINUX_MUSL && lnk_parse_platform("plan9") == -1)
+    check("linker: platform interp/osabi", lnk_platform_interp(LNK_PLATFORM_LINUX_GNU, false) == "/lib64/ld-linux-x86-64.so.2" && lnk_platform_interp(LNK_PLATFORM_ANDROID, true) == "/system/bin/linker64" && lnk_platform_osabi(LNK_PLATFORM_FREEBSD) == 9 && lnk_platform_name(LNK_PLATFORM_NETBSD) == "netbsd")
+    check("linker: sysv hash", lnk_sysv_hash("main") == 473086 && lnk_sysv_hash("printf") == 125371814 && lnk_sysv_hash("") == 0)
+    check("linker: atomic helper synthesized", lnk_atomic_helper("__aarch64_cas4_acq_rel").len() > 0 && lnk_atomic_helper("__aarch64_unknown_op").len() == 0 && lnk_atomic_helper("printf").len() == 0)
+    check("linker: archive magic", lnk_is_archive("!<arch>\n") && !lnk_is_archive("XCU"))
+    // Hand-built minimal XCU: one .text section, one global
+    // main symbol, no relocations.
+    shadow xcu_bytes: Vec<int> = spawn Vec<int> {}
+    xcu_bytes.push(88) xcu_bytes.push(67) xcu_bytes.push(85) xcu_bytes.push(0)
+    lys_b16(xcu_bytes, 1) lys_b16(xcu_bytes, 1)
+    lys_b32(xcu_bytes, 0) lys_b32(xcu_bytes, 1) lys_b32(xcu_bytes, 1) lys_b32(xcu_bytes, 0) lys_b32(xcu_bytes, 12)
+    lys_b32(xcu_bytes, 1) xcu_bytes.push(1) xcu_bytes.push(0) xcu_bytes.push(0) xcu_bytes.push(0)
+    lys_b32(xcu_bytes, 16) lys_b64(xcu_bytes, 96) lys_b64(xcu_bytes, 3)
+    lys_b32(xcu_bytes, 7) lys_b32(xcu_bytes, 0) lys_b64(xcu_bytes, 0) lys_b64(xcu_bytes, 3)
+    xcu_bytes.push(1) xcu_bytes.push(0) xcu_bytes.push(0) xcu_bytes.push(0)
+    atom xcu_text: str = str_from_bytes(xcu_bytes) + "\u{0}.text\u{0}main\u{0}"
+    shadow xcu_padded: str = xcu_text
+    while xcu_padded.len() < 96 { xcu_padded = xcu_padded + "\u{0}" }
+    atom xcu_obj: LinkObject = lnk_read_xcu(xcu_padded + "abc", "test.xcu")
+    check("xcu: reader accepts minimal object", xcu_obj.error == "" && xcu_obj.arch == LNK_ARCH_X86_64 && xcu_obj.sec_name.len() == 1 && xcu_obj.sym_name.get(0) == "main" && xcu_obj.sec_data.get(0).len() == 3)
+    check("xcu: truncated is loud", str_contains(lnk_read_xcu(xcu_text.slice(0, 20), "t.xcu").error, "truncated"))
+    shadow bad_ver: Vec<int> = spawn Vec<int> {}
+    shadow bvi: int = 0
+    while bvi < xcu_padded.len() + 3 {
+        atom full: str = xcu_padded + "abc"
+        if bvi == 4 { bad_ver.push(99) } else { bad_ver.push(cast(full.byte_at(bvi), int)) }
+        bvi += 1
+    }
+    check("xcu: bad version is loud", str_contains(lnk_read_xcu(str_from_bytes(bad_ver), "t.xcu").error, "unsupported XCU version 99"))
+    check("xcu: garbage is loud", str_contains(lnk_read_xcu("not an object at all........", "t.bin").error, "not an XCU"))
+    check("string: str_from_bytes exact", str_from_bytes(xcu_bytes).len() == xcu_bytes.len() && cast(str_from_bytes(xcu_bytes).byte_at(0), int) == 88)
 
     if failures > 0 {
         beam f"{failures} test(s) failed"
