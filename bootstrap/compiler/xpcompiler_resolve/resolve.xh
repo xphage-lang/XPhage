@@ -30,6 +30,157 @@ pulse resolve_known(names: ref Vec<str>, name: str) -> bool {
     return resolve_is_builtin(name)
 }
 
+
+// Stage 0's did-you-mean (symbol_table.cpp): Levenshtein
+// distance at most max(2, len/3), closest name wins.
+pulse resolve_edit_distance(a: str, b: str) -> int {
+    shadow prev: Vec<int> = spawn Vec<int> {}
+    shadow j: int = 0
+    while j <= b.len() {
+        prev.push(j)
+        j += 1
+    }
+    shadow i: int = 1
+    while i <= a.len() {
+        shadow cur: Vec<int> = spawn Vec<int> {}
+        cur.push(i)
+        j = 1
+        while j <= b.len() {
+            if a.byte_at(i - 1) == b.byte_at(j - 1) {
+                cur.push(prev.get(j - 1))
+            } else {
+                shadow best: int = prev.get(j)
+                if cur.get(j - 1) < best { best = cur.get(j - 1) }
+                if prev.get(j - 1) < best { best = prev.get(j - 1) }
+                cur.push(best + 1)
+            }
+            j += 1
+        }
+        prev = cur
+        i += 1
+    }
+    return prev.get(b.len())
+}
+
+pulse resolve_suggest(names: ref Vec<str>, target: str) -> str {
+    shadow threshold: int = target.len() / 3
+    if threshold < 2 { threshold = 2 }
+    shadow best: str = ""
+    shadow best_dist: int = 1000000
+    shadow i: int = 0
+    while i < names.len() {
+        atom name: str = names.get(i)
+        if name != target && name != "" {
+            atom d: int = resolve_edit_distance(target, name)
+            if d <= threshold && d < best_dist {
+                best_dist = d
+                best = name
+            }
+        }
+        i += 1
+    }
+    return best
+}
+
+// Which stdlib module provides a name, by the module's own
+// naming convention (stage 0 sema_detail stdlib_module_for):
+// its public types, then its name prefixes.
+pulse resolve_stdlib_module(name: str) -> str {
+    if name == "Json" || name == "JsonError" { return "json" }
+    if name == "Option" || name == "Result" || name == "Ordering" { return "core" }
+    if name == "IoError" { return "io" }
+    if name == "Rng" { return "math" }
+    if name == "Tensor" { return "ai" }
+    if name == "TcpStream" || name == "TcpListener" || name == "UdpSocket" || name == "UdpPacket" || name == "HttpResponse" || name == "HttpRequest" { return "net" }
+    if name == "SolveResult" { return "solver" }
+    if name == "Diagnostic" || name == "SourceSpan" || name == "SourcePos" || name == "SourceMap" || name == "Severity" { return "diagnostics" }
+    if name == "GlobError" || name == "GlobOptions" { return "glob" }
+    shadow prefixes: Vec<str> = spawn Vec<str> {}
+    shadow modules: Vec<str> = spawn Vec<str> {}
+    prefixes.push("json_") modules.push("json")
+    prefixes.push("jsonx_") modules.push("json")
+    prefixes.push("io_") modules.push("io")
+    prefixes.push("iox_") modules.push("io")
+    prefixes.push("os_") modules.push("os")
+    prefixes.push("osx_") modules.push("os")
+    prefixes.push("tcp_") modules.push("net")
+    prefixes.push("udp_") modules.push("net")
+    prefixes.push("netx_") modules.push("net")
+    prefixes.push("dns_") modules.push("net")
+    prefixes.push("http_") modules.push("net")
+    prefixes.push("option_") modules.push("core")
+    prefixes.push("result_") modules.push("core")
+    prefixes.push("cmp_") modules.push("core")
+    prefixes.push("ordering_") modules.push("core")
+    prefixes.push("checked_") modules.push("core")
+    prefixes.push("fmt_") modules.push("core")
+    prefixes.push("vec_") modules.push("collections")
+    prefixes.push("map_") modules.push("collections")
+    prefixes.push("set_") modules.push("collections")
+    prefixes.push("str_") modules.push("string")
+    prefixes.push("strx_") modules.push("string")
+    prefixes.push("char_") modules.push("string")
+    prefixes.push("rng_") modules.push("math")
+    prefixes.push("stat_") modules.push("math")
+    prefixes.push("mathx_") modules.push("math")
+    prefixes.push("hash_") modules.push("crypt")
+    prefixes.push("aes_") modules.push("crypt")
+    prefixes.push("rsa_") modules.push("crypt")
+    prefixes.push("ed25519_") modules.push("crypt")
+    prefixes.push("x25519_") modules.push("crypt")
+    prefixes.push("base64_") modules.push("crypt")
+    prefixes.push("base32_") modules.push("crypt")
+    prefixes.push("hex_") modules.push("crypt")
+    prefixes.push("crypt_") modules.push("crypt")
+    prefixes.push("task_") modules.push("task")
+    prefixes.push("gfx_") modules.push("gfx")
+    prefixes.push("tensor_") modules.push("ai")
+    prefixes.push("nn_") modules.push("ai")
+    prefixes.push("loss_") modules.push("ai")
+    prefixes.push("model_") modules.push("ai")
+    prefixes.push("llm_") modules.push("ai")
+    prefixes.push("vecdb_") modules.push("ai")
+    prefixes.push("robot_") modules.push("ai")
+    prefixes.push("diagnostic_") modules.push("diagnostics")
+    prefixes.push("diagx_") modules.push("diagnostics")
+    prefixes.push("severity_") modules.push("diagnostics")
+    prefixes.push("glob_") modules.push("glob")
+    prefixes.push("globx_") modules.push("glob")
+    shadow i: int = 0
+    while i < prefixes.len() {
+        if str_starts_with(name, prefixes.get(i)) { return modules.get(i) }
+        i += 1
+    }
+    return ""
+}
+
+// XP2001/XP2002 with stage 0's help ladder: removed
+// println/eprintln (calls only), did-you-mean (also the
+// suggested replacement), the stdlib module that provides
+// the name, then (calls over two letters) the generic
+// ~link hint.
+pulse resolve_emit_undefined(diags: mut_ref Vec<Diag>, code: str, name: str, lo: int, hi: int, names: ref Vec<str>) -> int {
+    atom suggestion: str = resolve_suggest(names, name)
+    shadow help: str = ""
+    shadow replacement: str = suggestion
+    if code == "XP2002" && (name == "println" || name == "eprintln") {
+        help = f"`{name}` was removed: `beam` is the canonical way to print a value with a newline (print/eprint write a str without one)"
+        replacement = ""
+    } else { if suggestion != "" {
+        help = f"did you mean `{suggestion}`?"
+    } else {
+        atom mod: str = resolve_stdlib_module(name)
+        if mod != "" {
+            help = f"`{name}` is provided by the standard library `{mod}` module; add ~link \"{mod}\" at the top of the file"
+        } else { if code == "XP2002" && name.len() > 2 {
+            help = "if this is a standard library function, check that the module providing it is linked with ~link \"<module>\""
+        } }
+    } }
+    shadow message: str = f"cannot find value `{name}` in this scope"
+    if code == "XP2002" { message = f"cannot find function `{name}` in this scope" }
+    return diag_push(diags, spawn Diag { code: code message: message lo: lo hi: hi underline: name.len() help: help suggestion: replacement })
+}
+
 // `self_candidate` is the binding whose direct closure
 // initializer is being walked; inside that closure it
 // becomes `self_active`, and a reference to it that does
@@ -143,9 +294,9 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, self
         atom callee = nodes.get(node.a)
         if !resolve_known(names, callee.text) {
             if self_active != "" && callee.text == self_active {
-                diag_emit(diags, "XP2066", f"closure `{callee.text}` cannot capture itself", callee.lo, callee.hi)
+                diag_emit_help(diags, "XP2066", f"closure `{callee.text}` cannot capture itself", callee.lo, callee.hi, callee.text.len(), f"captures snapshot values at creation, before `{callee.text}` exists; use a named pulse for recursion")
             } else {
-                diag_emit(diags, "XP2002", f"cannot find function `{callee.text}` in this scope", callee.lo, callee.hi)
+                resolve_emit_undefined(diags, "XP2002", callee.text, callee.lo, callee.hi, names)
             }
         }
         resolve_walk(nodes, node.b, names, self_candidate, self_active, diags)
@@ -155,9 +306,9 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, self
     if node.kind == ND_IDENT && node.aux != "link" && node.aux != "realm-unknown" {
         if !resolve_known(names, node.text) {
             if self_active != "" && node.text == self_active {
-                diag_emit(diags, "XP2066", f"closure `{node.text}` cannot capture itself", node.lo, node.hi)
+                diag_emit_help(diags, "XP2066", f"closure `{node.text}` cannot capture itself", node.lo, node.hi, node.text.len(), f"captures snapshot values at creation, before `{node.text}` exists; use a named pulse for recursion")
             } else {
-                diag_emit(diags, "XP2001", f"unresolved name `{node.text}`", node.lo, node.hi)
+                resolve_emit_undefined(diags, "XP2001", node.text, node.lo, node.hi, names)
             }
         }
     }
