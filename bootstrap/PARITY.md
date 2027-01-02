@@ -455,7 +455,9 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    `--version`/`-vV` and `--help` match stage 0's spelling
    and output shape; unknown options fail loudly. Still
    to port: `--backend=`, `--target=`, the other `--emit=`
-   forms, `fmt`, `doc`, `lsp`, `repl`, `split`.
+   forms, `lsp`, `repl` (`fmt`, `doc` and `split` are ported:
+   formatter, /// doc HTML + index.json, tri-modular
+   split with --dry-run/--out).
 3. **Backends** (`xpcompiler_codegen_lysogen` -- own
    backend, no LLVM dependency -- then LLVM): the XIL
    backend's coverage in the other stage-0 backends, gate
