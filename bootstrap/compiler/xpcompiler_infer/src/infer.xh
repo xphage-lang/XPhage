@@ -20,6 +20,11 @@ forge InferCtx {
     tys: Vec<Ty> = spawn Vec<Ty> {}
     subst: Vec<int> = spawn Vec<int> {}
     var_kind: Vec<int> = spawn Vec<int> {}
+    // Trail of bound variable ids, for O(bindings)
+    // snapshot/rollback instead of copying the whole
+    // substitution per candidate (the self-compile
+    // quadratic in trait selection).
+    trail: Vec<int> = spawn Vec<int> {}
 }
 
 pulse infer_new_var(ctx: mut_ref InferCtx, kind: int) -> int {
@@ -132,6 +137,7 @@ pulse infer_bind(ctx: mut_ref InferCtx, var_ty: int, target: int) -> bool {
         if target_node.kind == TY_TUPLE || target_node.kind == TY_FN { return false }
     }
     ctx.subst.set(var_id, resolved)
+    ctx.trail.push(var_id)
     return true
 }
 
@@ -172,21 +178,22 @@ pulse infer_unify(ctx: mut_ref InferCtx, left: int, right: int) -> bool {
 // be rolled back without leaving bindings behind.
 pulse infer_snapshot(ctx: ref InferCtx) -> Vec<int> {
     shadow snap: Vec<int> = spawn Vec<int> {}
-    shadow i: int = 0
-    while i < ctx.subst.len() {
-        snap.push(ctx.subst.get(i))
-        i += 1
-    }
+    snap.push(ctx.trail.len())
+    snap.push(ctx.subst.len())
     return snap
 }
 
 pulse infer_rollback(ctx: mut_ref InferCtx, snap: ref Vec<int>) -> int {
-    shadow i: int = 0
-    while i < snap.len() && i < ctx.subst.len() {
-        ctx.subst.set(i, snap.get(i))
-        i += 1
+    atom trail_len: int = snap.get(0)
+    atom subst_len: int = snap.get(1)
+    while ctx.trail.len() > trail_len {
+        atom var_id: int = ctx.trail.get(ctx.trail.len() - 1)
+        ctx.trail.pop()
+        if var_id >= 0 && var_id < ctx.subst.len() {
+            ctx.subst.set(var_id, -1)
+        }
     }
-    while ctx.subst.len() > snap.len() {
+    while ctx.subst.len() > subst_len {
         ctx.subst.pop()
         ctx.var_kind.pop()
     }
