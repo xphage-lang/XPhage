@@ -1,0 +1,254 @@
+// xpcompiler_linker/platform_arm -- the AArch64
+// synthesized _start stubs and init/fini walkers.
+//
+// Per platform (docs/xcu-format.md): Linux hands main,
+// argc/argv, the walkers and rtld_fini to
+// __libc_start_main; Android calls __libc_init(sp, NULL,
+// main, &structors); FreeBSD unpacks {argc, argv...} and
+// the cleanup pointer for __libc_start1; OpenBSD runs
+// _csu_finish then exit(main(argc, argv, *environp));
+// NetBSD synthesizes the CRT itself -- environ,
+// __progname (basename of argv[0]) and __ps_strings
+// slots, _rtld_setup, _libc_init, exit(main(...)).
+// Instruction words are the stage-0 stub encodings; local
+// branches in the NetBSD/OpenBSD stubs resolve through
+// labels recorded while emitting.
+
+forge ArmStart {
+    labels: Map<str, int>
+    branch_off: Vec<int>
+    branch_label: Vec<str>
+    // kind 0 = b.cond/cbz imm19, 1 = b imm26
+    branch_kind: Vec<int>
+}
+
+pulse lnk_arm_w32(ctx: mut_ref LinkCtx, word: int) -> int {
+    lys_b32(ctx.start_code, word)
+    return ctx.start_code.len()
+}
+
+pulse lnk_arm_mov_reg(ctx: mut_ref LinkCtx, dst: int, src: int) -> int {
+    return lnk_arm_w32(ctx, 0xAA0003E0 | (src << 16) | dst)
+}
+
+pulse lnk_arm_mov_zero(ctx: mut_ref LinkCtx, dst: int) -> int {
+    return lnk_arm_w32(ctx, 0xD2800000 | dst)
+}
+
+pulse lnk_arm_adrp_add(ctx: mut_ref LinkCtx, dst: int, target: str) -> int {
+    lnk_start_fixup(ctx, ctx.start_code.len(), 1, target)
+    lnk_arm_w32(ctx, 0x90000000 | dst)
+    lnk_arm_w32(ctx, 0x91000000 | (dst << 5) | dst)
+    return ctx.start_code.len()
+}
+
+pulse lnk_arm_bl(ctx: mut_ref LinkCtx, target: str) -> int {
+    lnk_start_fixup(ctx, ctx.start_code.len(), 2, target)
+    lnk_arm_w32(ctx, 0x94000000)
+    return ctx.start_code.len()
+}
+
+pulse lnk_arm_label(ctx: ref LinkCtx, arm: mut_ref ArmStart, name: str) -> int {
+    arm.labels.set(name, ctx.start_code.len())
+    return ctx.start_code.len()
+}
+
+pulse lnk_arm_b_cond(ctx: mut_ref LinkCtx, arm: mut_ref ArmStart, base: int, name: str) -> int {
+    arm.branch_off.push(ctx.start_code.len())
+    arm.branch_label.push(name)
+    arm.branch_kind.push(0)
+    lnk_arm_w32(ctx, base)
+    return ctx.start_code.len()
+}
+
+pulse lnk_arm_b_always(ctx: mut_ref LinkCtx, arm: mut_ref ArmStart, name: str) -> int {
+    arm.branch_off.push(ctx.start_code.len())
+    arm.branch_label.push(name)
+    arm.branch_kind.push(1)
+    lnk_arm_w32(ctx, 0x14000000)
+    return ctx.start_code.len()
+}
+
+pulse lnk_build_start_arm(ctx: mut_ref LinkCtx, has_init_fn: bool, has_fini_fn: bool, rtld_arrays: bool) -> int {
+    shadow arm: ArmStart = spawn ArmStart {}
+    atom platform: int = ctx.opts.platform
+    lnk_arm_mov_zero(ctx, 29)
+    lnk_arm_mov_zero(ctx, 30)
+    if platform == LNK_PLATFORM_LINUX_GNU || platform == LNK_PLATFORM_LINUX_MUSL {
+        // x0 = rtld_fini at entry; __libc_start_main(main,
+        // argc, argv, init, fini, rtld_fini, sp)
+        lnk_arm_mov_reg(ctx, 5, 0)
+        lnk_arm_w32(ctx, 0xF94003E1)
+        lnk_arm_w32(ctx, 0x910023E2)
+        lnk_arm_adrp_add(ctx, 3, "@init_walker")
+        lnk_arm_adrp_add(ctx, 4, "@fini_walker")
+        lnk_arm_w32(ctx, 0x910003E6)
+        lnk_arm_adrp_add(ctx, 0, "@main")
+        lnk_arm_bl(ctx, "__libc_start_main")
+    } else { if platform == LNK_PLATFORM_ANDROID {
+        // __libc_init(sp, NULL, main, &structors)
+        lnk_arm_w32(ctx, 0x910003E0)
+        lnk_arm_mov_zero(ctx, 1)
+        lnk_arm_adrp_add(ctx, 2, "@main")
+        lnk_arm_adrp_add(ctx, 3, "@structors")
+        lnk_arm_bl(ctx, "__libc_init")
+    } else { if platform == LNK_PLATFORM_FREEBSD {
+        // Entry: x0 -> {argc, argv...}, x2 = cleanup.
+        // __libc_start1(argc, argv, env, cleanup, main)
+        lnk_arm_mov_reg(ctx, 3, 2)
+        lnk_arm_w32(ctx, 0x91002001)
+        lnk_arm_w32(ctx, 0xF9400000)
+        lnk_arm_w32(ctx, 0x8B000C22)
+        lnk_arm_w32(ctx, 0x91002042)
+        lnk_arm_adrp_add(ctx, 4, "@main")
+        lnk_arm_bl(ctx, "__libc_start1")
+    } else { if platform == LNK_PLATFORM_OPENBSD {
+        // Entry: x2 = cleanup, stack = {argc, argv...}.
+        // environp = _csu_finish(argv, env, cleanup);
+        // exit(main(argc, argv, *environp))
+        lnk_arm_w32(ctx, 0xA9BD53F3)
+        lnk_arm_w32(ctx, 0xA9015BF5)
+        lnk_arm_w32(ctx, 0xF9401BF3)
+        lnk_arm_w32(ctx, 0x9100E3F4)
+        lnk_arm_w32(ctx, 0x91000669)
+        lnk_arm_w32(ctx, 0x8B090E95)
+        lnk_arm_mov_reg(ctx, 22, 2)
+        lnk_arm_mov_reg(ctx, 0, 20)
+        lnk_arm_mov_reg(ctx, 1, 21)
+        lnk_arm_mov_reg(ctx, 2, 22)
+        lnk_arm_bl(ctx, "_csu_finish")
+        lnk_arm_b_cond(ctx, arm, 0xB4000000, "openbsd_env")
+        lnk_arm_w32(ctx, 0xF9400015)
+        lnk_arm_label(ctx, arm, "openbsd_env")
+        lnk_arm_mov_reg(ctx, 0, 19)
+        lnk_arm_mov_reg(ctx, 1, 20)
+        lnk_arm_mov_reg(ctx, 2, 21)
+        lnk_arm_bl(ctx, "@main")
+        lnk_arm_bl(ctx, "exit")
+    } else {
+        // NetBSD. Entry: x0 = cleanup, x1 = obj, x2 =
+        // ps_strings, stack = {argc, argv...}.
+        lnk_arm_w32(ctx, 0xA9BD53F3)
+        lnk_arm_w32(ctx, 0xA9015BF5)
+        lnk_arm_w32(ctx, 0xA90263F7)
+        lnk_arm_mov_reg(ctx, 19, 0)
+        lnk_arm_mov_reg(ctx, 20, 1)
+        lnk_arm_mov_reg(ctx, 21, 2)
+        lnk_arm_w32(ctx, 0xF9401BF6)
+        lnk_arm_w32(ctx, 0x9100E3F7)
+        lnk_arm_w32(ctx, 0x910006C9)
+        lnk_arm_w32(ctx, 0x8B090EF8)
+        lnk_arm_adrp_add(ctx, 9, "@environ")
+        lnk_arm_w32(ctx, 0xF9000138)
+        lnk_arm_adrp_add(ctx, 9, "@__ps_strings")
+        lnk_arm_w32(ctx, 0xF9000135)
+        // __progname = basename(argv[0]) or ""
+        lnk_arm_b_cond(ctx, arm, 0xB4000016, "netbsd_empty")
+        lnk_arm_w32(ctx, 0xF94002E9)
+        lnk_arm_b_cond(ctx, arm, 0xB4000009, "netbsd_empty")
+        lnk_arm_mov_reg(ctx, 10, 9)
+        lnk_arm_label(ctx, arm, "netbsd_scan")
+        lnk_arm_w32(ctx, 0x3840152B)
+        lnk_arm_b_cond(ctx, arm, 0x3400000B, "netbsd_done")
+        lnk_arm_w32(ctx, 0x7100BD7F)
+        lnk_arm_b_cond(ctx, arm, 0x54000001, "netbsd_scan")
+        lnk_arm_mov_reg(ctx, 10, 9)
+        lnk_arm_b_always(ctx, arm, "netbsd_scan")
+        lnk_arm_label(ctx, arm, "netbsd_done")
+        lnk_arm_adrp_add(ctx, 9, "@__progname")
+        lnk_arm_w32(ctx, 0xF900012A)
+        lnk_arm_b_always(ctx, arm, "netbsd_start")
+        lnk_arm_label(ctx, arm, "netbsd_empty")
+        lnk_arm_adrp_add(ctx, 10, "@empty")
+        lnk_arm_adrp_add(ctx, 9, "@__progname")
+        lnk_arm_w32(ctx, 0xF900012A)
+        lnk_arm_label(ctx, arm, "netbsd_start")
+        lnk_arm_mov_reg(ctx, 0, 19)
+        lnk_arm_mov_reg(ctx, 1, 20)
+        lnk_arm_bl(ctx, "_rtld_setup")
+        lnk_arm_bl(ctx, "_libc_init")
+        lnk_arm_mov_reg(ctx, 0, 22)
+        lnk_arm_mov_reg(ctx, 1, 23)
+        lnk_arm_mov_reg(ctx, 2, 24)
+        lnk_arm_bl(ctx, "@main")
+        lnk_arm_bl(ctx, "exit")
+    } } } }
+    lnk_arm_w32(ctx, 0xD4200000)
+    ctx.init_off = lnk_arm_walker(ctx, false, has_init_fn, rtld_arrays)
+    ctx.fini_off = lnk_arm_walker(ctx, true, has_fini_fn, rtld_arrays)
+    // Resolve the local stub branches.
+    shadow i: int = 0
+    while i < arm.branch_off.len() {
+        atom offset: int = arm.branch_off.get(i)
+        atom diff: int = arm.labels.get(arm.branch_label.get(i)) - offset
+        shadow insn: int = 0
+        shadow k: int = 0
+        while k < 4 {
+            insn = insn | (ctx.start_code.get(offset + k) << (8 * k))
+            k += 1
+        }
+        if arm.branch_kind.get(i) == 0 {
+            insn = insn | (((diff / 4) & 0x7FFFF) << 5)
+        } else {
+            insn = insn | ((diff / 4) & 0x3FFFFFF)
+        }
+        k = 0
+        while k < 4 {
+            ctx.start_code.set(offset + k, (insn >> (8 * k)) & 255)
+            k += 1
+        }
+        i += 1
+    }
+    return ctx.start_code.len()
+}
+
+pulse lnk_arm_walker(ctx: mut_ref LinkCtx, fini: bool, has_fn: bool, rtld_arrays: bool) -> int {
+    atom base: int = ctx.start_code.len()
+    lnk_arm_w32(ctx, 0xA9BE7BFD)
+    lnk_arm_w32(ctx, 0xA90153F3)
+    if !fini && has_fn && !rtld_arrays {
+        lnk_arm_bl(ctx, "_init")
+    }
+    shadow start_target: str = "@init_array_start"
+    shadow end_target: str = "@init_array_end"
+    if fini {
+        start_target = "@fini_array_start"
+        end_target = "@fini_array_end"
+    }
+    lnk_arm_adrp_add(ctx, 19, start_target)
+    lnk_arm_adrp_add(ctx, 20, end_target)
+    if !fini {
+        // loop: cmp x19,x20; b.hs done; ldr x11,[x19]; cbz
+        // x11,next; cmp x11,#1; b.eq next; blr x11; next:
+        // add x19,x19,#8; b loop
+        lnk_arm_w32(ctx, 0xEB14027F)
+        lnk_arm_w32(ctx, 0x54000102)
+        lnk_arm_w32(ctx, 0xF940026B)
+        lnk_arm_w32(ctx, 0xB400008B)
+        lnk_arm_w32(ctx, 0xF100057F)
+        lnk_arm_w32(ctx, 0x54000040)
+        lnk_arm_w32(ctx, 0xD63F0160)
+        lnk_arm_w32(ctx, 0x91002273)
+        lnk_arm_w32(ctx, 0x17FFFFF8)
+    } else {
+        // loop: cmp x19,x20; b.hs done; sub x20,x20,#8; ldr
+        // x11,[x20]; cbz x11,loop; cmp x11,#1; b.eq loop;
+        // blr x11; b loop; done: [bl _fini]
+        lnk_arm_w32(ctx, 0xEB14027F)
+        lnk_arm_w32(ctx, 0x54000102)
+        lnk_arm_w32(ctx, 0xD1002294)
+        lnk_arm_w32(ctx, 0xF940028B)
+        lnk_arm_w32(ctx, 0xB4FFFF8B)
+        lnk_arm_w32(ctx, 0xF100057F)
+        lnk_arm_w32(ctx, 0x54FFFF40)
+        lnk_arm_w32(ctx, 0xD63F0160)
+        lnk_arm_w32(ctx, 0x17FFFFF8)
+        if has_fn && !rtld_arrays {
+            lnk_arm_bl(ctx, "_fini")
+        }
+    }
+    lnk_arm_w32(ctx, 0xA94153F3)
+    lnk_arm_w32(ctx, 0xA8C27BFD)
+    lnk_arm_w32(ctx, 0xD65F03C0)
+    return base
+}
