@@ -422,7 +422,7 @@ pulse llvm_extern_canon(ctx: mut_ref LlvmCtx, raw: str, pulse_name: str, is_para
     if str_starts_with(str_trim(raw), "mut_ref ") { prefix = "mut_ref " }
     elif str_starts_with(str_trim(raw), "ref ") { prefix = "ref " }
     atom canon: str = llvm_canon_type(bare)
-    if canon != "" && canon != "void" {
+    if canon != "" && canon != "void" && !llvm_is_extended(canon) {
         return f"{prefix}{canon}"
     }
     if llvm_is_forge(ctx, bare) {
