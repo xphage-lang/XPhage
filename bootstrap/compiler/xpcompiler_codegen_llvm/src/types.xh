@@ -7,8 +7,10 @@
 // The subset this backend covers today, honestly: int (i64),
 // float (double), bool (i1, in an alloca slot like every
 // other local), str (ptr to a NUL-terminated C string),
-// char (i32 Unicode scalar) and void. Anything else --
-// Vec/Map/Set, forge/enum values, closures, sized integers,
+// char (i32 Unicode scalar), void, and forge/enum values
+// (forge.xh / enum.xh: a heap ptr to the named struct type,
+// deep-copied on every value store so copy semantics hold).
+// Anything else -- Vec/Map/Set, closures, sized integers,
 // f32, decimal/bigint/SIMD, raw pointers -- fails loudly by
 // name at the reachable use site, never as silent wrong IR.
 // A str is a plain C string here, so a string literal with
@@ -66,6 +68,22 @@ forge LlvmCtx {
     scope_names: Vec<str>
     scope_tys: Vec<str>
     scope_slots: Vec<str>
+    // 1 when the binding is a ref/mut_ref parameter: its
+    // slot holds the caller's aggregate ptr itself, so a
+    // whole-value assignment copies into that aggregate
+    // instead of replacing the slot (forge.xh).
+    scope_refs: Vec<int>
+    // Forge/enum declarations of the concrete module:
+    // name, kind ("forge"/"enum"), declaration node index,
+    // and whether the declaration has been validated for
+    // this backend (field/payload types supported, no
+    // by-value cycle). Validation is lazy: an unreached
+    // declaration with an unsupported field is not an
+    // obligation, exactly like an unreached pulse.
+    decl_names: Vec<str>
+    decl_kinds: Vec<str>
+    decl_nodes: Vec<int>
+    decl_valid: Vec<int>
     // Enclosing loops, innermost last: the labels break and
     // continue branch to.
     loop_break: Vec<str>
