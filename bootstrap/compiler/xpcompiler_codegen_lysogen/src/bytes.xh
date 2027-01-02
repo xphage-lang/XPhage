@@ -168,6 +168,24 @@ forge LysCtx {
     owner: str = ""
     loop_break: Vec<int>
     loop_cont: Vec<int>
+    // Enclosing vortex statements, innermost last
+    // (vortex.xh): finally block node (-1 when none),
+    // scope depth where the vortex stands (finally
+    // resolves names there), loop depth at entry (a
+    // break/continue crosses only entries at its own
+    // depth), and the handler frame's first slot.
+    vor_finally: Vec<int>
+    vor_scope: Vec<int>
+    vor_loop: Vec<int>
+    vor_frame: Vec<int>
+    // > 0 while emitting a finally block: a transfer
+    // escaping it is XP2079 in the front end and fails
+    // loudly here instead of emitting a wrong exit.
+    in_finally: int = 0
+    // Handler-stack globals in .data (top frame, in-
+    // flight message), allocated before user globals.
+    vor_top_off: int = 0
+    vor_msg_off: int = 8
     // Runtime helpers, emitted only when reached.
     need_strcat: int = 0
     need_fmt_int: int = 0
@@ -175,12 +193,17 @@ forge LysCtx {
     need_fmt_char: int = 0
     need_panic: int = 0
     need_panic_msg: int = 0
+    need_vortex: int = 0
     fn_strcat: int = -1
     fn_fmt_int: int = -1
     fn_fmt_float: int = -1
     fn_fmt_char: int = -1
     fn_panic: int = -1
     fn_panic_msg: int = -1
+    fn_vortex_push: int = -1
+    fn_vortex_pop: int = -1
+    fn_vortex_setjmp: int = -1
+    fn_vortex_throw: int = -1
     // Per-type copy/assign/compare helper functions
     // (forge.xh): requested keys ("copy|<ty>",
     // "assign|<ty>", "cmp|<op>|<ty>") and their function
