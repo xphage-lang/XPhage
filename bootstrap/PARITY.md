@@ -462,10 +462,25 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    stdio JSON-RPC); `--emit=cpp`, `--emit=ast`,
    `--backend=xil` and `--message-format=json` match
    stage 0, other backends fail loudly by name.
-3. **Backends** (`xpcompiler_codegen_lysogen` -- own
-   backend, no LLVM dependency -- then LLVM): the XIL
-   backend's coverage in the other stage-0 backends, gate
-   per construct against stage 0.
+3. **Backends** (first chunk landed): `xpcompiler_codegen_llvm`
+   emits LLVM IR text (`--emit=llvm`, `build --backend=llvm`
+   via clang) and `xpcompiler_codegen_lysogen` is an own
+   x86_64 machine-code emitter writing ELF64 relocatable
+   objects directly (`--emit=obj`, `build --backend=lysogen`
+   linked with the system cc) -- no assembler, LLVM or C++
+   intermediate in the Lysogen path. Both cover the scalar
+   subset today (int/float/bool/str, pulses, globals,
+   if/while/for-range, calls, beam, f-strings, generic
+   scalar monomorphisation, div-by-zero panic contract),
+   emit only main-reachable pulses, and fail loudly by name
+   on everything else (Vec/Map/Set, forge/enum, closures,
+   probe/vortex, extern runtime signatures in the LLVM
+   backend). Gate: examples 01/02 and scalar gate programs
+   byte-identical stdout/stderr/exit against stage 0 on
+   both backends. Still to port: the XIL backend's wider
+   coverage in both backends, the Lysogen XCU format and
+   own linker (`--emit=xcu` fails loudly), AArch64, and
+   `--target=`.
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
    The quadratics that blocked self-emission are fixed
    (trail-based inference snapshot/rollback, sparse
