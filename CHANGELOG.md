@@ -31,8 +31,7 @@ of the release notes, not an afterthought.
   `build --backend=lysogen` (own x86_64 machine-code
   emitter writing ELF64 objects directly, linked with the
   system cc). Unsupported constructs fail loudly by name;
-  the Lysogen XCU format, own linker and AArch64 are still
-  to come (`--emit=xcu` says so).
+  AArch64 machine-code emission is still to come.
 - xpcompiler's LLVM and Lysogen backends now compile
   forge and enum values with probe/diverge -- spawn with
   named fields and defaults, field access/assignment,
@@ -925,9 +924,8 @@ of the release notes, not an afterthought.
   module assembles to an AArch64 object; AArch64
   Lysogen and 32-bit LLVM targets fail loudly by name
   instead of emitting the wrong architecture), the
-  `link` subcommand links host ELF objects/archives
-  (`--needed=`/`--interp=`/`--entry=`/`-l`/`-L`
-  honoured), `--allocation-report`, `--unsafe-report`
+  `link` subcommand links objects/archives with the own
+  Lysogen linker (below), `--allocation-report`, `--unsafe-report`
   and `--layout-report` print the main compiler's
   report shapes, `--pgo-generate=`/`--pgo-use=`
   implement profile-guided layout and Vec presizing
@@ -939,6 +937,31 @@ of the release notes, not an afterthought.
   and `--library-path=` are honoured, and invalid
   `--zone=`/`--message-format=`/`--platform=` values
   get the main compiler's exact errors.
+
+- xpcompiler gained the Lysogen XCU format and its own
+  linker: `--emit=xcu` writes a stage-0-format XCU
+  object (readable by both linkers -- objects cross-link
+  in both directions with byte-identical program
+  output), and `link` links XCU, ELF64 relocatable and
+  `ar` archive inputs to an ELF executable with no
+  system linker -- archive member pulling, strong/weak/
+  common resolution, PLT/GOT/copy/TLS relocations,
+  init/fini/preinit arrays, synthesized startup code,
+  and `--platform=`/`--needed=`/`--interp=`/`--entry=`/
+  `-l`/`-L` with the main compiler's semantics for Linux
+  glibc/musl (x86_64 and AArch64 inputs), Android,
+  FreeBSD, NetBSD and OpenBSD (AArch64 inputs). A Linux
+  `build --backend=lysogen` now links its XCU object
+  with the xprt archive through the own linker instead
+  of the system cc, leaving `<out>.xcu` beside the
+  executable as the main compiler does; `--emit=obj` and
+  `--emit=xcu` append the extension to `-o` exactly as
+  the main compiler does. Corrupt XCU fails with a named
+  error. The AArch64 machine-code emitter is still to
+  come and fails loudly by name. The standard library
+  gained `str_from_bytes` (exact-bytes construction by
+  pairwise merging), and `io_read` of a multi-megabyte
+  binary file no longer takes minutes.
 
 ### Changed
 
