@@ -8,7 +8,8 @@
 // reaches: an unreached declaration -- an unused pulse, a
 // forge/enum, a ~link stdlib body the program never calls
 // -- is not an obligation, while a reachable construct
-// outside the scalar/str subset (types.xh) fails loudly
+// outside the scalar/str/forge/enum subset (types.xh,
+// forge.xh, enum.xh) fails loudly
 // with the construct named, never as silent wrong IR.
 //
 // Program shape, as stage 0 runs it: top-level atom/shadow/
@@ -50,6 +51,15 @@ pulse llvm_collect_refs(nodes: ref Vec<Node>, idx: int, refs: mut_ref Vec<str>, 
     if node.kind == ND_STR {
         llvm_collect_words(node.text, refs)
     }
+    // Type names a subtree mentions (annotations, spawn
+    // targets, field/payload types): a forge named here
+    // makes its field-default expressions reachable.
+    if node.aux != "" {
+        llvm_collect_words(node.aux, refs)
+    }
+    if node.kind == ND_SPAWN {
+        llvm_collect_words(node.text, refs)
+    }
     llvm_collect_refs(nodes, node.a, refs, 1)
     llvm_collect_refs(nodes, node.b, refs, 1)
     if follow_c == 1 {
@@ -63,6 +73,7 @@ pulse llvm_scope_truncate(ctx: mut_ref LlvmCtx, mark: int) -> int {
         ctx.scope_names.pop()
         ctx.scope_tys.pop()
         ctx.scope_slots.pop()
+        if ctx.scope_refs.len() > mark { ctx.scope_refs.pop() }
     }
     return mark
 }
@@ -107,9 +118,11 @@ pulse llvm_local_decl(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> i
     atom node = nodes.get(idx)
     shadow canon: str = ""
     if node.aux != "" {
-        canon = llvm_canon_type(node.aux)
+        canon = llvm_canon_type_ctx(ctx, node.aux)
         if canon == "" || canon == "void" {
-            llvm_fail(ctx, f"type {node.aux} (local {llvm_display_name(node.text)})")
+            if ctx.error == "" {
+                llvm_fail(ctx, f"type {node.aux} (local {llvm_display_name(node.text)})")
+            }
             return 0
         }
     }
@@ -133,57 +146,54 @@ pulse llvm_local_decl(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> i
     }
     atom slot: str = f"%v{ctx.slot}"
     ctx.slot += 1
-    ctx.entry = f"{ctx.entry}  {slot} = alloca {llvm_ir_type(canon)}\n"
+    ctx.entry = f"{ctx.entry}  {slot} = alloca {llvm_ir_type_ctx(ctx, canon)}\n"
     ctx.scope_names.push(node.text)
     ctx.scope_tys.push(canon)
     ctx.scope_slots.push(slot)
+    ctx.scope_refs.push(0)
     if has_value == 1 {
-        atom coerced: LlvmVal = llvm_coerce(ctx, value, canon)
-        llvm_insn(ctx, f"store {llvm_ir_type(canon)} {coerced.reg}, ptr {slot}")
+        // A binding owns its value: an aggregate
+        // initialiser deep-copies into the slot.
+        llvm_store_slot(ctx, nodes, slot, canon, value)
     } else {
-        llvm_insn(ctx, f"store {llvm_ir_type(canon)} {llvm_default_reg(canon)}, ptr {slot}")
+        atom value_default: LlvmVal = llvm_default_value(ctx, nodes, canon)
+        if ctx.error != "" { return 0 }
+        llvm_store_slot_owned(ctx, slot, canon, value_default)
     }
     return 0
 }
 
+// Assignment to a binding or a forge field place
+// (forge.xh). A whole-value assignment through a
+// ref/mut_ref parameter copies into the caller's
+// aggregate; every other aggregate store deep-copies
+// into the slot. Compound assignment evaluates the place
+// base, then the right side, then reads the current
+// value, as stage 0's generated code sequences it.
 pulse llvm_assign(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
     atom node = nodes.get(idx)
-    if node.a < 0 || nodes.get(node.a).kind != ND_IDENT {
-        shadow what: str = "expression"
-        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
-            what = f"field {nodes.get(node.a).text}"
-        }
-        if node.a >= 0 && nodes.get(node.a).kind == ND_INDEX {
-            what = "indexing"
-        }
-        llvm_fail(ctx, f"assignment to {what}")
-        return 0
-    }
-    atom name: str = nodes.get(node.a).text
-    atom slot: str = llvm_place_slot(ctx, name)
-    if slot == "" {
-        llvm_fail(ctx, f"assignment to unknown name {llvm_display_name(name)}")
-        return 0
-    }
-    atom ty: str = llvm_place_type(ctx, name)
+    atom place: LlvmPlace = llvm_place(ctx, nodes, node.a)
+    if ctx.error != "" { return 0 }
     if node.text == "=" {
         atom value: LlvmVal = llvm_expr(ctx, nodes, node.b)
         if ctx.error != "" { return 0 }
-        atom coerced: LlvmVal = llvm_coerce(ctx, value, ty)
-        llvm_insn(ctx, f"store {llvm_ir_type(ty)} {coerced.reg}, ptr {slot}")
-        return 0
+        if place.is_ref == 1 && llvm_is_aggregate(ctx, place.ty) {
+            if value.ty != place.ty {
+                llvm_fail(ctx, f"conversion from {value.ty} to {place.ty}")
+                return 0
+            }
+            atom dst: LlvmVal = llvm_load_slot(ctx, place.slot, place.ty)
+            return llvm_assign_contents(ctx, nodes, place.ty, dst.reg, value.reg)
+        }
+        return llvm_store_slot(ctx, nodes, place.slot, place.ty, value)
     }
-    // Compound assignment: the right side evaluates first,
-    // then the current value loads, as C++ sequences it.
     atom base_op: str = node.text.slice(0, node.text.len() - 1)
     atom rhs: LlvmVal = llvm_expr(ctx, nodes, node.b)
     if ctx.error != "" { return 0 }
-    atom current: LlvmVal = llvm_load_name(ctx, name)
-    atom result: LlvmVal = llvm_binary_values(ctx, base_op, current, rhs)
+    atom current: LlvmVal = llvm_load_slot(ctx, place.slot, place.ty)
+    atom result: LlvmVal = llvm_binary_values(ctx, nodes, base_op, current, rhs)
     if ctx.error != "" { return 0 }
-    atom coerced: LlvmVal = llvm_coerce(ctx, result, ty)
-    llvm_insn(ctx, f"store {llvm_ir_type(ty)} {coerced.reg}, ptr {slot}")
-    return 0
+    return llvm_store_slot(ctx, nodes, place.slot, place.ty, result)
 }
 
 pulse llvm_if(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
@@ -261,6 +271,7 @@ pulse llvm_for(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
     ctx.scope_names.push(node.text)
     ctx.scope_tys.push("int")
     ctx.scope_slots.push(slot)
+    ctx.scope_refs.push(0)
     llvm_insn(ctx, f"store i64 {lo_int.reg}, ptr {slot}")
     atom cond_label: str = llvm_new_label(ctx)
     atom body_label: str = llvm_new_label(ctx)
@@ -313,19 +324,23 @@ pulse llvm_stmt(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
             return 0
         }
         if node.a < 0 {
-            llvm_branch(ctx, f"ret {llvm_ir_type(ctx.ret_ty)} {llvm_default_reg(ctx.ret_ty)}")
+            atom value_default: LlvmVal = llvm_default_value(ctx, nodes, ctx.ret_ty)
+            if ctx.error != "" { return 0 }
+            llvm_branch(ctx, f"ret {llvm_ir_type_ctx(ctx, ctx.ret_ty)} {value_default.reg}")
             return 0
         }
         atom value: LlvmVal = llvm_expr(ctx, nodes, node.a)
         if ctx.error != "" { return 0 }
         atom coerced: LlvmVal = llvm_coerce(ctx, value, ctx.ret_ty)
-        llvm_branch(ctx, f"ret {llvm_ir_type(ctx.ret_ty)} {coerced.reg}")
+        if ctx.error != "" { return 0 }
+        llvm_branch(ctx, f"ret {llvm_ir_type_ctx(ctx, ctx.ret_ty)} {coerced.reg}")
         return 0
     }
     if node.kind == ND_IF { return llvm_if(ctx, nodes, idx) }
     if node.kind == ND_WHILE { return llvm_while(ctx, nodes, idx) }
     if node.kind == ND_FOR { return llvm_for(ctx, nodes, idx) }
     if node.kind == ND_ASSIGN { return llvm_assign(ctx, nodes, idx) }
+    if node.kind == ND_PROBE { return llvm_probe(ctx, nodes, idx) }
     if node.kind == ND_EXPR_STMT {
         if node.text == "beam" {
             return llvm_beam(ctx, nodes, node.a)
@@ -372,13 +387,27 @@ pulse llvm_emit_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, sig: int) -> s
         atom p = nodes.get(param)
         atom slot: str = f"%v{ctx.slot}"
         ctx.slot += 1
-        ctx.entry = f"{ctx.entry}  {slot} = alloca {llvm_ir_type(params.get(i))}\n"
+        ctx.entry = f"{ctx.entry}  {slot} = alloca {llvm_ir_type_ctx(ctx, params.get(i))}\n"
         ctx.scope_names.push(p.text)
         ctx.scope_tys.push(params.get(i))
         ctx.scope_slots.push(slot)
-        llvm_insn(ctx, f"store {llvm_ir_type(params.get(i))} %arg{i}, ptr {slot}")
+        // A value aggregate parameter deep-copies the
+        // caller's value; a ref/mut_ref parameter aliases
+        // it, so mutation is visible to the caller.
+        shadow is_ref: int = 0
+        if llvm_is_aggregate(ctx, params.get(i)) && llvm_type_is_ref(p.aux) == 1 {
+            is_ref = 1
+        }
+        ctx.scope_refs.push(is_ref)
+        if llvm_is_aggregate(ctx, params.get(i)) && is_ref == 0 {
+            atom copied: str = llvm_copy_value(ctx, nodes, params.get(i), f"%arg{i}")
+            if ctx.error != "" { return "" }
+            llvm_insn(ctx, f"store ptr {copied}, ptr {slot}")
+        } else {
+            llvm_insn(ctx, f"store {llvm_ir_type_ctx(ctx, params.get(i))} %arg{i}, ptr {slot}")
+        }
         if i > 0 { signature = f"{signature}, " }
-        signature = f"{signature}{llvm_ir_type(params.get(i))} %arg{i}"
+        signature = f"{signature}{llvm_ir_type_ctx(ctx, params.get(i))} %arg{i}"
         param = p.c
         i += 1
     }
@@ -387,11 +416,13 @@ pulse llvm_emit_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, sig: int) -> s
     if ret == "void" {
         llvm_branch(ctx, "ret void")
     } else {
-        llvm_branch(ctx, f"ret {llvm_ir_type(ret)} {llvm_default_reg(ret)}")
+        atom value_default: LlvmVal = llvm_default_value(ctx, nodes, ret)
+        if ctx.error != "" { return "" }
+        llvm_branch(ctx, f"ret {llvm_ir_type_ctx(ctx, ret)} {value_default.reg}")
     }
     shadow symbol: str = f"@xp_llvm_p_{llvm_mangle(name)}"
     if name == "main" { symbol = "@xp_llvm_main" }
-    shadow out: str = f"define {llvm_ir_type(ret)} {symbol}({signature}) " + "{\nentry:\n"
+    shadow out: str = f"define {llvm_ir_type_ctx(ctx, ret)} {symbol}({signature}) " + "{\nentry:\n"
     out = f"{out}{ctx.entry}{ctx.out}" + "}\n\n"
     return out
 }
@@ -403,6 +434,20 @@ pulse llvm_emit_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, sig: int) -> s
 pulse llvm_emit_implicit(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, items: ref Vec<int>, has_main: int) -> str {
     llvm_begin_function(ctx, "void")
     shadow ran: int = 0
+    // Aggregate globals default-construct before any
+    // initialiser or top-level statement runs, as stage
+    // 0's C++ globals do; their initialisers then run in
+    // source order below.
+    shadow gi: int = 0
+    while gi < ctx.glob_names.len() {
+        if llvm_is_aggregate(ctx, ctx.glob_tys.get(gi)) {
+            atom value_default: LlvmVal = llvm_default_value(ctx, nodes, ctx.glob_tys.get(gi))
+            if ctx.error != "" { return "" }
+            llvm_insn(ctx, f"store ptr {value_default.reg}, ptr @xp_llvm_g_{llvm_mangle(ctx.glob_names.get(gi))}")
+            ran = 1
+        }
+        gi += 1
+    }
     shadow i: int = 0
     while i < items.len() {
         atom item: int = items.get(i)
@@ -413,8 +458,8 @@ pulse llvm_emit_implicit(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, items: ref 
                 atom value: LlvmVal = llvm_expr(ctx, nodes, node.a)
                 if ctx.error != "" { return "" }
                 atom ty: str = ctx.glob_tys.get(global_index)
-                atom coerced: LlvmVal = llvm_coerce(ctx, value, ty)
-                llvm_insn(ctx, f"store {llvm_ir_type(ty)} {coerced.reg}, ptr @xp_llvm_g_{llvm_mangle(node.text)}")
+                llvm_store_slot(ctx, nodes, f"@xp_llvm_g_{llvm_mangle(node.text)}", ty, value)
+                if ctx.error != "" { return "" }
                 ran = 1
             }
         } elif node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS || node.kind == ND_IMPL || node.kind == ND_USE {
@@ -631,9 +676,11 @@ pulse llvm_register_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, item: int)
     }
     shadow ret: str = "void"
     if node.aux != "" {
-        ret = llvm_canon_type(node.aux)
+        ret = llvm_canon_type_ctx(ctx, node.aux)
         if ret == "" {
-            llvm_fail(ctx, f"type {node.aux} (return of {node.text})")
+            if ctx.error == "" {
+                llvm_fail(ctx, f"type {node.aux} (return of {node.text})")
+            }
             return 0
         }
     }
@@ -647,9 +694,11 @@ pulse llvm_register_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, item: int)
         atom p = nodes.get(param)
         shadow pty: str = "int"
         if p.aux != "" {
-            pty = llvm_canon_type(p.aux)
+            pty = llvm_canon_type_ctx(ctx, p.aux)
             if pty == "" || pty == "void" {
-                llvm_fail(ctx, f"type {p.aux} (parameter {llvm_display_name(p.text)} of {node.text})")
+                if ctx.error == "" {
+                    llvm_fail(ctx, f"type {p.aux} (parameter {llvm_display_name(p.text)} of {node.text})")
+                }
                 return 0
             }
         }
@@ -680,6 +729,7 @@ pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult
     shadow result: LlvmResult = spawn LlvmResult {}
     shadow ctx: LlvmCtx = spawn LlvmCtx {}
     ctx.module_nodes = nodes
+    llvm_collect_decls(ctx, nodes, module)
     shadow items: Vec<int> = spawn Vec<int> {}
     shadow item: int = nodes.get(module).a
     while item >= 0 {
@@ -737,6 +787,19 @@ pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult
                     changed = 1
                 }
             }
+            if (node.kind == ND_FORGE || node.kind == ND_ENUM) && node.generics == "" && llvm_index_of(refs, node.text) >= 0 {
+                // A reached aggregate makes its field
+                // default expressions reachable.
+                shadow before: int = refs.len()
+                shadow member: int = node.a
+                while member >= 0 {
+                    if nodes.get(member).a >= 0 {
+                        llvm_collect_refs(nodes, nodes.get(member).a, refs, 0)
+                    }
+                    member = nodes.get(member).c
+                }
+                if refs.len() > before { changed = 1 }
+            }
             if (node.kind == ND_ATOM || node.kind == ND_SHADOW) && node.value >= 2 && llvm_index_of(refs, node.text) >= 0 {
                 shadow seen: int = 0
                 shadow k: int = 0
@@ -793,14 +856,22 @@ pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult
             atom node = nodes.get(pending.get(i))
             shadow canon: str = ""
             if node.aux != "" {
-                canon = llvm_canon_type(node.aux)
+                canon = llvm_canon_type_ctx(ctx, node.aux)
                 if canon == "" || canon == "void" {
-                    result.error = f"type {node.aux} (global {llvm_display_name(node.text)})"
+                    if ctx.error != "" {
+                        result.error = ctx.error
+                    } else {
+                        result.error = f"type {node.aux} (global {llvm_display_name(node.text)})"
+                    }
                     return result
                 }
             } elif node.a >= 0 {
                 atom inferred: str = llvm_expr_type(ctx, nodes, node.a)
-                canon = llvm_canon_type(inferred)
+                canon = llvm_canon_type_ctx(ctx, inferred)
+                if ctx.error != "" {
+                    result.error = ctx.error
+                    return result
+                }
                 if canon == "" {
                     // Maybe a later global's type is still
                     // missing; keep it for the next pass and
@@ -867,7 +938,12 @@ pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult
     // Assemble: constants and globals first (they interned
     // during emission), then helpers, bodies and the C main
     // wrapper.
-    shadow code: str = "; Generated by xpcompiler (LLVM backend): scalar/str subset as LLVM IR text.\n\n"
+    shadow code: str = "; Generated by xpcompiler (LLVM backend): scalar/str/forge/enum subset as LLVM IR text.\n\n"
+    code = f"{code}{llvm_struct_defs(ctx)}"
+    if ctx.error != "" {
+        result.error = ctx.error
+        return result
+    }
     i = 0
     while i < ctx.str_texts.len() {
         code = f"{code}@.str.{i} = private unnamed_addr constant [{ctx.str_lens.get(i)} x i8] {ctx.str_lits.get(i)}\n"
@@ -877,7 +953,9 @@ pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult
     i = 0
     while i < ctx.glob_names.len() {
         atom ty: str = ctx.glob_tys.get(i)
-        code = f"{code}@xp_llvm_g_{llvm_mangle(ctx.glob_names.get(i))} = private global {llvm_ir_type(ty)} {llvm_default_reg(ty)}\n"
+        shadow glob_default: str = llvm_default_reg(ty)
+        if llvm_is_aggregate(ctx, ty) { glob_default = "null" }
+        code = f"{code}@xp_llvm_g_{llvm_mangle(ctx.glob_names.get(i))} = private global {llvm_ir_type_ctx(ctx, ty)} {glob_default}\n"
         i += 1
     }
     if ctx.glob_names.len() > 0 { code = f"{code}\n" }
