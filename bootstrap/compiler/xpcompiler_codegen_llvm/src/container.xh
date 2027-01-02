@@ -127,7 +127,7 @@ pulse llvm_container_words(ty: str) -> int {
 // -- no float, container or closure anywhere inside. A
 // type met again on its own walk is not a key.
 pulse llvm_key_supported(ctx: mut_ref LlvmCtx, ty: str, visiting: str) -> bool {
-    if ty == "int" || ty == "bool" || ty == "char" || ty == "str" { return true }
+    if llvm_is_int_like(ty) || ty == "str" { return true }
     if !llvm_is_aggregate(ctx, ty) { return false }
     shadow seen: Vec<str> = spawn Vec<str> {}
     if visiting != "" { seen = str_split(visiting, "\n") }
