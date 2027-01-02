@@ -25,6 +25,9 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler gained `fmt` (with `--check`), `doc`
+  (/// comments to HTML + index.json) and `split`
+  (tri-modular .xh/.xui/.xp0, `--dry-run`/`--out=`).
 - xpcompiler is self-hosting: it compiles its own source
   to a working compiler (stage 1), and stage 1 compiles
   the same source to byte-identical generated C++
