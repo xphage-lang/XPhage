@@ -146,8 +146,7 @@ pulse lys_cont_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, recv_
         return "bool"
     }
     if method == "clear" {
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_zero_reg(ctx, LYS_RAX)
         lys_cont_store_field(ctx, recv_slot, 0)
         return "void"
     }
@@ -223,8 +222,7 @@ pulse lys_vec_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, method:
         lys_cont_check_nonempty(ctx, recv_slot, message)
         atom index_slot: int = lys_new_slot(ctx)
         if method == "first" {
-            lys_e(ctx, 49)
-            lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+            lys_zero_reg(ctx, LYS_RAX)
         } else {
             lys_cont_load_field(ctx, recv_slot, 0)
             lys_add_rax_imm32(ctx, -1)
@@ -417,8 +415,7 @@ pulse lys_set_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, method:
     // add: insert only when absent; the result says
     // whether the element was newly inserted.
     atom result_slot: int = lys_new_slot(ctx)
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_zero_reg(ctx, LYS_RAX)
     lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
     lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
     lys_cmp_rax_imm32(ctx, 0)
@@ -502,8 +499,7 @@ pulse lys_for_in(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
     if ctx.error != "" { return 0 }
     lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(iter_slot))
     atom index_slot: int = lys_new_slot(ctx)
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_zero_reg(ctx, LYS_RAX)
     lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
     atom var_slot: int = lys_new_slot(ctx)
     ctx.loc_name.push(node.text)
