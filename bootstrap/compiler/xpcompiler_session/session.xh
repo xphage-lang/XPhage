@@ -19,6 +19,7 @@ forge Session {
     emit_xil: bool = false
     emit_llvm: bool = false
     emit_obj: bool = false
+    emit_xcu: bool = false
     incremental: bool = true
     check_only: bool = true
     quiet: bool = false
@@ -117,12 +118,17 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
             session.check_only = false
         } else { if arg == "--emit=obj" {
             session.emit_obj = true
+            session.emit_xcu = false
             session.emit_xil = false
             session.emit_llvm = false
             session.check_only = false
         } else { if arg == "--emit=xcu" {
-            session.backend = "xcu"
-            session.command = "backend_unsupported"
+            session.backend = "lysogen"
+            session.emit_obj = true
+            session.emit_xcu = true
+            session.emit_xil = false
+            session.emit_llvm = false
+            session.check_only = false
         } else { if arg == "--backend=lysogen" || arg == "--backend=xil-native" {
             session.backend = "lysogen"
             session.emit_obj = true
@@ -170,13 +176,11 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else { if str_starts_with(arg, "--library-path=") {
             session.library_path = arg.slice(15, arg.len())
         } else { if str_starts_with(arg, "--platform=") && session.command == "link" {
-            atom platform: str = arg.slice(11, arg.len())
-            if platform == "linux-gnu" || platform == "linux-musl" || platform == "android" || platform == "freebsd" || platform == "netbsd" || platform == "openbsd" {
-                session.link_platform = platform
-            } else {
-                session.command = "option_error"
-                session.explain_code = f"unknown --platform '{platform}' (linux-gnu, linux-musl, android, freebsd, netbsd, openbsd)"
-            }
+            // Stage 0's parse_link_platform also accepts a
+            // target triple containing the platform name;
+            // the driver validates with the linker table
+            // and prints stage 0's unknown-platform error.
+            session.link_platform = arg.slice(11, arg.len())
         } else { if str_starts_with(arg, "--interp=") && session.command == "link" {
             session.link_interp = arg.slice(9, arg.len())
         } else { if str_starts_with(arg, "--entry=") && session.command == "link" {
