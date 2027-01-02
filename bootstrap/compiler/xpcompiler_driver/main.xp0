@@ -69,15 +69,24 @@ pulse driver_collect_names(source: str, names: mut_ref Vec<str>) -> int {
             } }
         } else {
             shadow kw_len: int = 0
+            shadow is_binding: int = 0
             if str_starts_with(line, "pulse ") { kw_len = 6 }
             if str_starts_with(line, "forge ") { kw_len = 6 }
             if str_starts_with(line, "enum ") { kw_len = 5 }
             if str_starts_with(line, "nexus ") { kw_len = 6 }
-            if str_starts_with(line, "atom ") { kw_len = 5 }
-            if str_starts_with(line, "shadow ") { kw_len = 7 }
-            if str_starts_with(line, "flux ") { kw_len = 5 }
-            if str_starts_with(line, "const ") { kw_len = 6 }
-            if kw_len > 0 {
+            if str_starts_with(line, "atom ") { kw_len = 5; is_binding = 1 }
+            if str_starts_with(line, "shadow ") { kw_len = 7; is_binding = 1 }
+            if str_starts_with(line, "flux ") { kw_len = 5; is_binding = 1 }
+            if str_starts_with(line, "const ") { kw_len = 6; is_binding = 1 }
+            // Only bindings at realm depth are module
+            // names: a shadow/atom inside a pulse or block
+            // is a local, and collecting it would make it
+            // resolve everywhere (a try-local would leak
+            // into finally, XP2001 in stage 0). Pulse/
+            // forge/enum/nexus names collect at any depth:
+            // brace counting over strings is approximate,
+            // and a declaration name resolving is harmless.
+            if kw_len > 0 && (is_binding == 0 || depth == prefixes.len()) {
                 atom name: str = str_take_ident(line, kw_len)
                 if name != "" {
                     names.push(name)
