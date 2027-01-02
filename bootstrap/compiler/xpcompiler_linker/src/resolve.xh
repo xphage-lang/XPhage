@@ -1,0 +1,484 @@
+// xpcompiler_linker/resolve -- symbol resolution, archive
+// pulling and undefined-symbol classification.
+//
+// The classic rules, matching stage 0: a strong definition
+// beats a weak one and a common; two strong definitions
+// are a duplicate-symbol error naming both origins;
+// commons merge by max size/alignment. Archive members
+// pull only when they define a currently-undefined symbol
+// (relocation-referenced or the entry), rescanned to
+// fixpoint. Remaining undefined symbols classify by how
+// relocations reach them -- PLT call, address-of (copy
+// relocation when the needed libraries size it as data,
+// PLT canonical address for a function), GOT slot, TLSIE
+// GOT slot, stored ABS64 pointer -- and the platform libc
+// entry symbols join the PLT set. AArch64 outline-atomic
+// helpers are synthesized instead of left dynamic.
+
+pulse lnk_global_index(ctx: ref LinkCtx, name: str) -> int {
+    if ctx.g_index.has(name) { return ctx.g_index.get(name) }
+    return -1
+}
+
+pulse lnk_global_add(ctx: mut_ref LinkCtx, name: str) -> int {
+    atom index: int = ctx.g_name.len()
+    ctx.g_name.push(name)
+    ctx.g_obj.push(-1)
+    ctx.g_sym.push(-1)
+    ctx.g_sec.push(-1)
+    ctx.g_value.push(0)
+    ctx.g_size.push(0)
+    ctx.g_weak.push(0)
+    ctx.g_common.push(0)
+    ctx.g_common_size.push(0)
+    ctx.g_common_align.push(1)
+    ctx.g_addr.push(0)
+    ctx.g_is_copy.push(0)
+    ctx.g_copy_size.push(0)
+    ctx.g_index.set(name, index)
+    return index
+}
+
+// Scan one object's global/weak definitions into the
+// global table. False (ctx.error set) on a duplicate.
+pulse lnk_scan_object(ctx: mut_ref LinkCtx, oi: int) -> bool {
+    atom obj: LinkObject = ctx.objects.get(oi)
+    shadow si: int = 0
+    while si < obj.sym_name.len() {
+        atom bind: int = obj.sym_bind.get(si)
+        if bind != LNK_BIND_LOCAL {
+            atom common: bool = lnk_sym_common(obj, si)
+            if obj.sym_sec.get(si) >= 0 || common {
+                atom name: str = obj.sym_name.get(si)
+                shadow gi: int = lnk_global_index(ctx, name)
+                if common {
+                    if gi < 0 {
+                        gi = lnk_global_add(ctx, name)
+                        ctx.g_common.set(gi, 1)
+                        ctx.g_common_size.set(gi, obj.sym_size.get(si))
+                        ctx.g_common_align.set(gi, lnk_max(obj.sym_value.get(si), 1))
+                    } else { if ctx.g_common.get(gi) == 1 {
+                        ctx.g_common_size.set(gi, lnk_max(ctx.g_common_size.get(gi), obj.sym_size.get(si)))
+                        ctx.g_common_align.set(gi, lnk_max(ctx.g_common_align.get(gi), lnk_max(obj.sym_value.get(si), 1)))
+                    } }
+                } else {
+                    atom weak: bool = bind == LNK_BIND_WEAK
+                    if gi < 0 || ctx.g_common.get(gi) == 1 {
+                        if gi < 0 { gi = lnk_global_add(ctx, name) }
+                        ctx.g_obj.set(gi, oi)
+                        ctx.g_sym.set(gi, si)
+                        ctx.g_sec.set(gi, obj.sym_sec.get(si))
+                        ctx.g_value.set(gi, obj.sym_value.get(si))
+                        ctx.g_size.set(gi, obj.sym_size.get(si))
+                        ctx.g_common.set(gi, 0)
+                        if weak { ctx.g_weak.set(gi, 1) } else { ctx.g_weak.set(gi, 0) }
+                    } else { if ctx.g_weak.get(gi) == 0 && !weak {
+                        atom first_origin: str = ctx.objects.get(ctx.g_obj.get(gi)).origin
+                        lnk_fail(ctx, f"lysogen link: duplicate symbol '{name}' in {first_origin} and {obj.origin}")
+                        return false
+                    } else { if ctx.g_weak.get(gi) == 1 && !weak {
+                        ctx.g_obj.set(gi, oi)
+                        ctx.g_sym.set(gi, si)
+                        ctx.g_sec.set(gi, obj.sym_sec.get(si))
+                        ctx.g_value.set(gi, obj.sym_value.get(si))
+                        ctx.g_size.set(gi, obj.sym_size.get(si))
+                        ctx.g_weak.set(gi, 0)
+                    } } }
+                }
+            }
+        }
+        si += 1
+    }
+    return true
+}
+
+// Names the linker itself defines: never undefined, never
+// copy-relocated, never pull archive members.
+pulse lnk_linker_defined_names(ctx: ref LinkCtx) -> Vec<str> {
+    shadow names: Vec<str> = spawn Vec<str> {}
+    names.push("_DYNAMIC")
+    names.push("__executable_start")
+    names.push("__preinit_array_start")
+    names.push("__preinit_array_end")
+    names.push("__init_array_start")
+    names.push("__init_array_end")
+    names.push("__fini_array_start")
+    names.push("__fini_array_end")
+    if ctx.opts.platform == LNK_PLATFORM_NETBSD {
+        names.push("environ")
+        names.push("__progname")
+        names.push("__ps_strings")
+    }
+    lnk_sort_strs(names)
+    return names
+}
+
+pulse lnk_undefined_names(ctx: ref LinkCtx, linker_defined: ref Vec<str>) -> Vec<str> {
+    shadow undef: Vec<str> = spawn Vec<str> {}
+    shadow oi: int = 0
+    while oi < ctx.objects.len() {
+        atom obj: LinkObject = ctx.objects.get(oi)
+        shadow ri: int = 0
+        while ri < obj.rel_sym.len() {
+            atom si: int = obj.rel_sym.get(ri)
+            atom name: str = obj.sym_name.get(si)
+            if obj.sym_sec.get(si) < 0 && !lnk_sym_common(obj, si) && name != "" && lnk_global_index(ctx, name) < 0 && !lnk_contains(linker_defined, name) && !lnk_contains(undef, name) {
+                undef.push(name)
+            }
+            ri += 1
+        }
+        oi += 1
+    }
+    if lnk_global_index(ctx, ctx.opts.entry) < 0 && !lnk_contains(undef, ctx.opts.entry) {
+        undef.push(ctx.opts.entry)
+    }
+    return undef
+}
+
+pulse lnk_arch_name(arch: int) -> str {
+    if arch == LNK_ARCH_AARCH64 { return "AArch64" }
+    return "x86_64"
+}
+
+// Pull archive members to fixpoint. Archives are mutated
+// (member_pulled), so they arrive by mut_ref.
+pulse lnk_pull_archives(ctx: mut_ref LinkCtx, archives: mut_ref Vec<LinkArchive>, linker_defined: ref Vec<str>) -> bool {
+    shadow pulled: bool = true
+    while pulled {
+        pulled = false
+        shadow undef: Vec<str> = lnk_undefined_names(ctx, linker_defined)
+        shadow ai: int = 0
+        while ai < archives.len() {
+            shadow archive: LinkArchive = archives.get(ai)
+            shadow mi: int = 0
+            while mi < archive.member_name.len() {
+                if archive.member_pulled.get(mi) == 0 {
+                    shadow wanted: bool = false
+                    shadow ui: int = 0
+                    while ui < undef.len() {
+                        if lnk_member_defines(archive, mi, undef.get(ui)) { wanted = true }
+                        ui += 1
+                    }
+                    if wanted {
+                        atom origin: str = f"{archive.origin}({archive.member_name.get(mi)})"
+                        shadow obj: LinkObject = spawn LinkObject {}
+                        if lnk_is_xcu(archive.member_bytes.get(mi)) {
+                            obj = lnk_read_xcu(archive.member_bytes.get(mi), origin)
+                        } else {
+                            obj = lnk_read_elf_reloc(archive.member_bytes.get(mi), origin)
+                        }
+                        if obj.error != "" {
+                            lnk_fail(ctx, f"lysogen link: {obj.error}")
+                            return false
+                        }
+                        if obj.arch != ctx.arch {
+                            atom first_origin: str = ctx.objects.get(0).origin
+                            lnk_fail(ctx, f"lysogen link: mixed architectures: {first_origin} is {lnk_arch_name(ctx.arch)} but {origin} is {lnk_arch_name(obj.arch)} (for a cross build, point XPHAGE_CROSS_XPRT at a target-architecture libxprt.a)")
+                            return false
+                        }
+                        ctx.objects.push(obj)
+                        if !lnk_scan_object(ctx, ctx.objects.len() - 1) { return false }
+                        ctx.pulled.push(origin)
+                        archive.member_pulled.set(mi, 1)
+                        archives.set(ai, archive)
+                        pulled = true
+                        undef = lnk_undefined_names(ctx, linker_defined)
+                    }
+                }
+                mi += 1
+            }
+            ai += 1
+        }
+    }
+    return true
+}
+
+pulse lnk_undef_index(ctx: mut_ref LinkCtx, name: str) -> int {
+    if ctx.u_index.has(name) { return ctx.u_index.get(name) }
+    atom index: int = ctx.u_name.len()
+    ctx.u_name.push(name)
+    ctx.u_call.push(0)
+    ctx.u_addr.push(0)
+    ctx.u_got.push(0)
+    ctx.u_tlsie.push(0)
+    ctx.u_abs64.push(0)
+    ctx.u_object.push(0)
+    ctx.u_tls.push(0)
+    ctx.u_index.set(name, index)
+    return index
+}
+
+pulse lnk_is_got_reloc(rel_type: int) -> bool {
+    return rel_type == LNK_R_GOTPCREL || rel_type == LNK_R_GOT_PAGE || rel_type == LNK_R_GOT_LO12
+}
+
+pulse lnk_is_tlsie_reloc(rel_type: int) -> bool {
+    return rel_type == LNK_R_TLSIE_GOT_PAGE || rel_type == LNK_R_TLSIE_GOT_LO12 || rel_type == LNK_R_TLSIE_GOTPCREL
+}
+
+// Classify every undefined symbol by relocation reach and
+// collect defined symbols reached through GOT/TLSIE
+// slots. False on a GOT/TLSIE relocation to a local.
+pulse lnk_classify(ctx: mut_ref LinkCtx, linker_defined: ref Vec<str>) -> bool {
+    shadow oi: int = 0
+    while oi < ctx.objects.len() {
+        atom obj: LinkObject = ctx.objects.get(oi)
+        shadow ri: int = 0
+        while ri < obj.rel_sym.len() {
+            atom si: int = obj.rel_sym.get(ri)
+            atom name: str = obj.sym_name.get(si)
+            atom rel_type: int = obj.rel_type.get(ri)
+            if name != "" {
+                atom defined: bool = obj.sym_sec.get(si) >= 0 || lnk_sym_common(obj, si) || lnk_global_index(ctx, name) >= 0 || lnk_contains(linker_defined, name)
+                if defined && obj.sym_sec.get(si) >= 0 && obj.sym_bind.get(si) == LNK_BIND_LOCAL && (lnk_is_got_reloc(rel_type) || lnk_is_tlsie_reloc(rel_type)) {
+                    lnk_fail(ctx, f"lysogen link: GOT/TLSIE relocation to local symbol '{name}' in {obj.origin} is not supported yet")
+                    return false
+                }
+                if defined {
+                    if lnk_is_got_reloc(rel_type) && !lnk_contains(ctx.defined_got, name) {
+                        ctx.defined_got.push(name)
+                    }
+                    if lnk_is_tlsie_reloc(rel_type) && !lnk_contains(ctx.defined_tlsie, name) {
+                        ctx.defined_tlsie.push(name)
+                    }
+                } else {
+                    atom ui: int = lnk_undef_index(ctx, name)
+                    if rel_type == LNK_R_PLT32 || rel_type == LNK_R_CALL26 || rel_type == LNK_R_JUMP26 {
+                        ctx.u_call.set(ui, 1)
+                    } else { if rel_type == LNK_R_PC32 || rel_type == LNK_R_ADR_PG_HI21 {
+                        ctx.u_addr.set(ui, 1)
+                    } else { if lnk_is_got_reloc(rel_type) {
+                        ctx.u_got.set(ui, 1)
+                    } else { if lnk_is_tlsie_reloc(rel_type) {
+                        ctx.u_tlsie.set(ui, 1)
+                    } else { if rel_type == LNK_R_ABS64 {
+                        ctx.u_abs64.set(ui, 1)
+                    } } } } }
+                    if obj.sym_flags.get(si) & LNK_SYM_OBJECT != 0 { ctx.u_object.set(ui, 1) }
+                    if obj.sym_flags.get(si) & LNK_SYM_TLS != 0 { ctx.u_tls.set(ui, 1) }
+                }
+            }
+            ri += 1
+        }
+        oi += 1
+    }
+    // Platform entry symbols _start always calls.
+    atom platform: int = ctx.opts.platform
+    ctx.u_call.set(lnk_undef_index(ctx, lnk_platform_entry_symbol(platform)), 1)
+    if platform == LNK_PLATFORM_NETBSD {
+        ctx.u_call.set(lnk_undef_index(ctx, "_libc_init"), 1)
+        ctx.u_call.set(lnk_undef_index(ctx, "exit"), 1)
+    }
+    if platform == LNK_PLATFORM_OPENBSD {
+        ctx.u_call.set(lnk_undef_index(ctx, "exit"), 1)
+    }
+    lnk_sort_strs(ctx.defined_got)
+    lnk_sort_strs(ctx.defined_tlsie)
+    return true
+}
+
+
+// Rebuild the undefined table keeping only `order` rows,
+// in that order.
+pulse lnk_reorder_undefs(ctx: mut_ref LinkCtx, order: ref Vec<int>) -> int {
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow call: Vec<int> = spawn Vec<int> {}
+    shadow addr: Vec<int> = spawn Vec<int> {}
+    shadow got: Vec<int> = spawn Vec<int> {}
+    shadow tlsie: Vec<int> = spawn Vec<int> {}
+    shadow abs64: Vec<int> = spawn Vec<int> {}
+    shadow object: Vec<int> = spawn Vec<int> {}
+    shadow tls: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < order.len() {
+        atom from: int = order.get(i)
+        names.push(ctx.u_name.get(from))
+        call.push(ctx.u_call.get(from))
+        addr.push(ctx.u_addr.get(from))
+        got.push(ctx.u_got.get(from))
+        tlsie.push(ctx.u_tlsie.get(from))
+        abs64.push(ctx.u_abs64.get(from))
+        object.push(ctx.u_object.get(from))
+        tls.push(ctx.u_tls.get(from))
+        i += 1
+    }
+    ctx.u_name = names
+    ctx.u_call = call
+    ctx.u_addr = addr
+    ctx.u_got = got
+    ctx.u_tlsie = tlsie
+    ctx.u_abs64 = abs64
+    ctx.u_object = object
+    ctx.u_tls = tls
+    shadow fresh: Map<str, int> = spawn Map<str, int> {}
+    ctx.u_index = fresh
+    i = 0
+    while i < ctx.u_name.len() {
+        ctx.u_index.set(ctx.u_name.get(i), i)
+        i += 1
+    }
+    return ctx.u_name.len()
+}
+
+// Sort the undefined table by name (stage 0's std::map
+// order) so PLT/GOT/dynsym order is deterministic and
+// matches stage 0.
+pulse lnk_sort_undefs(ctx: mut_ref LinkCtx) -> int {
+    shadow order: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < ctx.u_name.len() {
+        order.push(i)
+        i += 1
+    }
+    i = 1
+    while i < order.len() {
+        atom key: int = order.get(i)
+        shadow j: int = i - 1
+        while j >= 0 && ctx.u_name.get(order.get(j)) > ctx.u_name.get(key) {
+            order.set(j + 1, order.get(j))
+            j -= 1
+        }
+        order.set(j + 1, key)
+        i += 1
+    }
+    return lnk_reorder_undefs(ctx, order)
+}
+
+// Synthesize AArch64 outline-atomic helpers out of the
+// undefined set; an unknown __aarch64_* helper is a hard
+// error naming the libgcc-archive workaround.
+pulse lnk_synthesize_helpers(ctx: mut_ref LinkCtx) -> bool {
+    if !ctx.aarch64 { return true }
+    shadow keep: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < ctx.u_name.len() {
+        atom name: str = ctx.u_name.get(i)
+        if str_starts_with(name, "__aarch64_") {
+            atom code: Vec<int> = lnk_atomic_helper(name)
+            if code.len() == 0 {
+                lnk_fail(ctx, f"lysogen link: undefined compiler helper '{name}' is not synthesized by the Lysogen linker; pass the target libgcc.a as an input archive to resolve it")
+                return false
+            }
+            ctx.synth_helpers.push(name)
+            ctx.synth_code.push(code)
+            ctx.synth_addr.push(0)
+        } else {
+            keep.push(i)
+        }
+        i += 1
+    }
+    if ctx.synth_helpers.len() > 0 {
+        lnk_reorder_undefs(ctx, keep)
+    }
+    return true
+}
+
+// Resolve DT_NEEDED and split undefined symbols into
+// PLT/copy/GOT/TLSIE/ABS64 lists, sizing copy relocations
+// from the needed libraries. False on an unsizable data
+// symbol (a hard error, never a silent PLT address
+// standing in for the object).
+pulse lnk_resolve_needed(ctx: mut_ref LinkCtx, linker_defined: ref Vec<str>) -> bool {
+    if ctx.opts.needed.len() > 0 {
+        ctx.needed = ctx.opts.needed
+    } else {
+        ctx.needed = lnk_platform_needed(ctx)
+        if ctx.error != "" { return false }
+    }
+    shadow i: int = 0
+    while i < ctx.opts.extra_needed.len() {
+        if !lnk_contains(ctx.needed, ctx.opts.extra_needed.get(i)) {
+            ctx.needed.push(ctx.opts.extra_needed.get(i))
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.u_name.len() {
+        atom name: str = ctx.u_name.get(i)
+        shadow want_copy: bool = false
+        shadow copy_size: int = 0
+        if ctx.u_addr.get(i) == 1 && ctx.u_call.get(i) == 0 && ctx.u_got.get(i) == 0 {
+            shadow ni: int = 0
+            while ni < ctx.needed.len() && copy_size == 0 {
+                atom soname: str = ctx.needed.get(ni)
+                atom lib_dirs: Vec<str> = ctx.opts.lib_dirs
+                copy_size = lnk_dyn_symbol_size(ctx, soname, lib_dirs, name)
+                ni += 1
+            }
+            if copy_size > 0 { want_copy = true }
+            if copy_size == 0 && ctx.u_object.get(i) == 1 {
+                lnk_fail(ctx, f"lysogen link: undefined data symbol '{name}' needs a copy relocation but its size was not found in the needed libraries under the -L search dirs (when cross-linking, add the target sysroot lib dir with -L)")
+                return false
+            }
+        }
+        if want_copy {
+            ctx.copy_syms.push(name)
+            atom gi: int = lnk_global_add(ctx, name)
+            ctx.g_is_copy.set(gi, 1)
+            ctx.g_copy_size.set(gi, copy_size)
+        } else { if ctx.u_call.get(i) == 1 || ctx.u_addr.get(i) == 1 {
+            ctx.plt_syms.push(name)
+        } }
+        if ctx.u_got.get(i) == 1 { ctx.got_syms.push(name) }
+        if ctx.u_tlsie.get(i) == 1 { ctx.tlsie_syms.push(name) }
+        if ctx.u_abs64.get(i) == 1 && !want_copy && !lnk_contains(ctx.plt_syms, name) {
+            ctx.abs64_syms.push(name)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.defined_tlsie.len() {
+        ctx.tlsie_syms.push(ctx.defined_tlsie.get(i))
+        i += 1
+    }
+    // ABS64 dynamic relocations: undefined (post
+    // copy-resolution) symbols only; count exactly what
+    // emission writes.
+    shadow oi: int = 0
+    while oi < ctx.objects.len() {
+        atom obj: LinkObject = ctx.objects.get(oi)
+        shadow ri: int = 0
+        while ri < obj.rel_sym.len() {
+            if obj.rel_type.get(ri) == LNK_R_ABS64 {
+                atom si: int = obj.rel_sym.get(ri)
+                atom name: str = obj.sym_name.get(si)
+                if obj.sym_sec.get(si) < 0 && !lnk_sym_common(obj, si) && lnk_global_index(ctx, name) < 0 && !lnk_contains(linker_defined, name) && name != "" {
+                    ctx.abs64_dyn_count += 1
+                }
+            }
+            ri += 1
+        }
+        oi += 1
+    }
+    // GOT slots: PLT jump slots first, then GOT-only
+    // undefined, then defined-symbol GOT slots, then TLSIE.
+    i = 0
+    while i < ctx.plt_syms.len() {
+        ctx.plt_index.set(ctx.plt_syms.get(i), i)
+        ctx.all_got.push(ctx.plt_syms.get(i))
+        i += 1
+    }
+    atom got_copy: Vec<str> = ctx.got_syms
+    lnk_add_got_names(ctx, got_copy)
+    atom defined_got_copy: Vec<str> = ctx.defined_got
+    lnk_add_got_names(ctx, defined_got_copy)
+    atom tlsie_copy: Vec<str> = ctx.tlsie_syms
+    lnk_add_got_names(ctx, tlsie_copy)
+    i = 0
+    while i < ctx.all_got.len() {
+        ctx.got_index.set(ctx.all_got.get(i), i)
+        i += 1
+    }
+    return true
+}
+
+pulse lnk_add_got_names(ctx: mut_ref LinkCtx, names: ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < names.len() {
+        if !lnk_contains(ctx.all_got, names.get(i)) {
+            ctx.all_got.push(names.get(i))
+        }
+        i += 1
+    }
+    return ctx.all_got.len()
+}
