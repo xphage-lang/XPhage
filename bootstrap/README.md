@@ -91,6 +91,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_mir/src/operand.xh \
        bootstrap/compiler/xpcompiler_mir_build/src/build.xh \
        bootstrap/compiler/xpcompiler_mir_build/src/expr.xh \
+       bootstrap/compiler/xpcompiler_mir_build/src/xpir.xh \
        bootstrap/compiler/xpcompiler_mir_dataflow/src/dataflow.xh \
        bootstrap/compiler/xpcompiler_mir_dataflow/src/move_paths.xh \
        bootstrap/compiler/xpcompiler_const_eval/src/eval.xh \
