@@ -366,11 +366,44 @@ paths, generic calls, `?` try, bitwise/shift, numeric suffixes
 (`0u8`), f-strings, `~link` with real stdlib body loading
 (transitive, dependencies first), multi-file programs.
 
-Diagnostics: XP1000 realm entry/file-scope and
-standalone-finally/catch-after-finally, XP1002/XP1003/
-XP1005/XP1006 parse, XP2001 unresolved, XP2010/XP2011
-duplicate declaration, XP2030 atom/const assignment,
-XP2065 type mismatch. (No unused-binding lint is
+Diagnostics render in stage 0's rich format -- coloured
+header, span snippet with underline (multi-line extents and
+secondary spans included), help and suggestion lines -- in
+check, build and report modes, with `--message-format=json`
+in stage 0's rustc shape (children, secondary spans and the
+plain rendered text included). Pipeline order matches stage
+0: lexer, then parser, then `~link`, then realm entry
+points, then the unsafe report (printed, exit 0, even for a
+program semantic analysis would reject), then strict zone
+errors, then semantic diagnostics in source order with
+warnings first in human mode; plain diagnostics (lexer,
+parser, link, zone) keep stage 0's one-line shape. Message,
+span, underline and help match stage 0 for the sampled
+families -- unresolved names with the did-you-mean and
+stdlib-module help ladder, duplicates with the previous
+definition as a secondary span, arity in every shape
+(function, method, builtin, variant, closure, pipeline),
+unknown field/method/variant with the available-names help,
+type mismatches including closure signatures, beam,
+iterate, extern shape, trait conformance, the `?` family,
+literal range, char operators, and the borrow family
+(moved/invalidated secondary spans included). Known
+diagnostic limits, stated plainly: of the 235 err/neg
+golden programs, 51 now produce byte-identical stderr and
+108 the same codes and messages in the same order; the
+rest differ where the analysis itself differs (capsule
+XP3009 and loan XP3020/XP3021 summary depth, task
+XP3015/XP3016/XP3019 shapes, XP2074 float/container keys
+still a loud codegen failure rather than a front-end
+diagnostic, XP2080 backend-parity and yield not
+represented in the front end), where stage 0 lists
+available fields/methods in hash-map order, where its
+parser recovers with a cascade of parameter-list errors,
+and where a multi-file program's diagnostics render
+against the first input file. PGO is applied before the
+pipeline rather than after semantic analysis as stage 0
+does, so an invalid program with a bad profile reports
+the profile error first. (No unused-binding lint is
 emitted: stage 0 never emits XP4001, and an extra warning
 would break diagnostic and report parity with it.)
 
@@ -448,8 +481,16 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
 
 ## Next phases, in order
 
-1. **MIR transforms**: optimisation passes over the lowered
-   operands; deepen capsule/loan summary shapes above.
+1. **MIR transforms**: stage 0 has no constant-folding or
+   dead-code-elimination pass of its own to port -- its
+   middle end is finally inlining, bounds-check
+   elimination (ported), automatic-capsule placement and
+   the PGO transforms, and `-O` only reaches the
+   downstream C++/LLVM optimiser, as it does here; MIR
+   dead code after `return` is already proven unreachable
+   and never emitted. What remains is the
+   automatic-capsule placement codegen transform and
+   deepening capsule/loan summary shapes above.
 2. **Driver parity** (mostly done): `build` (with `-o`,
    `$CXX`, xprt runtime linking), `--emit=xil`, `--explain`
    (79 codes, byte-identical to stage 0), `--libs`,
@@ -555,9 +596,9 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    extern, and the bounds-check proof counts from the
    XPIR dump. The unsafe report counts calls inside
    f-string interpolations and spells linked stdlib
-   paths as stage 0 does. Known limits: a `--pgo-use`
-   profile summary is not appended to the layout
-   report, and the automatic-capsule placement is
+   paths as stage 0 does. The `--pgo-use` profile
+   summary is appended to the layout report as stage 0
+   appends it. Known limit: the automatic-capsule placement is
    reported but not applied as a codegen transform
    (stage 0's dump for a qualifying loop is not yet
    reproduced).
@@ -565,9 +606,11 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    (pulse/arm/Vec-spawn/Vec-push sites, stage 0's
    profile v2 format and site keys byte-identical on
    the gate program, on all three backends) and
-   `--pgo-use=<file>` applies hot-pulse layout and Vec
-   presizing with stage 0's summary wording and errors;
-   probe-arm reordering is not reproduced and
+   `--pgo-use=<file>` applies hot-pulse layout, Vec
+   presizing and literal probe-arm reordering (hot arm
+   first, wildcard last, arms after a wildcard dropped)
+   with stage 0's summary wording and errors, the
+   presize/arm-order lines interleaved in source order;
    multi-file PGO fails loudly. `-O`/`-O3`, `-v`,
    `--zone=warn|strict|off` (invalid values get stage
    0's exact error), `--export=`, `--needed=`, `-l`/`-L`,
