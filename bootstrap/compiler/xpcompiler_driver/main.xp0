@@ -473,6 +473,55 @@ pulse driver_shell_quote(path: str) -> str {
     return f"{out}'"
 }
 
+// The xprt runtime object/archive the build links when
+// emitted code references xprt_* symbols: $XPHAGE_XPRT,
+// then the in-tree build products, then $XPHAGE_HOME.
+// "" when none exists.
+pulse driver_find_xprt() -> str {
+    shadow home: str = ""
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(v) -> { home = v }
+        diverge Option.None -> { }
+    }
+    shadow candidates: Vec<str> = spawn Vec<str> {}
+    probe os_env_get("XPHAGE_XPRT") {
+        diverge Option.Some(v) -> { if v != "" { candidates.push(v) } }
+        diverge Option.None -> { }
+    }
+    candidates.push("build/std/xprt/xprt.o")
+    candidates.push("build/xprt_lib.o")
+    if home != "" {
+        candidates.push(f"{home}/lib/libxprt.a")
+        candidates.push(f"{home}/xprt/libxprt.a")
+        candidates.push(f"{home}/build/std/xprt/xprt.o")
+    }
+    shadow ci: int = 0
+    while ci < candidates.len() {
+        if io_exists(candidates.get(ci)) {
+            return candidates.get(ci)
+        }
+        ci += 1
+    }
+    return ""
+}
+
+// Link arguments for the runtime when the emitted code
+// references it: the archive plus the libraries xprt
+// itself needs. "!" when the runtime is referenced but
+// no object was found -- the caller fails loudly instead
+// of handing the linker an undefined symbol.
+pulse driver_xprt_link_args(needs_runtime: bool) -> str {
+    if !needs_runtime { return "" }
+    atom xprt: str = driver_find_xprt()
+    if xprt == "" { return "!" }
+    return f" {driver_shell_quote(xprt)} -lpthread -ldl"
+}
+
+pulse driver_xprt_missing() -> int {
+    eprint("xpcompiler: emitted code needs the xprt runtime, but no runtime object was found (looked for $XPHAGE_XPRT, build/std/xprt/xprt.o, $XPHAGE_HOME/lib/libxprt.a)\n")
+    return 1
+}
+
 // Compile emitted C++ to session.output with $CXX (default
 // c++), linking the xprt runtime object when the emitted
 // code references it. The generated source stays next to
@@ -491,34 +540,9 @@ pulse driver_finish_build(code: str, session: Session) -> int {
         diverge Option.Some(v) -> { if v != "" { cxx = v } }
         diverge Option.None -> { }
     }
-    shadow home: str = ""
-    probe os_env_get("XPHAGE_HOME") {
-        diverge Option.Some(v) -> { home = v }
-        diverge Option.None -> { }
-    }
-    shadow candidates: Vec<str> = spawn Vec<str> {}
-    probe os_env_get("XPHAGE_XPRT") {
-        diverge Option.Some(v) -> { if v != "" { candidates.push(v) } }
-        diverge Option.None -> { }
-    }
-    candidates.push("build/std/xprt/xprt.o")
-    candidates.push("build/xprt_lib.o")
-    if home != "" {
-        candidates.push(f"{home}/lib/libxprt.a")
-        candidates.push(f"{home}/xprt/libxprt.a")
-        candidates.push(f"{home}/build/std/xprt/xprt.o")
-    }
-    shadow xprt: str = ""
-    shadow ci: int = 0
-    while ci < candidates.len() {
-        if xprt == "" && io_exists(candidates.get(ci)) {
-            xprt = candidates.get(ci)
-        }
-        ci += 1
-    }
+    atom xprt: str = driver_find_xprt()
     if str_contains(code, "xprt_") && xprt == "" {
-        eprint("xpcompiler: emitted code needs the xprt runtime, but no runtime object was found (looked for $XPHAGE_XPRT, build/std/xprt/xprt.o, $XPHAGE_HOME/lib/libxprt.a)\n")
-        return 1
+        return driver_xprt_missing()
     }
     shadow cmd: str = f"{cxx} -std=c++17 -O2 {driver_shell_quote(gen)}"
     if xprt != "" { cmd = f"{cmd} {driver_shell_quote(xprt)}" }
@@ -532,7 +556,8 @@ pulse driver_finish_build(code: str, session: Session) -> int {
 }
 
 // Compile emitted LLVM IR to session.output with $CLANG
-// (default clang). The generated source stays next to the
+// (default clang), linking the xprt runtime when the IR
+// references it. The generated source stays next to the
 // output as <output>_gen.ll.
 pulse driver_finish_build_llvm(code: str, session: Session) -> int {
     atom gen: str = f"{session.output}_gen.ll"
@@ -548,7 +573,9 @@ pulse driver_finish_build_llvm(code: str, session: Session) -> int {
         diverge Option.Some(v) -> { if v != "" { clang = v } }
         diverge Option.None -> { }
     }
-    atom cmd: str = f"{clang} -O2 -Wno-override-module {driver_shell_quote(gen)} -o {driver_shell_quote(session.output)} -lm"
+    atom runtime: str = driver_xprt_link_args(str_contains(code, "xprt_"))
+    if runtime == "!" { return driver_xprt_missing() }
+    atom cmd: str = f"{clang} -O2 -Wno-override-module {driver_shell_quote(gen)}{runtime} -o {driver_shell_quote(session.output)} -lm"
     atom rc: int = os_exec(cmd)
     if rc != 0 {
         eprint(f"LLVM compilation failed. Check: {gen}\n")
@@ -558,7 +585,8 @@ pulse driver_finish_build_llvm(code: str, session: Session) -> int {
 }
 
 // Write a Lysogen ELF object; for `build`, link it with
-// the system cc and libc/libm (the object stays next to
+// the system cc, libc/libm and the xprt runtime when the
+// object references it (the object stays next to
 // the output as <output>.o, as the XIL backend leaves its
 // generated C++). For --emit=obj the object itself is the
 // output.
@@ -584,7 +612,9 @@ pulse driver_finish_lysogen(bytes: ref Vec<int>, session: Session) -> int {
         diverge Option.Some(v) -> { if v != "" { cc = v } }
         diverge Option.None -> { }
     }
-    atom cmd: str = f"{cc} {driver_shell_quote(obj)} -o {driver_shell_quote(session.output)} -lm"
+    atom runtime: str = driver_xprt_link_args(str_contains(content, "xprt_"))
+    if runtime == "!" { return driver_xprt_missing() }
+    atom cmd: str = f"{cc} {driver_shell_quote(obj)}{runtime} -o {driver_shell_quote(session.output)} -lm"
     atom rc: int = os_exec(cmd)
     if rc != 0 {
         eprint(f"linking failed. Check: {obj}\n")
