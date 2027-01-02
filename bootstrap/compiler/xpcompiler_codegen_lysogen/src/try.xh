@@ -150,8 +150,7 @@ pulse lys_try_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
     shadow i: int = 0
     while i < lys_enum_slots(ctx, lys_bare_type(ret_ty)) {
         lys_load_rsp(ctx, LYS_RCX, 0)
-        lys_e(ctx, 49)
-        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_zero_reg(ctx, LYS_RAX)
         lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
         i += 1
     }
