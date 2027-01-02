@@ -1,0 +1,939 @@
+// xpcompiler_codegen_llvm -- AST -> LLVM IR text
+// (rustc_codegen_llvm analogue). The concrete module comes
+// from xpcompiler_monomorphize, exactly as the XIL backend
+// receives it, so a generic scalar pulse is already a
+// concrete specialization here. Unlike XIL this emitter
+// walks the AST directly (the MIR operand lowering is
+// still landing) and emits only what main / implicit main
+// reaches: an unreached declaration -- an unused pulse, a
+// forge/enum, a ~link stdlib body the program never calls
+// -- is not an obligation, while a reachable construct
+// outside the scalar/str subset (types.xh) fails loudly
+// with the construct named, never as silent wrong IR.
+//
+// Program shape, as stage 0 runs it: top-level atom/shadow/
+// flux bindings are globals, initialised in source order
+// by an implicit-main function; beside an explicit pulse
+// main only those initialisers run from the top level, the
+// other top-level statements do not. Without a pulse main
+// every top-level statement runs in order. The C main
+// wrapper calls the implicit function, then pulse main,
+// and returns its value truncated to the exit code.
+
+pulse llvm_collect_words(text: str, refs: mut_ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < text.len() {
+        atom word: str = str_take_ident(text, i)
+        if word != "" {
+            if llvm_index_of(refs, word) < 0 { refs.push(word) }
+            i += word.len()
+        } else {
+            i += 1
+        }
+    }
+    return refs.len()
+}
+
+// Every name a subtree references: identifiers, field and
+// method names, f-string interpolation words. Deliberately
+// over-approximate, like monomorphisation's reach pass:
+// keeping an extra pulse is harmless, dropping a used one
+// is not. The root's `c` link is the next module item and
+// is not followed; inner chains (statements, arguments,
+// the else block) are.
+pulse llvm_collect_refs(nodes: ref Vec<Node>, idx: int, refs: mut_ref Vec<str>, follow_c: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT || node.kind == ND_FIELD {
+        if llvm_index_of(refs, node.text) < 0 { refs.push(node.text) }
+    }
+    if node.kind == ND_STR {
+        llvm_collect_words(node.text, refs)
+    }
+    llvm_collect_refs(nodes, node.a, refs, 1)
+    llvm_collect_refs(nodes, node.b, refs, 1)
+    if follow_c == 1 {
+        llvm_collect_refs(nodes, node.c, refs, 1)
+    }
+    return refs.len()
+}
+
+pulse llvm_scope_truncate(ctx: mut_ref LlvmCtx, mark: int) -> int {
+    while ctx.scope_names.len() > mark {
+        ctx.scope_names.pop()
+        ctx.scope_tys.pop()
+        ctx.scope_slots.pop()
+    }
+    return mark
+}
+
+// A fresh function body in ctx: scope, loops and the
+// instruction buffers reset; signatures, globals and
+// interned strings carry across the module.
+pulse llvm_begin_function(ctx: mut_ref LlvmCtx, ret_ty: str) -> int {
+    ctx.out = ""
+    ctx.entry = ""
+    ctx.tmp = 0
+    ctx.slot = 0
+    ctx.label = 0
+    ctx.cur_label = "entry"
+    ctx.terminated = 0
+    ctx.ret_ty = ret_ty
+    llvm_scope_truncate(ctx, 0)
+    while ctx.loop_break.len() > 0 {
+        ctx.loop_break.pop()
+        ctx.loop_cont.pop()
+    }
+    return 0
+}
+
+pulse llvm_block(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, block: int) -> int {
+    if block < 0 { return 0 }
+    atom mark: int = ctx.scope_names.len()
+    shadow stmt: int = nodes.get(block).a
+    while stmt >= 0 {
+        llvm_stmt(ctx, nodes, stmt)
+        if ctx.error != "" { return 0 }
+        stmt = nodes.get(stmt).c
+    }
+    llvm_scope_truncate(ctx, mark)
+    return 0
+}
+
+// A local atom/shadow binding: evaluate the initialiser
+// before the name enters scope (so `shadow x = x` reads an
+// outer x), allocate the slot in the entry block, store.
+pulse llvm_local_decl(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    shadow canon: str = ""
+    if node.aux != "" {
+        canon = llvm_canon_type(node.aux)
+        if canon == "" || canon == "void" {
+            llvm_fail(ctx, f"type {node.aux} (local {llvm_display_name(node.text)})")
+            return 0
+        }
+    }
+    shadow value: LlvmVal = llvm_val("int", "0")
+    shadow has_value: int = 0
+    if node.a >= 0 {
+        value = llvm_expr(ctx, nodes, node.a)
+        if ctx.error != "" { return 0 }
+        has_value = 1
+        if canon == "" {
+            canon = value.ty
+            if canon == "void" {
+                llvm_fail(ctx, f"local {llvm_display_name(node.text)} of type void")
+                return 0
+            }
+        }
+    }
+    if canon == "" {
+        llvm_fail(ctx, f"local {llvm_display_name(node.text)} without a type or initialiser")
+        return 0
+    }
+    atom slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {slot} = alloca {llvm_ir_type(canon)}\n"
+    ctx.scope_names.push(node.text)
+    ctx.scope_tys.push(canon)
+    ctx.scope_slots.push(slot)
+    if has_value == 1 {
+        atom coerced: LlvmVal = llvm_coerce(ctx, value, canon)
+        llvm_insn(ctx, f"store {llvm_ir_type(canon)} {coerced.reg}, ptr {slot}")
+    } else {
+        llvm_insn(ctx, f"store {llvm_ir_type(canon)} {llvm_default_reg(canon)}, ptr {slot}")
+    }
+    return 0
+}
+
+pulse llvm_assign(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    if node.a < 0 || nodes.get(node.a).kind != ND_IDENT {
+        shadow what: str = "expression"
+        if node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
+            what = f"field {nodes.get(node.a).text}"
+        }
+        if node.a >= 0 && nodes.get(node.a).kind == ND_INDEX {
+            what = "indexing"
+        }
+        llvm_fail(ctx, f"assignment to {what}")
+        return 0
+    }
+    atom name: str = nodes.get(node.a).text
+    atom slot: str = llvm_place_slot(ctx, name)
+    if slot == "" {
+        llvm_fail(ctx, f"assignment to unknown name {llvm_display_name(name)}")
+        return 0
+    }
+    atom ty: str = llvm_place_type(ctx, name)
+    if node.text == "=" {
+        atom value: LlvmVal = llvm_expr(ctx, nodes, node.b)
+        if ctx.error != "" { return 0 }
+        atom coerced: LlvmVal = llvm_coerce(ctx, value, ty)
+        llvm_insn(ctx, f"store {llvm_ir_type(ty)} {coerced.reg}, ptr {slot}")
+        return 0
+    }
+    // Compound assignment: the right side evaluates first,
+    // then the current value loads, as C++ sequences it.
+    atom base_op: str = node.text.slice(0, node.text.len() - 1)
+    atom rhs: LlvmVal = llvm_expr(ctx, nodes, node.b)
+    if ctx.error != "" { return 0 }
+    atom current: LlvmVal = llvm_load_name(ctx, name)
+    atom result: LlvmVal = llvm_binary_values(ctx, base_op, current, rhs)
+    if ctx.error != "" { return 0 }
+    atom coerced: LlvmVal = llvm_coerce(ctx, result, ty)
+    llvm_insn(ctx, f"store {llvm_ir_type(ty)} {coerced.reg}, ptr {slot}")
+    return 0
+}
+
+pulse llvm_if(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom cond: LlvmVal = llvm_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return 0 }
+    atom value: LlvmVal = llvm_coerce(ctx, cond, "bool")
+    atom then_label: str = llvm_new_label(ctx)
+    atom else_label: str = llvm_new_label(ctx)
+    atom merge_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {value.reg}, label %{then_label}, label %{else_label}")
+    llvm_emit_label(ctx, then_label)
+    llvm_block(ctx, nodes, node.b)
+    if ctx.error != "" { return 0 }
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, else_label)
+    // The else/elif block hangs off the then-block's c
+    // link, with aux "else" on the if node (parser shape).
+    if node.aux == "else" && node.b >= 0 && nodes.get(node.b).c >= 0 {
+        llvm_block(ctx, nodes, nodes.get(node.b).c)
+        if ctx.error != "" { return 0 }
+    }
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, merge_label)
+    return 0
+}
+
+pulse llvm_while(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom cond_label: str = llvm_new_label(ctx)
+    atom body_label: str = llvm_new_label(ctx)
+    atom end_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, cond_label)
+    atom cond: LlvmVal = llvm_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return 0 }
+    atom value: LlvmVal = llvm_coerce(ctx, cond, "bool")
+    llvm_branch(ctx, f"br i1 {value.reg}, label %{body_label}, label %{end_label}")
+    llvm_emit_label(ctx, body_label)
+    ctx.loop_break.push(end_label)
+    ctx.loop_cont.push(cond_label)
+    llvm_block(ctx, nodes, node.b)
+    ctx.loop_break.pop()
+    ctx.loop_cont.pop()
+    if ctx.error != "" { return 0 }
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, end_label)
+    return 0
+}
+
+// for i in lo..hi: the low bound evaluates once into the
+// loop variable's slot, the high bound re-evaluates every
+// iteration, as stage 0's loop does. ..= has no stage-0
+// syntax and for-in iterates containers, so both fail by
+// name in this subset.
+pulse llvm_for(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    if node.a < 0 || nodes.get(node.a).kind != ND_BINARY || (nodes.get(node.a).text != ".." && nodes.get(node.a).text != "..=") {
+        atom iter_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        llvm_fail(ctx, f"for-in over {iter_ty}")
+        return 0
+    }
+    atom range = nodes.get(node.a)
+    if range.text == "..=" {
+        llvm_fail(ctx, "for-range ..= (stage 0 has no ..= syntax)")
+        return 0
+    }
+    atom lo: LlvmVal = llvm_expr(ctx, nodes, range.a)
+    if ctx.error != "" { return 0 }
+    atom lo_int: LlvmVal = llvm_coerce(ctx, lo, "int")
+    atom slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {slot} = alloca i64\n"
+    atom mark: int = ctx.scope_names.len()
+    ctx.scope_names.push(node.text)
+    ctx.scope_tys.push("int")
+    ctx.scope_slots.push(slot)
+    llvm_insn(ctx, f"store i64 {lo_int.reg}, ptr {slot}")
+    atom cond_label: str = llvm_new_label(ctx)
+    atom body_label: str = llvm_new_label(ctx)
+    atom incr_label: str = llvm_new_label(ctx)
+    atom end_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, cond_label)
+    atom hi: LlvmVal = llvm_expr(ctx, nodes, range.b)
+    if ctx.error != "" { return 0 }
+    atom hi_int: LlvmVal = llvm_coerce(ctx, hi, "int")
+    atom current: LlvmVal = llvm_load_name(ctx, node.text)
+    atom cmp: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{cmp} = icmp slt i64 {current.reg}, {hi_int.reg}")
+    llvm_branch(ctx, f"br i1 {cmp}, label %{body_label}, label %{end_label}")
+    llvm_emit_label(ctx, body_label)
+    ctx.loop_break.push(end_label)
+    ctx.loop_cont.push(incr_label)
+    llvm_block(ctx, nodes, node.b)
+    ctx.loop_break.pop()
+    ctx.loop_cont.pop()
+    if ctx.error != "" { return 0 }
+    llvm_branch(ctx, f"br label %{incr_label}")
+    llvm_emit_label(ctx, incr_label)
+    atom before: LlvmVal = llvm_load_name(ctx, node.text)
+    atom after: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{after} = add i64 {before.reg}, 1")
+    llvm_insn(ctx, f"store i64 {after}, ptr {slot}")
+    llvm_branch(ctx, f"br label %{cond_label}")
+    llvm_emit_label(ctx, end_label)
+    llvm_scope_truncate(ctx, mark)
+    return 0
+}
+
+pulse llvm_stmt(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if ctx.error != "" { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK {
+        return llvm_block(ctx, nodes, idx)
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        return llvm_local_decl(ctx, nodes, idx)
+    }
+    if node.kind == ND_RETURN {
+        if ctx.ret_ty == "void" {
+            if node.a >= 0 {
+                llvm_expr(ctx, nodes, node.a)
+                if ctx.error != "" { return 0 }
+            }
+            llvm_branch(ctx, "ret void")
+            return 0
+        }
+        if node.a < 0 {
+            llvm_branch(ctx, f"ret {llvm_ir_type(ctx.ret_ty)} {llvm_default_reg(ctx.ret_ty)}")
+            return 0
+        }
+        atom value: LlvmVal = llvm_expr(ctx, nodes, node.a)
+        if ctx.error != "" { return 0 }
+        atom coerced: LlvmVal = llvm_coerce(ctx, value, ctx.ret_ty)
+        llvm_branch(ctx, f"ret {llvm_ir_type(ctx.ret_ty)} {coerced.reg}")
+        return 0
+    }
+    if node.kind == ND_IF { return llvm_if(ctx, nodes, idx) }
+    if node.kind == ND_WHILE { return llvm_while(ctx, nodes, idx) }
+    if node.kind == ND_FOR { return llvm_for(ctx, nodes, idx) }
+    if node.kind == ND_ASSIGN { return llvm_assign(ctx, nodes, idx) }
+    if node.kind == ND_EXPR_STMT {
+        if node.text == "beam" {
+            return llvm_beam(ctx, nodes, node.a)
+        }
+        if node.text == "break" || node.text == "continue" {
+            if ctx.loop_break.len() == 0 {
+                llvm_fail(ctx, f"{node.text} outside a loop")
+                return 0
+            }
+            shadow target: str = ctx.loop_break.get(ctx.loop_break.len() - 1)
+            if node.text == "continue" {
+                target = ctx.loop_cont.get(ctx.loop_cont.len() - 1)
+            }
+            llvm_branch(ctx, f"br label %{target}")
+            return 0
+        }
+        if node.a >= 0 {
+            llvm_expr(ctx, nodes, node.a)
+        }
+        return 0
+    }
+    if node.kind == ND_UNSAFE || node.kind == ND_CAPSULE {
+        // Transparent for the scalar subset: aggregates a
+        // capsule would bulk-free fail loudly inside anyway.
+        return llvm_block(ctx, nodes, node.a)
+    }
+    llvm_fail(ctx, f"statement {ast_kind_name(node.kind)}")
+    return 0
+}
+
+// One reachable pulse as an IR function. Parameters land
+// in entry-block slots like locals, so assignment to a
+// parameter and shadowing behave uniformly.
+pulse llvm_emit_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, sig: int) -> str {
+    atom node = nodes.get(ctx.sig_nodes.get(sig))
+    atom name: str = ctx.sig_names.get(sig)
+    atom ret: str = ctx.sig_rets.get(sig)
+    atom params: Vec<str> = llvm_sig_params(ctx, sig)
+    llvm_begin_function(ctx, ret)
+    shadow signature: str = ""
+    shadow param: int = node.a
+    shadow i: int = 0
+    while param >= 0 && i < params.len() {
+        atom p = nodes.get(param)
+        atom slot: str = f"%v{ctx.slot}"
+        ctx.slot += 1
+        ctx.entry = f"{ctx.entry}  {slot} = alloca {llvm_ir_type(params.get(i))}\n"
+        ctx.scope_names.push(p.text)
+        ctx.scope_tys.push(params.get(i))
+        ctx.scope_slots.push(slot)
+        llvm_insn(ctx, f"store {llvm_ir_type(params.get(i))} %arg{i}, ptr {slot}")
+        if i > 0 { signature = f"{signature}, " }
+        signature = f"{signature}{llvm_ir_type(params.get(i))} %arg{i}"
+        param = p.c
+        i += 1
+    }
+    llvm_block(ctx, nodes, node.b)
+    if ctx.error != "" { return "" }
+    if ret == "void" {
+        llvm_branch(ctx, "ret void")
+    } else {
+        llvm_branch(ctx, f"ret {llvm_ir_type(ret)} {llvm_default_reg(ret)}")
+    }
+    shadow symbol: str = f"@xp_llvm_p_{llvm_mangle(name)}"
+    if name == "main" { symbol = "@xp_llvm_main" }
+    shadow out: str = f"define {llvm_ir_type(ret)} {symbol}({signature}) " + "{\nentry:\n"
+    out = f"{out}{ctx.entry}{ctx.out}" + "}\n\n"
+    return out
+}
+
+// The implicit-main / global-initialiser function, in
+// module order. Beside an explicit main only registered
+// global initialisers run; without one every top-level
+// statement runs. Returns "" when there is nothing to run.
+pulse llvm_emit_implicit(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, items: ref Vec<int>, has_main: int) -> str {
+    llvm_begin_function(ctx, "void")
+    shadow ran: int = 0
+    shadow i: int = 0
+    while i < items.len() {
+        atom item: int = items.get(i)
+        atom node = nodes.get(item)
+        if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            atom global_index: int = llvm_glob_index(ctx, node.text)
+            if global_index >= 0 && ctx.glob_nodes.get(global_index) == item && node.a >= 0 {
+                atom value: LlvmVal = llvm_expr(ctx, nodes, node.a)
+                if ctx.error != "" { return "" }
+                atom ty: str = ctx.glob_tys.get(global_index)
+                atom coerced: LlvmVal = llvm_coerce(ctx, value, ty)
+                llvm_insn(ctx, f"store {llvm_ir_type(ty)} {coerced.reg}, ptr @xp_llvm_g_{llvm_mangle(node.text)}")
+                ran = 1
+            }
+        } elif node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS || node.kind == ND_IMPL || node.kind == ND_USE {
+            // Declarations: emitted (or ignored) elsewhere.
+        } elif node.kind == ND_IDENT && node.aux == "link" {
+            // A resolved ~link line; monomorphisation has
+            // already failed loudly on an unresolved one.
+        } elif node.kind == ND_REALM {
+            llvm_fail(ctx, f"realm declaration {node.text}")
+            return ""
+        } elif has_main == 0 {
+            llvm_stmt(ctx, nodes, item)
+            if ctx.error != "" { return "" }
+            ran = 1
+        }
+        i += 1
+    }
+    if ran == 0 { return "" }
+    llvm_branch(ctx, "ret void")
+    shadow out: str = "define private void @xp_llvm_implicit() {\nentry:\n"
+    out = f"{out}{ctx.entry}{ctx.out}" + "}\n\n"
+    return out
+}
+
+// Libc declarations and the runtime helpers the subset
+// needs, defined in IR: panic (stage 0's contract),
+// string concatenation (malloc + strcpy + strcat; the
+// result is leaked, no owner tracking in this subset),
+// int/float/char rendering for interpolation, float-to-int
+// saturation and char validation/encoding. write(2) is
+// the panic channel so no platform stderr symbol is named.
+pulse llvm_preamble() -> str {
+    shadow out: str = ""
+    out = out + "@xp_llvm_empty = private unnamed_addr constant [1 x i8] c\"\\00\"\n"
+    out = out + "@xp_llvm_panic_prefix = private unnamed_addr constant [7 x i8] c\"panic: \"\n"
+    out = out + "@xp_llvm_newline = private unnamed_addr constant [1 x i8] c\"\\0A\"\n"
+    out = out + "@xp_llvm_fmt_lld = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n"
+    out = out + "@xp_llvm_fmt_g = private unnamed_addr constant [3 x i8] c\"%g\\00\"\n\n"
+    out = out + "declare ptr @malloc(i64)\n"
+    out = out + "declare ptr @strcpy(ptr, ptr)\n"
+    out = out + "declare ptr @strcat(ptr, ptr)\n"
+    out = out + "declare i64 @strlen(ptr)\n"
+    out = out + "declare i32 @strcmp(ptr, ptr)\n"
+    out = out + "declare i32 @puts(ptr)\n"
+    out = out + "declare i32 @printf(ptr, ...)\n"
+    out = out + "declare i32 @snprintf(ptr, i64, ptr, ...)\n"
+    out = out + "declare i64 @write(i32, ptr, i64)\n"
+    out = out + "declare void @exit(i32) noreturn\n\n"
+    out = out + "define private void @xp_llvm_panic(ptr %msg) noreturn {\n"
+    out = out + "entry:\n"
+    out = out + "  %len = call i64 @strlen(ptr %msg)\n"
+    out = out + "  call i64 @write(i32 2, ptr @xp_llvm_panic_prefix, i64 7)\n"
+    out = out + "  call i64 @write(i32 2, ptr %msg, i64 %len)\n"
+    out = out + "  call i64 @write(i32 2, ptr @xp_llvm_newline, i64 1)\n"
+    out = out + "  call void @exit(i32 101)\n"
+    out = out + "  unreachable\n"
+    out = out + "}\n\n"
+    out = out + "define private ptr @xp_llvm_str_concat(ptr %a, ptr %b) {\n"
+    out = out + "entry:\n"
+    out = out + "  %la = call i64 @strlen(ptr %a)\n"
+    out = out + "  %lb = call i64 @strlen(ptr %b)\n"
+    out = out + "  %sum = add i64 %la, %lb\n"
+    out = out + "  %size = add i64 %sum, 1\n"
+    out = out + "  %buf = call ptr @malloc(i64 %size)\n"
+    out = out + "  call ptr @strcpy(ptr %buf, ptr %a)\n"
+    out = out + "  call ptr @strcat(ptr %buf, ptr %b)\n"
+    out = out + "  ret ptr %buf\n"
+    out = out + "}\n\n"
+    out = out + "define private ptr @xp_llvm_int_to_str(i64 %v) {\n"
+    out = out + "entry:\n"
+    out = out + "  %buf = call ptr @malloc(i64 32)\n"
+    out = out + "  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 32, ptr @xp_llvm_fmt_lld, i64 %v)\n"
+    out = out + "  ret ptr %buf\n"
+    out = out + "}\n\n"
+    out = out + "define private ptr @xp_llvm_float_to_str(double %v) {\n"
+    out = out + "entry:\n"
+    out = out + "  %buf = call ptr @malloc(i64 64)\n"
+    out = out + "  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 64, ptr @xp_llvm_fmt_g, double %v)\n"
+    out = out + "  ret ptr %buf\n"
+    out = out + "}\n\n"
+    out = out + "define private i64 @xp_llvm_f2i(double %v) {\n"
+    out = out + "entry:\n"
+    out = out + "  %nan = fcmp uno double %v, %v\n"
+    out = out + "  %lo = fcmp ole double %v, 0xC3E0000000000000\n"
+    out = out + "  %hi = fcmp oge double %v, 0x43E0000000000000\n"
+    out = out + "  %trunc = fptosi double %v to i64\n"
+    out = out + "  %r1 = select i1 %hi, i64 9223372036854775807, i64 %trunc\n"
+    out = out + "  %r2 = select i1 %lo, i64 -9223372036854775808, i64 %r1\n"
+    out = out + "  %r = select i1 %nan, i64 0, i64 %r2\n"
+    out = out + "  ret i64 %r\n"
+    out = out + "}\n\n"
+    out = out + "define private i32 @xp_llvm_to_char(i64 %v) {\n"
+    out = out + "entry:\n"
+    out = out + "  %ge0 = icmp sge i64 %v, 0\n"
+    out = out + "  %le_max = icmp sle i64 %v, 1114111\n"
+    out = out + "  %in_range = and i1 %ge0, %le_max\n"
+    out = out + "  %ge_surr = icmp sge i64 %v, 55296\n"
+    out = out + "  %le_surr = icmp sle i64 %v, 57343\n"
+    out = out + "  %surrogate = and i1 %ge_surr, %le_surr\n"
+    out = out + "  %not_surr = xor i1 %surrogate, true\n"
+    out = out + "  %ok = and i1 %in_range, %not_surr\n"
+    out = out + "  %trunc = trunc i64 %v to i32\n"
+    out = out + "  %r = select i1 %ok, i32 %trunc, i32 65533\n"
+    out = out + "  ret i32 %r\n"
+    out = out + "}\n\n"
+    out = out + llvm_char_helpers()
+    return out
+}
+
+// UTF-8 encoding of a char scalar: into a heap string for
+// interpolation, and straight out with a newline for beam.
+pulse llvm_char_helpers() -> str {
+    shadow out: str = ""
+    out = out + "define private ptr @xp_llvm_char_to_str(i32 %cp) {\n"
+    out = out + "entry:\n"
+    out = out + "  %buf = call ptr @malloc(i64 5)\n"
+    out = out + "  %len = call i64 @xp_llvm_encode_char(i32 %cp, ptr %buf)\n"
+    out = out + "  %end = getelementptr i8, ptr %buf, i64 %len\n"
+    out = out + "  store i8 0, ptr %end\n"
+    out = out + "  ret ptr %buf\n"
+    out = out + "}\n\n"
+    out = out + "define private void @xp_llvm_beam_char(i32 %cp) {\n"
+    out = out + "entry:\n"
+    out = out + "  %s = call ptr @xp_llvm_char_to_str(i32 %cp)\n"
+    out = out + "  call i32 @puts(ptr %s)\n"
+    out = out + "  ret void\n"
+    out = out + "}\n\n"
+    out = out + "define private i64 @xp_llvm_encode_char(i32 %cp, ptr %buf) {\n"
+    out = out + "entry:\n"
+    out = out + "  %one = icmp ult i32 %cp, 128\n"
+    out = out + "  br i1 %one, label %len1, label %check2\n"
+    out = out + "len1:\n"
+    out = out + "  %b0 = trunc i32 %cp to i8\n"
+    out = out + "  store i8 %b0, ptr %buf\n"
+    out = out + "  ret i64 1\n"
+    out = out + "check2:\n"
+    out = out + "  %two = icmp ult i32 %cp, 2048\n"
+    out = out + "  br i1 %two, label %len2, label %check3\n"
+    out = out + "len2:\n"
+    out = out + "  %s6 = lshr i32 %cp, 6\n"
+    out = out + "  %h2 = or i32 %s6, 192\n"
+    out = out + "  %hb2 = trunc i32 %h2 to i8\n"
+    out = out + "  store i8 %hb2, ptr %buf\n"
+    out = out + "  %c2 = and i32 %cp, 63\n"
+    out = out + "  %t2 = or i32 %c2, 128\n"
+    out = out + "  %tb2 = trunc i32 %t2 to i8\n"
+    out = out + "  %p2 = getelementptr i8, ptr %buf, i64 1\n"
+    out = out + "  store i8 %tb2, ptr %p2\n"
+    out = out + "  ret i64 2\n"
+    out = out + "check3:\n"
+    out = out + "  %three = icmp ult i32 %cp, 65536\n"
+    out = out + "  br i1 %three, label %len3, label %len4\n"
+    out = out + "len3:\n"
+    out = out + "  %s12 = lshr i32 %cp, 12\n"
+    out = out + "  %h3 = or i32 %s12, 224\n"
+    out = out + "  %hb3 = trunc i32 %h3 to i8\n"
+    out = out + "  store i8 %hb3, ptr %buf\n"
+    out = out + "  %m3 = lshr i32 %cp, 6\n"
+    out = out + "  %c3 = and i32 %m3, 63\n"
+    out = out + "  %t3 = or i32 %c3, 128\n"
+    out = out + "  %tb3 = trunc i32 %t3 to i8\n"
+    out = out + "  %p3 = getelementptr i8, ptr %buf, i64 1\n"
+    out = out + "  store i8 %tb3, ptr %p3\n"
+    out = out + "  %c3b = and i32 %cp, 63\n"
+    out = out + "  %t3b = or i32 %c3b, 128\n"
+    out = out + "  %tb3b = trunc i32 %t3b to i8\n"
+    out = out + "  %p3b = getelementptr i8, ptr %buf, i64 2\n"
+    out = out + "  store i8 %tb3b, ptr %p3b\n"
+    out = out + "  ret i64 3\n"
+    out = out + "len4:\n"
+    out = out + "  %s18 = lshr i32 %cp, 18\n"
+    out = out + "  %h4 = or i32 %s18, 240\n"
+    out = out + "  %hb4 = trunc i32 %h4 to i8\n"
+    out = out + "  store i8 %hb4, ptr %buf\n"
+    out = out + "  %m4 = lshr i32 %cp, 12\n"
+    out = out + "  %c4 = and i32 %m4, 63\n"
+    out = out + "  %t4 = or i32 %c4, 128\n"
+    out = out + "  %tb4 = trunc i32 %t4 to i8\n"
+    out = out + "  %p4 = getelementptr i8, ptr %buf, i64 1\n"
+    out = out + "  store i8 %tb4, ptr %p4\n"
+    out = out + "  %m4b = lshr i32 %cp, 6\n"
+    out = out + "  %c4b = and i32 %m4b, 63\n"
+    out = out + "  %t4b = or i32 %c4b, 128\n"
+    out = out + "  %tb4b = trunc i32 %t4b to i8\n"
+    out = out + "  %p4b = getelementptr i8, ptr %buf, i64 2\n"
+    out = out + "  store i8 %tb4b, ptr %p4b\n"
+    out = out + "  %c4c = and i32 %cp, 63\n"
+    out = out + "  %t4c = or i32 %c4c, 128\n"
+    out = out + "  %tb4c = trunc i32 %t4c to i8\n"
+    out = out + "  %p4c = getelementptr i8, ptr %buf, i64 3\n"
+    out = out + "  store i8 %tb4c, ptr %p4c\n"
+    out = out + "  ret i64 4\n"
+    out = out + "}\n\n"
+    return out
+}
+
+// Register one reachable pulse signature, checking its
+// types against the subset. A declared-only pulse (extern
+// runtime/libm signatures included) has no body to emit
+// here and fails by name.
+pulse llvm_register_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, item: int) -> int {
+    atom node = nodes.get(item)
+    if node.generics != "" {
+        llvm_fail(ctx, f"generic pulse {node.text}")
+        return 0
+    }
+    if node.b < 0 {
+        if ast_is_extern_pulse(node) {
+            llvm_fail(ctx, f"extern pulse {node.text}")
+        } else {
+            llvm_fail(ctx, f"declared-only pulse {node.text}")
+        }
+        return 0
+    }
+    shadow ret: str = "void"
+    if node.aux != "" {
+        ret = llvm_canon_type(node.aux)
+        if ret == "" {
+            llvm_fail(ctx, f"type {node.aux} (return of {node.text})")
+            return 0
+        }
+    }
+    if node.text == "main" && node.a >= 0 {
+        llvm_fail(ctx, "pulse main with parameters")
+        return 0
+    }
+    shadow params: str = ""
+    shadow param: int = node.a
+    while param >= 0 {
+        atom p = nodes.get(param)
+        shadow pty: str = "int"
+        if p.aux != "" {
+            pty = llvm_canon_type(p.aux)
+            if pty == "" || pty == "void" {
+                llvm_fail(ctx, f"type {p.aux} (parameter {llvm_display_name(p.text)} of {node.text})")
+                return 0
+            }
+        }
+        if params != "" { params = f"{params}\n" }
+        params = f"{params}{pty}"
+        param = p.c
+    }
+    shadow i: int = 0
+    while i < ctx.sig_names.len() {
+        if llvm_mangle(ctx.sig_names.get(i)) == llvm_mangle(node.text) && ctx.sig_nodes.get(i) != item {
+            llvm_fail(ctx, f"duplicate pulse {node.text}")
+            return 0
+        }
+        i += 1
+    }
+    ctx.sig_names.push(node.text)
+    ctx.sig_rets.push(ret)
+    ctx.sig_params.push(params)
+    ctx.sig_nodes.push(item)
+    return 0
+}
+
+// Emit a whole concrete module: reachability from main /
+// implicit main, signature and global registration, then
+// bodies. String constants intern during emission, so the
+// module text assembles last.
+pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult {
+    shadow result: LlvmResult = spawn LlvmResult {}
+    shadow ctx: LlvmCtx = spawn LlvmCtx {}
+    ctx.module_nodes = nodes
+    shadow items: Vec<int> = spawn Vec<int> {}
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        items.push(item)
+        item = nodes.get(item).c
+    }
+    shadow has_main: int = 0
+    shadow i: int = 0
+    while i < items.len() {
+        atom node = nodes.get(items.get(i))
+        if node.kind == ND_PULSE && node.text == "main" && node.generics == "" {
+            has_main = 1
+        }
+        i += 1
+    }
+    // Reachability roots: pulse main, the top-level
+    // statements that will run, and the program's own
+    // global initialisers (they run beside main too).
+    // Linked globals join only when referenced, like every
+    // other linked declaration.
+    shadow refs: Vec<str> = spawn Vec<str> {}
+    if has_main == 1 { refs.push("main") }
+    i = 0
+    while i < items.len() {
+        atom node = nodes.get(items.get(i))
+        if node.kind == ND_PULSE && node.text == "main" && node.generics == "" {
+            llvm_collect_refs(nodes, items.get(i), refs, 0)
+        } elif node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            if node.value < 2 {
+                llvm_collect_refs(nodes, items.get(i), refs, 0)
+            }
+        } elif node.kind != ND_PULSE && node.kind != ND_FORGE && node.kind != ND_ENUM && node.kind != ND_NEXUS && node.kind != ND_IMPL && node.kind != ND_USE && has_main == 0 {
+            llvm_collect_refs(nodes, items.get(i), refs, 0)
+        }
+        i += 1
+    }
+    shadow reachable_pulses: Vec<int> = spawn Vec<int> {}
+    shadow reachable_globals: Vec<int> = spawn Vec<int> {}
+    shadow changed: int = 1
+    while changed == 1 {
+        changed = 0
+        i = 0
+        while i < items.len() {
+            atom node = nodes.get(items.get(i))
+            if node.kind == ND_PULSE && llvm_index_of(refs, node.text) >= 0 {
+                shadow seen: int = 0
+                shadow k: int = 0
+                while k < reachable_pulses.len() {
+                    if reachable_pulses.get(k) == items.get(i) { seen = 1 }
+                    k += 1
+                }
+                if seen == 0 {
+                    reachable_pulses.push(items.get(i))
+                    llvm_collect_refs(nodes, items.get(i), refs, 0)
+                    changed = 1
+                }
+            }
+            if (node.kind == ND_ATOM || node.kind == ND_SHADOW) && node.value >= 2 && llvm_index_of(refs, node.text) >= 0 {
+                shadow seen: int = 0
+                shadow k: int = 0
+                while k < reachable_globals.len() {
+                    if reachable_globals.get(k) == items.get(i) { seen = 1 }
+                    k += 1
+                }
+                if seen == 0 {
+                    reachable_globals.push(items.get(i))
+                    llvm_collect_refs(nodes, items.get(i), refs, 0)
+                    changed = 1
+                }
+            }
+            i += 1
+        }
+    }
+    // Signatures first: global initialiser types may name
+    // a pulse call's return type.
+    i = 0
+    while i < reachable_pulses.len() {
+        llvm_register_pulse(ctx, nodes, reachable_pulses.get(i))
+        if ctx.error != "" {
+            result.error = ctx.error
+            return result
+        }
+        i += 1
+    }
+    // Globals: the program's own always (their initialisers
+    // run), linked ones when reached. Declared types first,
+    // then inferred types in passes, so an initialiser may
+    // name a later global.
+    shadow pending: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < items.len() {
+        atom node = nodes.get(items.get(i))
+        if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            shadow wanted: int = 0
+            if node.value < 2 { wanted = 1 }
+            shadow k: int = 0
+            while k < reachable_globals.len() {
+                if reachable_globals.get(k) == items.get(i) { wanted = 1 }
+                k += 1
+            }
+            if wanted == 1 { pending.push(items.get(i)) }
+        }
+        i += 1
+    }
+    shadow progress: int = 1
+    while pending.len() > 0 && progress == 1 {
+        progress = 0
+        shadow kept: Vec<int> = spawn Vec<int> {}
+        i = 0
+        while i < pending.len() {
+            atom node = nodes.get(pending.get(i))
+            shadow canon: str = ""
+            if node.aux != "" {
+                canon = llvm_canon_type(node.aux)
+                if canon == "" || canon == "void" {
+                    result.error = f"type {node.aux} (global {llvm_display_name(node.text)})"
+                    return result
+                }
+            } elif node.a >= 0 {
+                atom inferred: str = llvm_expr_type(ctx, nodes, node.a)
+                canon = llvm_canon_type(inferred)
+                if canon == "" {
+                    // Maybe a later global's type is still
+                    // missing; keep it for the next pass and
+                    // name the type if no pass resolves it.
+                    kept.push(pending.get(i))
+                    i += 1
+                    continue
+                }
+            } else {
+                result.error = f"global {llvm_display_name(node.text)} without a type or initialiser"
+                return result
+            }
+            if llvm_glob_index(ctx, node.text) >= 0 {
+                result.error = f"duplicate global {llvm_display_name(node.text)}"
+                return result
+            }
+            shadow k: int = 0
+            while k < ctx.glob_names.len() {
+                if llvm_mangle(ctx.glob_names.get(k)) == llvm_mangle(node.text) {
+                    result.error = f"duplicate global {llvm_display_name(node.text)}"
+                    return result
+                }
+                k += 1
+            }
+            ctx.glob_names.push(node.text)
+            ctx.glob_tys.push(canon)
+            ctx.glob_nodes.push(pending.get(i))
+            progress = 1
+            i += 1
+        }
+        pending = kept
+    }
+    if pending.len() > 0 {
+        atom node = nodes.get(pending.get(0))
+        atom inferred: str = llvm_expr_type(ctx, nodes, node.a)
+        result.error = f"type {inferred} (global {llvm_display_name(node.text)})"
+        return result
+    }
+    // Bodies: reachable pulses in module order, then the
+    // implicit function.
+    shadow bodies: str = ""
+    i = 0
+    while i < items.len() {
+        shadow sig: int = -1
+        shadow k: int = 0
+        while k < ctx.sig_nodes.len() {
+            if ctx.sig_nodes.get(k) == items.get(i) { sig = k }
+            k += 1
+        }
+        if sig >= 0 {
+            bodies = f"{bodies}{llvm_emit_pulse(ctx, nodes, sig)}"
+            if ctx.error != "" {
+                result.error = ctx.error
+                return result
+            }
+        }
+        i += 1
+    }
+    atom implicit: str = llvm_emit_implicit(ctx, nodes, items, has_main)
+    if ctx.error != "" {
+        result.error = ctx.error
+        return result
+    }
+    // Assemble: constants and globals first (they interned
+    // during emission), then helpers, bodies and the C main
+    // wrapper.
+    shadow code: str = "; Generated by xpcompiler (LLVM backend): scalar/str subset as LLVM IR text.\n\n"
+    i = 0
+    while i < ctx.str_texts.len() {
+        code = f"{code}@.str.{i} = private unnamed_addr constant [{ctx.str_lens.get(i)} x i8] {ctx.str_lits.get(i)}\n"
+        i += 1
+    }
+    if ctx.str_texts.len() > 0 { code = f"{code}\n" }
+    i = 0
+    while i < ctx.glob_names.len() {
+        atom ty: str = ctx.glob_tys.get(i)
+        code = f"{code}@xp_llvm_g_{llvm_mangle(ctx.glob_names.get(i))} = private global {llvm_ir_type(ty)} {llvm_default_reg(ty)}\n"
+        i += 1
+    }
+    if ctx.glob_names.len() > 0 { code = f"{code}\n" }
+    code = f"{code}{llvm_preamble()}{bodies}{implicit}"
+    code = code + "define i32 @main() {\nentry:\n"
+    if implicit != "" {
+        code = code + "  call void @xp_llvm_implicit()\n"
+    }
+    atom main_sig: int = llvm_sig_index(ctx, "main")
+    if has_main == 1 && main_sig >= 0 {
+        atom ret: str = ctx.sig_rets.get(main_sig)
+        if ret == "void" {
+            code = code + "  call void @xp_llvm_main()\n"
+            code = code + "  ret i32 0\n"
+        } elif ret == "int" {
+            code = code + "  %exit_wide = call i64 @xp_llvm_main()\n"
+            code = code + "  %exit_code = trunc i64 %exit_wide to i32\n"
+            code = code + "  ret i32 %exit_code\n"
+        } elif ret == "bool" {
+            code = code + "  %exit_flag = call i1 @xp_llvm_main()\n"
+            code = code + "  %exit_code = zext i1 %exit_flag to i32\n"
+            code = code + "  ret i32 %exit_code\n"
+        } elif ret == "char" {
+            code = code + "  %exit_code = call i32 @xp_llvm_main()\n"
+            code = code + "  ret i32 %exit_code\n"
+        } elif ret == "float" {
+            code = code + "  %exit_float = call double @xp_llvm_main()\n"
+            code = code + "  %exit_wide = call i64 @xp_llvm_f2i(double %exit_float)\n"
+            code = code + "  %exit_code = trunc i64 %exit_wide to i32\n"
+            code = code + "  ret i32 %exit_code\n"
+        } else {
+            result.error = f"type {ret} (return of main)"
+            return result
+        }
+    } else {
+        code = code + "  ret i32 0\n"
+    }
+    code = code + "}\n"
+    result.code = code
+    return result
+}
+
+// Emit a whole module: monomorphise generic declarations
+// into concrete specializations first (xpcompiler_
+// monomorphize, demand-driven from the roots), then emit
+// the concrete AST. The caller's arena is left untouched,
+// so checks and dumps keep describing the program as
+// written. The MIR body is not read yet: this backend
+// walks the AST until MIR operand lowering lands.
+pulse llvm_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> LlvmResult {
+    shadow mono_nodes: Vec<Node> = nodes
+    atom mono: MonoResult = monomorphize_module(mono_nodes, module)
+    if mono.error != "" {
+        shadow result: LlvmResult = spawn LlvmResult {}
+        result.error = mono.error
+        return result
+    }
+    return llvm_emit_concrete_module(mono_nodes, mono.module)
+}
