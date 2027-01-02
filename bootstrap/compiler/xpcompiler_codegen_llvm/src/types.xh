@@ -102,6 +102,20 @@ forge LlvmCtx {
     // continue branch to.
     loop_break: Vec<str>
     loop_cont: Vec<str>
+    // Enclosing vortex statements, innermost last
+    // (vortex.xh): finally block node (-1 when none),
+    // scope depth where the vortex stands (finally
+    // resolves names there), loop depth at entry (a
+    // break/continue crosses only entries at its own
+    // depth), and the handler frame alloca.
+    vor_finally: Vec<int>
+    vor_scope: Vec<int>
+    vor_loop: Vec<int>
+    vor_frame: Vec<str>
+    // > 0 while emitting a finally block: a transfer
+    // escaping it is XP2079 in the front end and fails
+    // loudly here instead of emitting a wrong exit.
+    in_finally: int = 0
     // Interned string constants: decoded text, its IR
     // c"..." encoding and byte length including the NUL.
     str_texts: Vec<str>
