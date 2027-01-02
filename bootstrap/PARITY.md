@@ -495,35 +495,63 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    Map.set returning the assigned value with the value
    evaluated before receiver and key, get_or's lazy
    default, and stage 0's exact bounds/empty/missing-key
-   panic messages with exit 101. A heap value (aggregate
-   or container) is a ptr (leaked, like these backends'
+   panic messages with exit 101, closures with the XIL
+   backend's semantics (a heap box { fn, env } over
+   snapshot captures in a shared environment -- mutated
+   captures persist and are shared between copies, the
+   outer binding untouched, globals/flux live, named
+   pulses as values through generated wrappers, calls
+   through locals/parameters/forge fields/Vec index and
+   get/call results/immediate lambdas with the callee
+   evaluated once, the empty-closure panic with stage
+   0's exact message and exit 101 before any argument
+   evaluates, closures passed, returned and stored in
+   Vec/Map/forge fields/enum payloads, untyped
+   parameters from the expected type, structured bodies
+   with if/while/for/probe/beam/break/continue, nested
+   closures, and the fall-off-the-end panic), and the
+   `?` propagate operator by variant shape (Ok/Err or
+   Some/None, custom Result-like enums included: the
+   operand evaluates once, failure returns at once from
+   the enclosing pulse or closure rebuilt in its return
+   enum with the error payload unchanged, short-circuit
+   preserved). A heap value (aggregate, container or
+   closure box) is a ptr (leaked, like these backends'
    strings; no owner tracking in this subset) and every
-   value store deep-copies it through a per-type copy
-   helper, so copy semantics match stage 0 exactly --
-   nested containers, forge fields and enum payloads
-   holding containers, generic container specializations
-   and recursion through a container included; a
+   value store copies it through a per-type copy helper
+   -- deep for aggregates/containers, a shallow box copy
+   over the shared environment for closures -- so copy
+   semantics match stage 0 exactly: nested containers,
+   forge fields and enum payloads holding containers or
+   closures, generic specializations and recursion
+   through a container or closure type included; a
    ref/mut_ref parameter aliases the caller's value and
    whole-value assignment copies into it. The receiver
    of a method or index expression evaluates exactly
    once. Both backends emit only main-reachable pulses,
    validate a declaration lazily at first reachable use,
-   and fail loudly by name on everything else (closures,
-   vortex/catch, `?`, indexing or for-in over a Map/Set,
-   float/container Map keys and Set elements,
-   tuple/positional spawn, enum discriminants, by-value
-   recursive types with the cycle named, extern heap
-   parameters/returns, extern runtime signatures in the
-   LLVM backend). Gate: examples 01/02/03/04 and
-   forge/enum/probe/generic/mix plus container gate
-   programs (methods, nested/forge-field/enum-payload
-   containers, for-in, index assignment, copy
-   independence, parameter/return/ref, generic and
-   recursive containers, comparison, evaluation order,
-   and every panic path) byte-identical
-   stdout/stderr/exit against stage 0 on both backends,
-   examples 05-10 failing loudly by name, and the same
-   gate passing under the stage-2 binary. Stage-0 limits
+   and fail loudly by name on everything else
+   (vortex/catch/finally, extern pulses and heap values,
+   closure comparison, indexing or for-in over a
+   Map/Set, float/container/closure Map keys and Set
+   elements, tuple/positional spawn, enum discriminants,
+   by-value recursive types with the cycle named). Gate:
+   examples 01/02/03/04 and forge/enum/probe/generic/mix
+   plus container, closure (snapshot/nested/compose/
+   storage/higher-order/empty panic/fall-off/live flux/
+   structured/loop capture/named pulse/call forms/
+   untyped contexts) and `?` (basic/option/chain/
+   custom shape/evaluation order/short-circuit/loop/
+   closure carrier/heap payload/mid-expression) gate
+   programs and the golden closures/propagate programs
+   byte-identical stdout/stderr/exit against stage 0 on
+   both backends, examples 05-10 failing loudly by name
+   (05 on its extern task pulses), and a sample of the
+   same gate passing under the stage-2 binary. Golden
+   closures_big (pipeline operator), closures_tuple and
+   generic_method_closure_infer still stop in the front
+   end and closures_sized on sized types, all
+   pre-existing gaps outside these backends. Stage-0 limits
    not reproduced: a default enum is the first variant
    here (stage 0 leaves a no-initialiser local enum's tag
    undefined), heap globals default-construct (stage 0
@@ -532,13 +560,17 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    calling a user pulse leaks a C++ error in stage 0),
    field assignment through an index (`ps[0].x = v`)
    reaches the stored element as the XIL backend does
-   (stage 0 leaks a C++ rvalue-as-lvalue error), and a
+   (stage 0 leaks a C++ rvalue-as-lvalue error), a
    method/index receiver evaluates once (stage 0
-   re-evaluates it for get/index). Still to port: the XIL
-   backend's wider coverage in both backends (closures,
-   vortex/catch, `?`, extern), the Lysogen XCU format
-   and own linker (`--emit=xcu` fails loudly), AArch64,
-   and `--target=`.
+   re-evaluates it for get/index), a closure-typed
+   global with no initialiser default-constructs to the
+   empty closure (stage 0 segfaults building it), and
+   `?` in a spawn field propagates (stage 0's C++
+   emission breaks there). Still to port: the XIL
+   backend's wider coverage in both backends
+   (vortex/catch/finally, extern), the Lysogen XCU
+   format and own linker (`--emit=xcu` fails loudly),
+   AArch64, and `--target=`.
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
    The quadratics that blocked self-emission are fixed
    (trail-based inference snapshot/rollback, sparse
