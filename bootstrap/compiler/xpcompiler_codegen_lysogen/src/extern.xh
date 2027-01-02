@@ -1,0 +1,398 @@
+// xpcompiler_codegen_lysogen/extern -- declared-only
+// extern pulses: the runtime xprt_* signatures the stdlib
+// is written over, the libm pulses library/math declares,
+// and user extern "C" pulses, with the XIL backend's
+// semantics (xpcompiler_codegen_xil/src/extern.xh is the
+// reference): str crosses as a C string ptr (and copies
+// back, since it may name a runtime-owned buffer),
+// pulse() -> int crosses as the refcounted task box
+// { fn(env) -> int, env } over xprt_env_alloc (an empty
+// closure is nullptr, which the xprt task primitives
+// panic on by name), forge-by-value crosses packed into
+// System V eightbytes (INTEGER in a general register, SSE
+// in an xmm register, MEMORY -- over 16 bytes -- copied
+// onto the stack, with an sret buffer for a MEMORY
+// return), raw pointers cross as the bare address, sized
+// integers at their width, bool as the C _Bool byte, and
+// a ref/mut_ref parameter as a ptr to a marshalled
+// temporary that is copied back after the call. A reached
+// xprt_* pulse pulls xprt_args_init into the main wrapper
+// (emit.xh), and the driver links the runtime archive
+// when the object names it. A plain declared-only pulse
+// (the ai/solver surface) still fails loudly by name;
+// XP2069/XP2076/XP2077 are front-end diagnostics and fail
+// loudly here too.
+
+// The external symbol of an extern pulse: the bare name, a
+// realm qualifier (Geo::f) dropped.
+pulse lys_extern_symbol(name: str) -> str {
+    shadow cc: int = -1
+    shadow j: int = 0
+    while j + 1 < name.len() {
+        if cast(name.byte_at(j), int) == 58 && cast(name.byte_at(j + 1), int) == 58 {
+            cc = j
+        }
+        j += 1
+    }
+    if cc >= 0 { return name.slice(cc + 2, name.len()) }
+    return name
+}
+
+// The one closure shape that crosses an extern boundary,
+// as a task box.
+pulse lys_is_c_callback_type(ty: str) -> bool {
+    if !lys_is_closure_type(ty) { return false }
+    return lys_normalize_closure(ty) == "pulse() -> int"
+}
+
+// ---- forge C layout ------------------------------------------
+// Mirror of the LLVM backend's layout: natural alignment,
+// leaf fields in C order, eightbyte classes by the System
+// V merge rule (SSE only when every leaf touching the
+// eightbyte is float/f32).
+
+forge LysFfiLayout {
+    size: int = 0
+    align: int = 1
+    ok: int = 0
+}
+
+pulse lys_ffi_scalar_size(ty: str) -> int {
+    if ty == "bool" || ty == "i8" || ty == "u8" { return 1 }
+    if ty == "i16" || ty == "u16" { return 2 }
+    if ty == "i32" || ty == "u32" || ty == "char" || ty == "f32" { return 4 }
+    if ty == "int" || ty == "u64" || ty == "float" { return 8 }
+    if lys_is_ptr_ty(ty) { return 8 }
+    return 0
+}
+
+pulse lys_ffi_layout(ctx: mut_ref LysCtx, ty: str, depth: int) -> LysFfiLayout {
+    shadow result: LysFfiLayout = spawn LysFfiLayout {}
+    if depth > 16 { return result }
+    atom scalar: int = lys_ffi_scalar_size(ty)
+    if scalar > 0 {
+        result.size = scalar
+        result.align = scalar
+        result.ok = 1
+        return result
+    }
+    if !lys_is_forge(ctx, ty) { return result }
+    lys_validate_decl(ctx, ty, "")
+    if ctx.error != "" { return result }
+    atom decl: int = lys_decl_index(ctx, ty)
+    shadow offset: int = 0
+    shadow align: int = 1
+    shadow field: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = lys_forge_field_type(ctx, ty, fnode.text)
+        if field_ty == "" { return result }
+        atom sub: LysFfiLayout = lys_ffi_layout(ctx, field_ty, depth + 1)
+        if sub.ok == 0 { return result }
+        if sub.align > align { align = sub.align }
+        shadow rem: int = offset % sub.align
+        if rem != 0 { offset += sub.align - rem }
+        offset += sub.size
+        field = fnode.c
+    }
+    shadow rem2: int = offset % align
+    if rem2 != 0 { offset += align - rem2 }
+    if offset == 0 { offset = 1 }
+    result.size = offset
+    result.align = align
+    result.ok = 1
+    return result
+}
+
+pulse lys_ffi_leaves(ctx: mut_ref LysCtx, ty: str, base_offset: int, path: str, offsets: mut_ref Vec<int>, tys: mut_ref Vec<str>, paths: mut_ref Vec<str>, depth: int) -> int {
+    if depth > 16 { return 0 }
+    if lys_ffi_scalar_size(ty) > 0 {
+        offsets.push(base_offset)
+        tys.push(ty)
+        paths.push(path)
+        return 1
+    }
+    if !lys_is_forge(ctx, ty) { return 0 }
+    atom decl: int = lys_decl_index(ctx, ty)
+    shadow offset: int = base_offset
+    shadow field: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    shadow index: int = 0
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = lys_forge_field_type(ctx, ty, fnode.text)
+        atom sub: LysFfiLayout = lys_ffi_layout(ctx, field_ty, depth + 1)
+        if sub.ok == 0 { return 0 }
+        shadow rem: int = (offset - base_offset) % sub.align
+        if rem != 0 { offset += sub.align - rem }
+        shadow sub_path: str = f"{index}"
+        if path != "" { sub_path = f"{path}.{index}" }
+        if lys_ffi_leaves(ctx, field_ty, offset, sub_path, offsets, tys, paths, depth + 1) == 0 {
+            return 0
+        }
+        offset += sub.size
+        index += 1
+        field = fnode.c
+    }
+    return 1
+}
+
+pulse lys_ffi_eightbyte_class(offsets: ref Vec<int>, tys: ref Vec<str>, eightbyte: int) -> int {
+    shadow sse: int = 1
+    shadow any: int = 0
+    shadow i: int = 0
+    while i < offsets.len() {
+        atom start: int = offsets.get(i)
+        atom size: int = lys_ffi_scalar_size(tys.get(i))
+        if start < eightbyte * 8 + 8 && start + size > eightbyte * 8 {
+            any = 1
+            if tys.get(i) != "float" && tys.get(i) != "f32" { sse = 0 }
+        }
+        i += 1
+    }
+    if any == 1 && sse == 1 { return 1 }
+    return 0
+}
+
+// Canonical form of one extern parameter/return type
+// text, "" with a loud error when it has no C ABI layout.
+pulse lys_extern_canon(ctx: mut_ref LysCtx, raw: str, pulse_name: str, is_param: int) -> str {
+    atom bare: str = lys_bare_type(raw)
+    if lys_is_closure_type(bare) {
+        if is_param == 1 && lys_is_c_callback_type(bare) {
+            ctx.need_task_box = 1
+            return "pulse() -> int"
+        }
+        lys_fail(ctx, f"extern pulse {pulse_name} closure type {raw}")
+        return ""
+    }
+    shadow prefix: str = ""
+    if lys_has_prefix(lys_trim(raw), "mut_ref ") { prefix = "mut_ref " }
+    elif lys_has_prefix(lys_trim(raw), "ref ") { prefix = "ref " }
+    atom canon: str = lys_norm_ty_quiet(bare)
+    if canon != "" && canon != "void" {
+        return f"{prefix}{canon}"
+    }
+    if lys_is_forge(ctx, bare) {
+        atom layout: LysFfiLayout = lys_ffi_layout(ctx, bare, 0)
+        if ctx.error != "" { return "" }
+        if layout.ok == 1 { return f"{prefix}{bare}" }
+    }
+    lys_fail(ctx, f"extern pulse {pulse_name} type {raw}")
+    return ""
+}
+
+// ---- leaf load/store -----------------------------------------
+// A leaf path is dot-joined member indices from the outer
+// forge; member words are 8 bytes in this backend's
+// aggregate layout, whatever the leaf's C size.
+
+// Load the leaf at `path` of the forge ptr in rax into
+// rax/xmm0.
+pulse lys_ffi_load_leaf(ctx: mut_ref LysCtx, ty: str, path: str, leaf_ty: str) -> int {
+    shadow parts: Vec<str> = str_split(path, ".")
+    shadow i: int = 0
+    while i < parts.len() {
+        shadow index: int = 0
+        shadow j: int = 0
+        atom part: str = parts.get(i)
+        while j < part.len() {
+            index = index * 10 + (cast(part.byte_at(j), int) - 48)
+            j += 1
+        }
+        if i == parts.len() - 1 {
+            lys_load_member(ctx, leaf_ty, index)
+            return 0
+        }
+        lys_load_mem(ctx, LYS_RAX, LYS_RAX, index * 8)
+        i += 1
+    }
+    return 0
+}
+
+// Store the leaf value in rax/xmm0 at `path` of the forge
+// whose ptr is in frame slot `base_slot`.
+pulse lys_ffi_store_leaf(ctx: mut_ref LysCtx, ty: str, base_slot: int, path: str, leaf_ty: str) -> int {
+    if leaf_ty == "float" || leaf_ty == "f32" {
+        lys_movq_rax_xmm0(ctx)
+    }
+    lys_push_rax(ctx)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(base_slot))
+    shadow parts: Vec<str> = str_split(path, ".")
+    shadow i: int = 0
+    while i < parts.len() - 1 {
+        shadow index: int = 0
+        shadow j: int = 0
+        atom part: str = parts.get(i)
+        while j < part.len() {
+            index = index * 10 + (cast(part.byte_at(j), int) - 48)
+            j += 1
+        }
+        lys_load_mem(ctx, LYS_RAX, LYS_RAX, index * 8)
+        i += 1
+    }
+    shadow last_index: int = 0
+    shadow j: int = 0
+    atom last: str = parts.get(parts.len() - 1)
+    while j < last.len() {
+        last_index = last_index * 10 + (cast(last.byte_at(j), int) - 48)
+        j += 1
+    }
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_pop_into(ctx, LYS_RAX)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, last_index * 8)
+    return 0
+}
+
+// Store the leaf value in rax/xmm0 at its C width into
+// [base+offset] (base is a register, never rsp/r12).
+pulse lys_ffi_store_typed(ctx: mut_ref LysCtx, base: int, offset: int, leaf_ty: str) -> int {
+    atom size: int = lys_ffi_scalar_size(leaf_ty)
+    if leaf_ty == "float" {
+        lys_movsd_store_mem(ctx, base, offset)
+        return 0
+    }
+    if leaf_ty == "f32" {
+        // movss [base+offset], xmm0
+        lys_e(ctx, 243)
+        lys_e(ctx, 15)
+        lys_e(ctx, 17)
+        lys_mem_operand(ctx, 0, base, offset)
+        return 0
+    }
+    if size == 1 {
+        lys_store_mem_byte(ctx, base, offset)
+    } elif size == 2 {
+        // mov [base+offset], ax
+        lys_e(ctx, 102)
+        if base >= 8 { lys_e(ctx, 65) }
+        lys_e(ctx, 137)
+        lys_mem_operand(ctx, LYS_RAX, base, offset)
+    } elif size == 4 {
+        // mov [base+offset], eax
+        if base >= 8 { lys_e(ctx, 65) }
+        lys_e(ctx, 137)
+        lys_mem_operand(ctx, LYS_RAX, base, offset)
+    } else {
+        lys_store_mem(ctx, LYS_RAX, base, offset)
+    }
+    return 0
+}
+
+// Load a leaf at its C width from [base+offset] into
+// rax/xmm0, canonical for its type.
+pulse lys_ffi_load_typed(ctx: mut_ref LysCtx, base: int, offset: int, leaf_ty: str) -> int {
+    if leaf_ty == "float" {
+        lys_movsd_load_mem(ctx, base, offset)
+        return 0
+    }
+    if leaf_ty == "f32" {
+        // movss xmm0, [base+offset]
+        lys_e(ctx, 243)
+        lys_e(ctx, 15)
+        lys_e(ctx, 16)
+        lys_mem_operand(ctx, 0, base, offset)
+        return 0
+    }
+    lys_load_mem(ctx, LYS_RAX, base, offset)
+    lys_normalize_rax(ctx, leaf_ty)
+    return 0
+}
+
+// Marshal the forge in frame slot `base_slot` into the
+// C-layout buffer at [rbp+buffer_disp].
+pulse lys_ffi_marshal(ctx: mut_ref LysCtx, ty: str, base_slot: int, buffer_disp: int, offsets: ref Vec<int>, tys: ref Vec<str>, paths: ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < offsets.len() {
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(base_slot))
+        lys_ffi_load_leaf(ctx, ty, paths.get(i), tys.get(i))
+        // lea rcx, [rbp+buffer_disp]
+        lys_e(ctx, 72)
+        lys_e(ctx, 141)
+        lys_rbp_operand(ctx, LYS_RCX, buffer_disp)
+        lys_ffi_store_typed(ctx, LYS_RCX, offsets.get(i), tys.get(i))
+        i += 1
+    }
+    return 0
+}
+
+// Copy the C-layout buffer at [rbp+buffer_disp] back into
+// the forge in frame slot `base_slot`.
+pulse lys_ffi_unmarshal(ctx: mut_ref LysCtx, ty: str, base_slot: int, buffer_disp: int, offsets: ref Vec<int>, tys: ref Vec<str>, paths: ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < offsets.len() {
+        // lea rcx, [rbp+buffer_disp]
+        lys_e(ctx, 72)
+        lys_e(ctx, 141)
+        lys_rbp_operand(ctx, LYS_RCX, buffer_disp)
+        lys_ffi_load_typed(ctx, LYS_RCX, offsets.get(i), tys.get(i))
+        lys_ffi_store_leaf(ctx, ty, base_slot, paths.get(i), tys.get(i))
+        i += 1
+    }
+    return 0
+}
+
+// ---- task box helpers ----------------------------------------
+// __xp_lysogen_task_trampoline(env) -> int: env holds the
+// closure box ptr; call box.fn(box.env).
+// __xp_lysogen_task_box(box) -> the xprt task box
+// { trampoline, env } over xprt_env_alloc, or nullptr for
+// an empty closure (fn null), which the xprt task
+// primitives panic on by name.
+pulse lys_emit_task_box_helpers(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_task_trampoline)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_sub_rsp(ctx, 8)
+    lys_load_mem(ctx, LYS_RBX, LYS_RDI, 0)
+    lys_load_mem(ctx, LYS_RAX, LYS_RBX, 0)
+    lys_load_mem(ctx, LYS_RDI, LYS_RBX, 8)
+    // call rax
+    lys_e(ctx, 255)
+    lys_modrm(ctx, 3, 2, LYS_RAX)
+    lys_add_rsp(ctx, 8)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_task_trampoline)
+    lys_begin_fn(ctx, ctx.fn_task_box)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_push_reg(ctx, 13)
+    lys_sub_rsp(ctx, 8)
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    // cmp qword [rbx], 0; je null
+    lys_e(ctx, 72)
+    lys_e(ctx, 131)
+    lys_mem_operand(ctx, 7, LYS_RBX, 0)
+    lys_e(ctx, 0)
+    atom null_label: int = lys_new_label(ctx)
+    atom done_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, null_label)
+    lys_mov_imm32(ctx, LYS_RDI, 8)
+    lys_call_extern(ctx, "xprt_env_alloc")
+    lys_mov_rr(ctx, 12, LYS_RAX)
+    lys_store_mem(ctx, LYS_RBX, 12, 0)
+    lys_mov_imm32(ctx, LYS_RDI, 16)
+    lys_call_extern(ctx, "xprt_env_alloc")
+    lys_mov_rr(ctx, 13, LYS_RAX)
+    lys_lea_fn(ctx, ctx.fn_task_trampoline)
+    lys_store_mem(ctx, LYS_RAX, 13, 0)
+    lys_store_mem(ctx, 12, 13, 8)
+    lys_mov_rr(ctx, LYS_RAX, 13)
+    lys_jmp(ctx, done_label)
+    lys_bind_label(ctx, null_label)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_bind_label(ctx, done_label)
+    lys_add_rsp(ctx, 8)
+    lys_pop_reg(ctx, 13)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_task_box)
+    return 0
+}
