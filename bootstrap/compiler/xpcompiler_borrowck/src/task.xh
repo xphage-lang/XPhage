@@ -1,0 +1,778 @@
+// xpcompiler_borrowck/task -- Echo/task Send and Sync
+// checking (XP3015/XP3016/XP3019), the stage-0 capsule
+// family. A child task may not touch mutable module state
+// (XP3015), may not capture a borrow, a raw pointer or a
+// value that is not Send (XP3016), and may not share a
+// value that is not Sync -- a closure, a closure-typed
+// field, a captured aggregate mutated through a shared
+// closure, a shared work function -- with the parent or
+// sibling tasks (XP3019). Extern contracts are also
+// honoured inside a child: a `thread(main|unsafe)` extern
+// called from a child is XP3017, and a risky extern with
+// no contract called from a child is XP3018.
+//
+// Send/Sync is structural, as in stage 0: scalars and
+// `str` are both, a raw pointer is neither, `ref T` is
+// both exactly when T is Sync, `mut_ref T` is Send when T
+// is Send and never Sync, a closure value is Send but
+// not Sync, flux state is neither, and forge/enum/tuple
+// values are the conjunction of their fields. The check
+// follows named pulses and impl methods called from a
+// child (visited once each) so a helper cannot smuggle
+// module state or a main-thread extern into the child.
+
+forge TaskCtx {
+    global_names: Vec<str> = spawn Vec<str> {}
+    global_types: Vec<str> = spawn Vec<str> {}
+    global_mutable: Vec<bool> = spawn Vec<bool> {}
+    forge_names: Vec<str> = spawn Vec<str> {}
+    forge_fields: Vec<str> = spawn Vec<str> {}
+    forge_field_names: Vec<str> = spawn Vec<str> {}
+    emitted: Vec<str> = spawn Vec<str> {}
+    forge_generics: Vec<str> = spawn Vec<str> {}
+    bind_names: Vec<str> = spawn Vec<str> {}
+    bind_types: Vec<str> = spawn Vec<str> {}
+    bind_quals: Vec<str> = spawn Vec<str> {}
+    bind_lambda: Vec<int> = spawn Vec<int> {}
+    pulse_names: Vec<str> = spawn Vec<str> {}
+    pulse_nodes: Vec<int> = spawn Vec<int> {}
+    method_names: Vec<str> = spawn Vec<str> {}
+    method_nodes: Vec<int> = spawn Vec<int> {}
+    visited: Vec<str> = spawn Vec<str> {}
+    in_child: int = 0
+    shared: bool = false
+}
+
+pulse task_trim(s: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < s.len() {
+        atom ch: str = str_slice(s, i, i + 1)
+        if ch != " " { out = f"{out}{ch}" }
+        i += 1
+    }
+    return out
+}
+
+pulse task_index_of(s: str, ch: str) -> int {
+    shadow i: int = 0
+    while i < s.len() {
+        if str_slice(s, i, i + 1) == ch { return i }
+        i += 1
+    }
+    return -1
+}
+
+pulse task_inner_type(ty: str) -> str {
+    atom open: int = task_index_of(ty, "<")
+    if open < 0 { return "" }
+    shadow depth: int = 0
+    shadow i: int = open
+    while i < ty.len() {
+        atom ch: str = str_slice(ty, i, i + 1)
+        if ch == "<" { depth += 1 }
+        if ch == ">" {
+            depth -= 1
+            if depth == 0 { return str_slice(ty, open + 1, i) }
+        }
+        i += 1
+    }
+    return ""
+}
+
+pulse task_base_type(ty: str) -> str {
+    atom open: int = task_index_of(ty, "<")
+    if open < 0 { return ty }
+    return str_slice(ty, 0, open)
+}
+
+pulse task_split_top(s: str) -> Vec<str> {
+    shadow parts: Vec<str> = spawn Vec<str> {}
+    shadow depth: int = 0
+    shadow start: int = 0
+    shadow i: int = 0
+    while i < s.len() {
+        atom ch: str = str_slice(s, i, i + 1)
+        if ch == "<" || ch == "(" { depth += 1 }
+        if ch == ">" || ch == ")" { depth -= 1 }
+        if ch == "," && depth == 0 {
+            parts.push(str_slice(s, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < s.len() { parts.push(str_slice(s, start, s.len())) }
+    return parts
+}
+
+pulse task_send_sync(ctx: ref TaskCtx, ty_in: str, depth: int) -> str {
+    atom ty: str = task_trim(ty_in)
+    if ty == "" || depth > 8 { return "both" }
+    if str_starts_with(ty, "*") { return "neither" }
+    if str_starts_with(ty, "ref") {
+        atom inner: str = task_send_sync(ctx, str_slice(ty, 3, ty.len()), depth + 1)
+        if inner == "both" || inner == "sync" { return "both" }
+        return "neither"
+    }
+    if str_starts_with(ty, "mut_ref") {
+        atom inner: str = task_send_sync(ctx, str_slice(ty, 7, ty.len()), depth + 1)
+        if inner == "both" || inner == "send" { return "send" }
+        return "neither"
+    }
+    if str_starts_with(ty, "pulse(") { return "send" }
+    if str_starts_with(ty, "(") {
+        atom inner: str = str_slice(ty, 1, ty.len() - 1)
+        atom parts: Vec<str> = task_split_top(inner)
+        shadow result: str = "both"
+        shadow i: int = 0
+        while i < parts.len() {
+            atom part: str = task_send_sync(ctx, parts.get(i), depth + 1)
+            if part == "neither" { return "neither" }
+            if part == "send" { result = "send" }
+            i += 1
+        }
+        return result
+    }
+    atom base: str = task_base_type(ty)
+    if base == "Vec" || base == "Map" || base == "Set" || base == "Option" || base == "Result" || base == "Echo" {
+        atom inner: str = task_inner_type(ty)
+        atom parts: Vec<str> = task_split_top(inner)
+        shadow result: str = "both"
+        shadow i: int = 0
+        while i < parts.len() {
+            atom part: str = task_send_sync(ctx, parts.get(i), depth + 1)
+            if part == "neither" { return "neither" }
+            if part == "send" { result = "send" }
+            i += 1
+        }
+        return result
+    }
+    shadow fi: int = 0
+    while fi < ctx.forge_names.len() {
+        if ctx.forge_names.get(fi) == base {
+            atom fields: Vec<str> = task_split_top(ctx.forge_fields.get(fi))
+            atom generics: Vec<str> = task_split_top(ctx.forge_generics.get(fi))
+            atom args: Vec<str> = task_split_top(task_inner_type(ty))
+            shadow result: str = "both"
+            shadow i: int = 0
+            while i < fields.len() {
+                shadow field_ty: str = fields.get(i)
+                shadow gi: int = 0
+                while gi < generics.len() && gi < args.len() {
+                    if task_trim(field_ty) == task_trim(generics.get(gi)) {
+                        field_ty = args.get(gi)
+                    }
+                    gi += 1
+                }
+                atom part: str = task_send_sync(ctx, field_ty, depth + 1)
+                if part == "neither" { return "neither" }
+                if part == "send" { result = "send" }
+                i += 1
+            }
+            return result
+        }
+        fi += 1
+    }
+    return "both"
+}
+
+pulse task_lookup_binding(ctx: ref TaskCtx, name: str) -> int {
+    shadow i: int = ctx.bind_names.len() - 1
+    while i >= 0 {
+        if ctx.bind_names.get(i) == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+pulse task_lookup_global(ctx: ref TaskCtx, name: str) -> int {
+    shadow i: int = 0
+    while i < ctx.global_names.len() {
+        if ctx.global_names.get(i) == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+pulse task_push_binding(ctx: mut_ref TaskCtx, name: str, ty: str, qual: str, lambda_node: int) -> int {
+    ctx.bind_names.push(name)
+    ctx.bind_types.push(ty)
+    ctx.bind_quals.push(qual)
+    ctx.bind_lambda.push(lambda_node)
+    return ctx.bind_names.len() - 1
+}
+
+pulse task_pop_bindings(ctx: mut_ref TaskCtx, mark: int) -> int {
+    while ctx.bind_names.len() > mark {
+        ctx.bind_names.pop()
+        ctx.bind_types.pop()
+        ctx.bind_quals.pop()
+        ctx.bind_lambda.pop()
+    }
+    return mark
+}
+
+pulse task_infer_type(ctx: ref TaskCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_SPAWN { return node.text }
+    if node.kind == ND_CLOSURE { return f"pulse() -> {node.aux}" }
+    if node.kind == ND_IDENT {
+        atom bi: int = task_lookup_binding(ctx, node.text)
+        if bi >= 0 { return ctx.bind_types.get(bi) }
+        atom gi: int = task_lookup_global(ctx, node.text)
+        if gi >= 0 { return ctx.global_types.get(gi) }
+        return ""
+    }
+    if node.kind == ND_UNARY && node.text == "&" {
+        return "*mut int"
+    }
+    if node.kind == ND_CALL {
+        atom callee = nodes.get(node.a)
+        if callee.kind == ND_IDENT {
+            shadow i: int = 0
+            while i < ctx.pulse_names.len() {
+                if ctx.pulse_names.get(i) == callee.text {
+                    return nodes.get(ctx.pulse_nodes.get(i)).aux
+                }
+                i += 1
+            }
+        }
+    }
+    return ""
+}
+
+pulse task_judge_ident(ctx: mut_ref TaskCtx, nodes: ref Vec<Node>, idx: int, mutating: bool, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    atom dedup_key: str = f"{node.text}@{node.lo}:{mutating}"
+    shadow di: int = 0
+    while di < ctx.emitted.len() {
+        if ctx.emitted.get(di) == dedup_key { return 0 }
+        di += 1
+    }
+    ctx.emitted.push(dedup_key)
+    atom name: str = node.text
+    atom bi: int = task_lookup_binding(ctx, name)
+    if bi < 0 {
+        atom gi: int = task_lookup_global(ctx, name)
+        if gi >= 0 {
+            if ctx.global_mutable.get(gi) {
+                if ctx.shared {
+                    diag_emit(diags, "XP3015", f"shared task work touches mutable module state `{name}`: concurrent tasks would race on it", node.lo, node.hi)
+                } else {
+                    diag_emit(diags, "XP3015", f"task child touches mutable module state `{name}`: module state is not shared with child tasks", node.lo, node.hi)
+                }
+            } else {
+                atom summary: str = task_send_sync(ctx, ctx.global_types.get(gi), 0)
+                if summary == "neither" || summary == "send" {
+                    diag_emit(diags, "XP3019", f"task child reads module state `{name}` of type `{ctx.global_types.get(gi)}`, which is not Sync", node.lo, node.hi)
+                }
+            }
+        }
+        return 1
+    }
+    atom ty: str = ctx.bind_types.get(bi)
+    atom qual: str = ctx.bind_quals.get(bi)
+    if qual == "ref" || qual == "mut_ref" {
+        diag_emit(diags, "XP3016", f"task child captures borrow `{name}`: a borrow cannot cross into a child task", node.lo, node.hi)
+        return 1
+    }
+    if str_starts_with(task_trim(ty), "*") {
+        diag_emit(diags, "XP3016", f"task child captures raw pointer `{name}`: raw pointers are not Send", node.lo, node.hi)
+        return 1
+    }
+    atom summary: str = task_send_sync(ctx, ty, 0)
+    if summary == "neither" {
+        diag_emit(diags, "XP3016", f"task child captures `{name}` of type `{ty}`, which is not Send", node.lo, node.hi)
+        return 1
+    }
+    if summary == "send" {
+        if ctx.shared {
+            diag_emit(diags, "XP3019", f"task child shares `{name}` of type `{ty}`, which is not Sync", node.lo, node.hi)
+        }
+        return 1
+    }
+    if ctx.shared && mutating {
+        diag_emit(diags, "XP3019", f"shared task work mutates captured `{name}`: concurrent tasks would race on it", node.lo, node.hi)
+    }
+    return 1
+}
+
+pulse task_spawn_arg(callee: str) -> int {
+    if callee == "task_spawn" || callee == "echo_spawn" || callee == "echo_spawn_cancellable" { return 0 }
+    if callee == "echo_str_spawn" || callee == "echo_str_spawn_cancellable" { return 0 }
+    if callee == "echo_float_spawn" || callee == "echo_float_spawn_cancellable" { return 0 }
+    if callee == "echo_bool_spawn" || callee == "echo_bool_spawn_cancellable" { return 0 }
+    if callee == "echo_agg_spawn" || callee == "echo_agg_spawn_cancellable" { return 0 }
+    if callee == "echo_scope_spawn" { return 1 }
+    if callee == "task_map_int" { return 1 }
+    if callee == "http_server_serve_concurrent" { return 1 }
+    return -1
+}
+
+pulse task_arg_at(nodes: ref Vec<Node>, call: int, nth: int) -> int {
+    shadow arg: int = nodes.get(call).b
+    shadow i: int = 0
+    while arg >= 0 && i < nth {
+        arg = nodes.get(arg).c
+        i += 1
+    }
+    return arg
+}
+
+pulse task_walk_child(ctx: mut_ref TaskCtx, nodes: ref Vec<Node>, work: int, shared: bool, diags: mut_ref Vec<Diag>) -> int {
+    shadow body: int = -1
+    shadow params_from: int = -1
+    if work >= 0 && nodes.get(work).kind == ND_CLOSURE {
+        body = nodes.get(work).b
+        params_from = work
+    } else { if work >= 0 && nodes.get(work).kind == ND_IDENT {
+        atom name: str = nodes.get(work).text
+        atom bi: int = task_lookup_binding(ctx, name)
+        if bi >= 0 && ctx.bind_lambda.get(bi) >= 0 {
+            atom lambda_node: int = ctx.bind_lambda.get(bi)
+            body = nodes.get(lambda_node).b
+            params_from = lambda_node
+        } else {
+            shadow i: int = 0
+            while i < ctx.pulse_names.len() {
+                if ctx.pulse_names.get(i) == name {
+                    body = nodes.get(ctx.pulse_nodes.get(i)).b
+                    params_from = ctx.pulse_nodes.get(i)
+                }
+                i += 1
+            }
+        }
+    } }
+    if body < 0 { return 0 }
+    shadow saved_shared: bool = ctx.shared
+    if shared { ctx.shared = true }
+    ctx.in_child += 1
+    shadow mark: int = ctx.bind_names.len()
+    if params_from >= 0 {
+        shadow param: int = nodes.get(params_from).a
+        while param >= 0 {
+            atom pnode = nodes.get(param)
+            task_push_binding(ctx, pnode.text, pnode.aux, own_qualifier(pnode.aux), -1)
+            param = pnode.c
+        }
+    }
+    if nodes.get(body).kind == ND_BLOCK {
+        task_walk_stmt(ctx, nodes, nodes.get(body).a, diags)
+    } else {
+        task_walk_expr(ctx, nodes, body, diags)
+    }
+    task_pop_bindings(ctx, mark)
+    ctx.in_child -= 1
+    ctx.shared = saved_shared
+    return 1
+}
+
+pulse task_follow_pulse(ctx: mut_ref TaskCtx, nodes: ref Vec<Node>, pulse_node: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(pulse_node)
+    shadow i: int = 0
+    while i < ctx.visited.len() {
+        if ctx.visited.get(i) == node.text { return 0 }
+        i += 1
+    }
+    ctx.visited.push(node.text)
+    shadow mark: int = ctx.bind_names.len()
+    shadow param: int = node.a
+    while param >= 0 {
+        atom pnode = nodes.get(param)
+        task_push_binding(ctx, pnode.text, pnode.aux, own_qualifier(pnode.aux), -1)
+        param = pnode.c
+    }
+    if node.b >= 0 {
+        task_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags)
+    }
+    task_pop_bindings(ctx, mark)
+    return 1
+}
+
+pulse task_walk_call(ctx: mut_ref TaskCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    shadow callee_name: str = ""
+    if callee.kind == ND_IDENT || callee.kind == ND_FIELD {
+        callee_name = callee.text
+    }
+    atom spawn_arg: int = task_spawn_arg(callee_name)
+    if spawn_arg >= 0 {
+        shadow arg: int = node.b
+        shadow nth: int = 0
+        while arg >= 0 {
+            if nth == spawn_arg {
+                atom shared: bool = callee_name == "task_map_int" || callee_name == "http_server_serve_concurrent"
+                task_walk_child(ctx, nodes, arg, shared, diags)
+            } else {
+                task_walk_expr(ctx, nodes, arg, diags)
+            }
+            arg = nodes.get(arg).c
+            nth += 1
+        }
+        return 1
+    }
+    if callee.kind == ND_FIELD {
+        atom receiver: str = own_place_of(nodes, callee.a)
+        if ctx.in_child > 0 && receiver != "" {
+            atom root: str = own_place_root(receiver)
+            atom rbi: int = task_lookup_binding(ctx, root)
+            if rbi >= 0 {
+                atom rbase: str = task_base_type(task_trim(ctx.bind_types.get(rbi)))
+                shadow ffi2: int = 0
+                while ffi2 < ctx.forge_names.len() {
+                    if ctx.forge_names.get(ffi2) == rbase {
+                        atom fnames: Vec<str> = task_split_top(ctx.forge_field_names.get(ffi2))
+                        atom ftypes: Vec<str> = task_split_top(ctx.forge_fields.get(ffi2))
+                        shadow fni: int = 0
+                        while fni < fnames.len() && fni < ftypes.len() {
+                            if fnames.get(fni) == callee_name {
+                                atom fsummary: str = task_send_sync(ctx, ftypes.get(fni), 0)
+                                if fsummary == "send" {
+                                    diag_emit(diags, "XP3019", f"task child shares closure field `{receiver}.{callee_name}`, which is not Sync", node.lo, node.hi)
+                                }
+                            }
+                            fni += 1
+                        }
+                    }
+                    ffi2 += 1
+                }
+            }
+            if own_is_mutating_method(callee_name) {
+                task_judge_ident(ctx, nodes, callee.a, true, diags)
+            } else {
+                task_walk_expr(ctx, nodes, callee.a, diags)
+            }
+            shadow mi: int = 0
+            while mi < ctx.method_names.len() {
+                if ctx.method_names.get(mi) == callee_name {
+                    task_follow_pulse(ctx, nodes, ctx.method_nodes.get(mi), diags)
+                }
+                mi += 1
+            }
+        } else {
+            task_walk_expr(ctx, nodes, callee.a, diags)
+        }
+    } else { if callee.kind == ND_IDENT {
+        if ctx.in_child > 0 {
+            shadow pi: int = 0
+            while pi < ctx.pulse_names.len() {
+                if ctx.pulse_names.get(pi) == callee_name {
+                    atom pnode = nodes.get(ctx.pulse_nodes.get(pi))
+                    if ast_is_extern_pulse(pnode) {
+                        atom thread: str = bc_ffi_contract_thread(pnode.contract)
+                        if thread == "main" || thread == "unsafe" {
+                            diag_emit(diags, "XP3017", f"extern `{callee_name}` is contracted `thread({thread})` but is called from a child task", node.lo, node.hi)
+                        } else { if thread == "" && bc_ffi_risky(nodes, ctx.pulse_nodes.get(pi)) && pnode.value < 2 {
+                            diag_emit_warn(diags, "XP3018", f"risky extern `{callee_name}` has no contract and is called from a child task", node.lo, node.hi)
+                        } }
+                    } else {
+                        if pnode.value < 2 {
+                            task_follow_pulse(ctx, nodes, ctx.pulse_nodes.get(pi), diags)
+                        }
+                    }
+                }
+                pi += 1
+            }
+            atom bi: int = task_lookup_binding(ctx, callee_name)
+            if bi >= 0 && ctx.bind_lambda.get(bi) >= 0 {
+                task_judge_ident(ctx, nodes, node.a, false, diags)
+                atom lambda_node: int = ctx.bind_lambda.get(bi)
+                shadow saved_shared: bool = ctx.shared
+                ctx.shared = true
+                shadow mark: int = ctx.bind_names.len()
+                shadow param: int = nodes.get(lambda_node).a
+                while param >= 0 {
+                    atom pnode = nodes.get(param)
+                    task_push_binding(ctx, pnode.text, pnode.aux, own_qualifier(pnode.aux), -1)
+                    param = pnode.c
+                }
+                atom body: int = nodes.get(lambda_node).b
+                if body >= 0 && nodes.get(body).kind == ND_BLOCK {
+                    task_walk_stmt(ctx, nodes, nodes.get(body).a, diags)
+                } else { if body >= 0 {
+                    task_walk_expr(ctx, nodes, body, diags)
+                } }
+                task_pop_bindings(ctx, mark)
+                ctx.shared = saved_shared
+            }
+        }
+    } else {
+        task_walk_expr(ctx, nodes, node.a, diags)
+    } }
+    shadow arg: int = node.b
+    while arg >= 0 {
+        task_walk_expr(ctx, nodes, arg, diags)
+        arg = nodes.get(arg).c
+    }
+    return 1
+}
+
+pulse task_walk_expr(ctx: mut_ref TaskCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        if ctx.in_child > 0 {
+            task_judge_ident(ctx, nodes, idx, false, diags)
+        }
+        return 1
+    }
+    if node.kind == ND_FIELD || node.kind == ND_INDEX {
+        atom place: str = own_place_of(nodes, idx)
+        if place != "" && ctx.in_child > 0 {
+            atom root: str = own_place_root(place)
+            atom bi: int = task_lookup_binding(ctx, root)
+            if bi >= 0 {
+                atom summary: str = task_send_sync(ctx, ctx.bind_types.get(bi), 0)
+                if summary == "send" {
+                    diag_emit(diags, "XP3019", f"task child shares `{place}` of type `{ctx.bind_types.get(bi)}`, which is not Sync", node.lo, node.hi)
+                    return 1
+                }
+            }
+            shadow fake: int = idx
+            task_judge_ident(ctx, nodes, fake, false, diags)
+        } else {
+            task_walk_expr(ctx, nodes, node.a, diags)
+        }
+        if node.kind == ND_INDEX {
+            task_walk_expr(ctx, nodes, node.b, diags)
+        }
+        return 1
+    }
+    if node.kind == ND_CALL { return task_walk_call(ctx, nodes, idx, diags) }
+    if node.kind == ND_CLOSURE {
+        if ctx.in_child == 0 {
+            shadow mark: int = ctx.bind_names.len()
+            shadow param: int = node.a
+            while param >= 0 {
+                atom pnode = nodes.get(param)
+                task_push_binding(ctx, pnode.text, pnode.aux, own_qualifier(pnode.aux), -1)
+                param = pnode.c
+            }
+            if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+                task_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags)
+            } else { if node.b >= 0 {
+                task_walk_expr(ctx, nodes, node.b, diags)
+            } }
+            task_pop_bindings(ctx, mark)
+        }
+        return 1
+    }
+    if node.kind == ND_SPAWN {
+        shadow elem: int = node.a
+        while elem >= 0 {
+            atom enode = nodes.get(elem)
+            if enode.kind == ND_FIELD_DECL {
+                task_walk_expr(ctx, nodes, enode.a, diags)
+            } else {
+                task_walk_expr(ctx, nodes, elem, diags)
+            }
+            elem = enode.c
+        }
+        return 1
+    }
+    if node.kind == ND_BINARY {
+        task_walk_expr(ctx, nodes, node.a, diags)
+        task_walk_expr(ctx, nodes, node.b, diags)
+        return 1
+    }
+    if node.kind == ND_UNARY {
+        task_walk_expr(ctx, nodes, node.a, diags)
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        task_walk_expr(ctx, nodes, node.a, diags)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom anode = nodes.get(arm)
+            if anode.a >= 0 {
+                if nodes.get(anode.a).kind == ND_BLOCK {
+                    task_walk_stmt(ctx, nodes, nodes.get(anode.a).a, diags)
+                } else {
+                    task_walk_stmt(ctx, nodes, anode.a, diags)
+                }
+            }
+            arm = anode.c
+        }
+        return 1
+    }
+    return 0
+}
+
+pulse task_walk_stmt(ctx: mut_ref TaskCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK {
+        task_walk_stmt(ctx, nodes, node.a, diags)
+        task_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        shadow lambda_node: int = -1
+        if node.a >= 0 && nodes.get(node.a).kind == ND_CLOSURE {
+            lambda_node = node.a
+        }
+        shadow ty: str = node.aux
+        if ty == "" && node.a >= 0 {
+            ty = task_infer_type(ctx, nodes, node.a)
+        }
+        task_push_binding(ctx, node.text, ty, own_qualifier(node.aux), lambda_node)
+        if node.a >= 0 { task_walk_expr(ctx, nodes, node.a, diags) }
+        task_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_ASSIGN {
+        atom place: str = own_place_of(nodes, node.a)
+        if ctx.in_child > 0 && place != "" {
+            atom root: str = own_place_root(place)
+            atom bi: int = task_lookup_binding(ctx, root)
+            if bi < 0 {
+                task_judge_ident(ctx, nodes, node.a, true, diags)
+            } else { if ctx.shared {
+                task_judge_ident(ctx, nodes, node.a, true, diags)
+            } }
+        }
+        if node.b >= 0 { task_walk_expr(ctx, nodes, node.b, diags) }
+        task_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_IF || node.kind == ND_WHILE {
+        if node.a >= 0 { task_walk_expr(ctx, nodes, node.a, diags) }
+        if node.b >= 0 { task_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags) }
+        if node.kind == ND_IF && node.aux == "else" && node.b >= 0 {
+            atom else_block: int = nodes.get(node.b).c
+            if else_block >= 0 { task_walk_stmt(ctx, nodes, nodes.get(else_block).a, diags) }
+        }
+        task_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_FOR {
+        if node.a >= 0 { task_walk_expr(ctx, nodes, node.a, diags) }
+        task_push_binding(ctx, node.text, "", "value", -1)
+        if node.b >= 0 { task_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags) }
+        task_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_VORTEX {
+        if node.a >= 0 { task_walk_stmt(ctx, nodes, nodes.get(node.a).a, diags) }
+        shadow part: int = node.b
+        while part >= 0 {
+            atom pnode = nodes.get(part)
+            if pnode.a >= 0 { task_walk_stmt(ctx, nodes, nodes.get(pnode.a).a, diags) }
+            part = pnode.c
+        }
+        task_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_RETURN || node.kind == ND_EXPR_STMT {
+        if node.a >= 0 { task_walk_expr(ctx, nodes, node.a, diags) }
+        task_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        task_walk_expr(ctx, nodes, idx, diags)
+        task_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_PULSE {
+        task_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    task_walk_stmt(ctx, nodes, node.a, diags)
+    task_walk_stmt(ctx, nodes, node.b, diags)
+    task_walk_stmt(ctx, nodes, node.c, diags)
+    return 1
+}
+
+pulse borrowck_task_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    if module < 0 { return 0 }
+    shadow ctx: TaskCtx = spawn TaskCtx {}
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            ctx.global_names.push(node.text)
+            shadow ty: str = node.aux
+            if ty == "" && node.a >= 0 {
+                ty = task_infer_type(ctx, nodes, node.a)
+            }
+            ctx.global_types.push(ty)
+            ctx.global_mutable.push(node.kind == ND_SHADOW)
+        }
+        if node.kind == ND_FORGE || node.kind == ND_ENUM {
+            ctx.forge_names.push(node.text)
+            ctx.forge_generics.push(node.aux)
+            shadow fields: str = ""
+            shadow field_names: str = ""
+            shadow field: int = node.a
+            while field >= 0 {
+                atom fnode = nodes.get(field)
+                shadow fty: str = fnode.aux
+                if fnode.kind == ND_VARIANT {
+                    shadow payload: int = fnode.a
+                    while payload >= 0 {
+                        if fty == "" { fty = nodes.get(payload).aux } else { fty = f"{fty},{nodes.get(payload).aux}" }
+                        payload = nodes.get(payload).c
+                    }
+                }
+                if fty != "" {
+                    if fields == "" { fields = fty } else { fields = f"{fields},{fty}" }
+                    if field_names == "" { field_names = fnode.text } else { field_names = f"{field_names},{fnode.text}" }
+                }
+                field = fnode.c
+            }
+            ctx.forge_fields.push(fields)
+            ctx.forge_field_names.push(field_names)
+        }
+        if node.kind == ND_PULSE {
+            ctx.pulse_names.push(node.text)
+            ctx.pulse_nodes.push(item)
+        }
+        if node.kind == ND_IMPL || node.kind == ND_NEXUS {
+            shadow method: int = node.a
+            while method >= 0 {
+                ctx.method_names.push(nodes.get(method).text)
+                ctx.method_nodes.push(method)
+                method = nodes.get(method).c
+            }
+        }
+        item = node.c
+    }
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && node.b >= 0 && node.value < 2 {
+            ctx.visited = spawn Vec<str> {}
+            shadow mark: int = ctx.bind_names.len()
+            shadow param: int = node.a
+            while param >= 0 {
+                atom pnode = nodes.get(param)
+                task_push_binding(ctx, pnode.text, pnode.aux, own_qualifier(pnode.aux), -1)
+                param = pnode.c
+            }
+            task_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags)
+            task_pop_bindings(ctx, mark)
+        }
+        if node.kind == ND_IMPL || node.kind == ND_NEXUS {
+            shadow method: int = node.a
+            while method >= 0 {
+                if nodes.get(method).b >= 0 {
+                    ctx.visited = spawn Vec<str> {}
+                    shadow mark: int = ctx.bind_names.len()
+                    shadow param: int = nodes.get(method).a
+                    while param >= 0 {
+                        atom pnode = nodes.get(param)
+                        task_push_binding(ctx, pnode.text, pnode.aux, own_qualifier(pnode.aux), -1)
+                        param = pnode.c
+                    }
+                    task_walk_stmt(ctx, nodes, nodes.get(nodes.get(method).b).a, diags)
+                    task_pop_bindings(ctx, mark)
+                }
+                method = nodes.get(method).c
+            }
+        }
+        item = node.c
+    }
+    return 1
+}
