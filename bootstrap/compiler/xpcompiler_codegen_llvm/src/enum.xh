@@ -126,14 +126,20 @@ pulse llvm_payload_encode(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, v
     }
     atom coerced: LlvmVal = llvm_coerce(ctx, value, ty)
     if ctx.error != "" { return "0" }
-    if ty == "int" { return coerced.reg }
+    if ty == "int" || ty == "u64" { return coerced.reg }
     atom reg: str = llvm_new_tmp(ctx)
     if ty == "float" {
         llvm_insn(ctx, f"{reg} = bitcast double {coerced.reg} to i64")
-    } elif ty == "bool" {
-        llvm_insn(ctx, f"{reg} = zext i1 {coerced.reg} to i64")
-    } elif ty == "char" {
-        llvm_insn(ctx, f"{reg} = zext i32 {coerced.reg} to i64")
+    } elif ty == "f32" {
+        atom bits: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{bits} = bitcast float {coerced.reg} to i32")
+        llvm_insn(ctx, f"{reg} = zext i32 {bits} to i64")
+    } elif llvm_is_int_like(ty) {
+        if llvm_is_unsigned(ty) {
+            llvm_insn(ctx, f"{reg} = zext {llvm_ir_type(ty)} {coerced.reg} to i64")
+        } else {
+            llvm_insn(ctx, f"{reg} = sext {llvm_ir_type(ty)} {coerced.reg} to i64")
+        }
     } else {
         llvm_insn(ctx, f"{reg} = ptrtoint ptr {coerced.reg} to i64")
     }
@@ -144,19 +150,21 @@ pulse llvm_payload_encode(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, v
 // The aggregate ptr it names is the enum's own payload;
 // binding/store paths deep-copy it from there.
 pulse llvm_payload_decode(ctx: mut_ref LlvmCtx, ty: str, word: str) -> LlvmVal {
-    if ty == "int" { return llvm_val("int", word) }
+    if ty == "int" || ty == "u64" { return llvm_val(ty, word) }
     atom reg: str = llvm_new_tmp(ctx)
     if ty == "float" {
         llvm_insn(ctx, f"{reg} = bitcast i64 {word} to double")
         return llvm_val("float", reg)
     }
-    if ty == "bool" {
-        llvm_insn(ctx, f"{reg} = trunc i64 {word} to i1")
-        return llvm_val("bool", reg)
+    if ty == "f32" {
+        atom bits: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{bits} = trunc i64 {word} to i32")
+        llvm_insn(ctx, f"{reg} = bitcast i32 {bits} to float")
+        return llvm_val("f32", reg)
     }
-    if ty == "char" {
-        llvm_insn(ctx, f"{reg} = trunc i64 {word} to i32")
-        return llvm_val("char", reg)
+    if llvm_is_int_like(ty) {
+        llvm_insn(ctx, f"{reg} = trunc i64 {word} to {llvm_ir_type(ty)}")
+        return llvm_val(ty, reg)
     }
     llvm_insn(ctx, f"{reg} = inttoptr i64 {word} to ptr")
     return llvm_val(ty, reg)
