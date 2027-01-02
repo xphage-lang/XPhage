@@ -93,10 +93,10 @@ pulse tc_check_extern_decl(ctx: ref TypeCtx, nodes: ref Vec<Node>, item: int, di
             atom bare: str = tc_extern_bare(p.aux)
             if tc_contains_fn_type(bare) {
                 if !tc_is_c_callback_type(bare) {
-                    diag_emit(diags, "XP2076", f"extern pulse `{node.text}` takes a closure parameter of type `{p.aux}`: only `pulse() -> int` crosses an extern boundary", p.lo, p.hi)
+                    diag_emit_col(diags, "XP2076", f"extern pulse `{node.text}` takes a closure parameter of type `{p.aux}`: only `pulse() -> int` crosses an extern boundary", p.lo, p.hi, p.text.len(), "wrap the work in a `pulse() -> int` closure that captures what it needs (the task module's shape), or pass plain data across and call back in XPhage", 0)
                 }
             } else { if !tc_ffi_ok(ctx, nodes, p.aux, true, 0) {
-                diag_emit(diags, "XP2077", f"extern pulse `{node.text}` has a parameter of type `{p.aux}`, which has no C ABI layout", node.lo, node.hi)
+                diag_emit_col(diags, "XP2077", f"extern pulse `{node.text}` has a parameter of type `{p.aux}`, which has no C ABI layout", node.lo, node.hi, node.text.len(), "struct-by-value FFI needs a forge whose fields are recursively sized integers, int/float/f32, bool, char, raw pointers or nested forges; pass str/Vec/Map/Set/enum values as handles, indices or encoded str instead", 0)
             } }
         }
         param = p.c
@@ -104,9 +104,9 @@ pulse tc_check_extern_decl(ctx: ref TypeCtx, nodes: ref Vec<Node>, item: int, di
     if node.aux != "" {
         atom bare: str = tc_extern_bare(node.aux)
         if tc_contains_fn_type(bare) {
-            diag_emit(diags, "XP2076", f"extern pulse `{node.text}` returns a closure: closures have no C ABI return", node.lo, node.hi)
+            diag_emit_col(diags, "XP2076", f"extern pulse `{node.text}` returns a closure: closures have no C ABI return", node.lo, node.hi, node.text.len(), "return plain data, or have the C side call a `pulse() -> int` callback parameter instead", 0)
         } else { if !tc_ffi_ok(ctx, nodes, node.aux, true, 0) {
-            diag_emit(diags, "XP2077", f"extern pulse `{node.text}` has a return type of type `{node.aux}`, which has no C ABI layout", node.lo, node.hi)
+            diag_emit_col(diags, "XP2077", f"extern pulse `{node.text}` has a return type of type `{node.aux}`, which has no C ABI layout", node.lo, node.hi, node.text.len(), "struct-by-value FFI needs a forge whose fields are recursively sized integers, int/float/f32, bool, char, raw pointers or nested forges; pass str/Vec/Map/Set/enum values as handles, indices or encoded str instead", 0)
         } }
     }
     return 1
