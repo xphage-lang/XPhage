@@ -393,6 +393,9 @@ pulse llvm_default_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str) ->
         if canon == "" { return llvm_val(ty, "null") }
         return llvm_val(canon, llvm_cont_new(ctx))
     }
+    if llvm_is_extended(ty) {
+        return llvm_numeric_default(ctx, ty)
+    }
     if !llvm_is_aggregate(ctx, ty) {
         return llvm_val(ty, llvm_default_reg(ty))
     }
@@ -492,6 +495,9 @@ pulse llvm_copy_value_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, 
     if llvm_is_container(ty) {
         return llvm_cont_copy(ctx, nodes, ty, reg)
     }
+    if llvm_is_extended(ty) {
+        return llvm_numeric_copy_body(ctx, ty, reg)
+    }
     llvm_validate_decl(ctx, ty, "")
     if ctx.error != "" { return reg }
     atom copied: str = llvm_alloc(ctx, ty)
@@ -518,6 +524,9 @@ pulse llvm_assign_contents_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: 
     }
     if llvm_is_container(ty) {
         return llvm_cont_assign_contents(ctx, nodes, ty, dst, src)
+    }
+    if llvm_is_extended(ty) {
+        return llvm_numeric_assign_body(ctx, ty, dst, src)
     }
     if llvm_is_enum(ctx, ty) {
         return llvm_enum_assign_contents(ctx, nodes, ty, dst, src)
@@ -645,6 +654,9 @@ pulse llvm_heap_compare_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str
     }
     if llvm_is_container(ty) {
         return llvm_container_compare(ctx, nodes, op, ty, lhs, rhs)
+    }
+    if llvm_is_extended(ty) {
+        return llvm_numeric_compare_body(ctx, op, ty, lhs, rhs)
     }
     if op == "==" || op == "<" {
         return llvm_agg_compare(ctx, nodes, op, ty, lhs, rhs)
