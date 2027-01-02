@@ -1,0 +1,76 @@
+// xpcompiler_mir/operand -- operands and rvalues
+// (rustc_middle::mir Operand/Rvalue analogue). MIR operand
+// lowering (xpcompiler_mir_build/expr.xh) decomposes every
+// statement/terminator expression tree into a flat list of
+// these: leaf operands are places (`xs`, `h.items`, `vv[]`)
+// and constants, and every computed subexpression lands in a
+// named temporary (`_xp_op_<ast index>`, the temp convention
+// probe/for already use) defined by one rvalue operand. The
+// AST index stays on each operand so diagnostics and code
+// generation can still name the source expression, but
+// ownership dataflow (move paths, loan liveness) now reads
+// operands, not expression trees.
+//
+// Operand kinds:
+//   place   leaf read of a place (dest == place path)
+//   const   leaf constant (dest == "const:<text>")
+//   binary  dest = a <op> b
+//   unary   dest = <op> a
+//   call    dest = callee(args...)   aux = callee name,
+//           a = receiver operand ("" for a plain call),
+//           b = comma-joined argument operands
+//   spawn   dest = spawn Type { fields }  aux = type text,
+//           b = comma-joined field value operands
+//   tuple   dest = (a, b, ...)       b = comma-joined elems
+//   closure dest = closure value     expr = ND_CLOSURE node;
+//           captures are the place operands lowered before it
+//   probe   dest = probe scrutinee   a = scrutinee operand
+//   cast    dest = cast(a, aux)
+//   fstring dest = interpolated str  b = comma-joined parts
+//   other   dest = <expr>            shapes with no operand
+//           decomposition yet; expr names the AST node and
+//           the operand is still a definition point, so
+//           dataflow stays sound (uses inside are recorded
+//           as place operands lowered before it)
+
+forge MirOperand {
+    kind: str = ""
+    // Temporary defined, or the place/const leaf itself.
+    dest: str = ""
+    // Operator / callee / type text, by kind (see above).
+    op: str = ""
+    // First input operand name ("" when none).
+    a: str = ""
+    // Second input, or comma-joined input list.
+    b: str = ""
+    // Owning pulse ("" for implicit main).
+    owner: str = ""
+    // Block and statement the operand belongs to; stmt is
+    // -1 for a terminator (branch condition / return value).
+    block: int = -1
+    stmt: int = -1
+    // AST index of the source expression.
+    expr: int = -1
+    lo: int = 0
+}
+
+pulse mir_operand_is_leaf(kind: str) -> bool {
+    return kind == "place" || kind == "const"
+}
+
+// One line per operand; --dump-mir appends these after the
+// block lines so the lowered form is inspectable.
+pulse mir_operand_dump(body: ref MirBody) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < body.operands.len() {
+        atom o = body.operands.get(i)
+        out = f"{out}  op{i} bb{o.block} {o.kind} {o.dest}"
+        if o.op != "" { out = f"{out} {o.op}" }
+        if o.a != "" { out = f"{out} {o.a}" }
+        if o.b != "" { out = f"{out} ({o.b})" }
+        out = f"{out}\n"
+        i += 1
+    }
+    return out
+}
