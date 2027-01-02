@@ -129,7 +129,54 @@ pulse driver_realm_path(line: str) -> str {
     return path
 }
 
+pulse driver_library_module_path(lib: str) -> str {
+    shadow configured: str = ""
+    probe os_env_get("XPHAGE_LIBRARY_PATH") {
+        diverge Option.Some(v) -> { configured = v }
+        diverge Option.None -> { configured = "" }
+    }
+    if configured != "" && io_exists(f"{configured}/{lib}/{lib}.xh") {
+        return f"{configured}/{lib}/{lib}.xh"
+    }
+    shadow home: str = ""
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(v) -> { home = v }
+        diverge Option.None -> { home = "" }
+    }
+    shadow roots: Vec<str> = spawn Vec<str> {}
+    if home != "" { roots.push(f"{home}/library") }
+    roots.push("library")
+    roots.push("../library")
+    shadow i: int = 0
+    while i < roots.len() {
+        atom candidate: str = f"{roots.get(i)}/{lib}/{lib}.xh"
+        if io_exists(candidate) {
+            shadow canonical: str = candidate
+            probe io_canonical_path(candidate) {
+                diverge Result.Ok(p) -> { canonical = p }
+                diverge Result.Err(e) -> { canonical = candidate }
+            }
+            return canonical
+        }
+        i += 1
+    }
+    return f"library/{lib}/{lib}.xh"
+}
+
 pulse driver_read_library_module(lib: str) -> str {
+    shadow configured: str = ""
+    probe os_env_get("XPHAGE_LIBRARY_PATH") {
+        diverge Option.Some(v) -> { configured = v }
+        diverge Option.None -> { configured = "" }
+    }
+    if configured != "" {
+        shadow configured_text: str = ""
+        probe io_read(f"{configured}/{lib}/{lib}.xh") {
+            diverge Result.Ok(text) -> { configured_text = text }
+            diverge Result.Err(e) -> { configured_text = "" }
+        }
+        if configured_text != "" { return configured_text }
+    }
     shadow home: str = ""
     probe os_env_get("XPHAGE_HOME") {
         diverge Option.Some(v) -> { home = v }
@@ -302,6 +349,42 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
             return 2
         }
     }
+    // PGO (stage 0 --pgo-generate / --pgo-use): instrument
+    // or guide the source before anything else reads it, so
+    // every backend compiles the same transformed program.
+    if session.pgo_generate != "" && session.pgo_use != "" {
+        eprint("\x1b[1;31m--pgo-generate and --pgo-use are separate builds: train first, then rebuild with the profile\x1b[0m\n")
+        return 1
+    }
+    if session.pgo_generate != "" {
+        atom instrumented: str = pgo_instrument(source, path, session.pgo_generate)
+        if instrumented == "" {
+            eprint("\x1b[1;31m--pgo-generate needs a pulse main() entry point to arm the profile counters\x1b[0m\n")
+            return 1
+        }
+        source = instrumented
+        if session.verbose {
+            beam f"[pgo] training build: profile -> {session.pgo_generate}"
+        }
+    }
+    if session.pgo_use != "" {
+        shadow profile_text: str = ""
+        probe io_read(session.pgo_use) {
+            diverge Result.Ok(text) -> { profile_text = text }
+            diverge Result.Err(e) -> { profile_text = "" }
+        }
+        atom prof: PgoProfile = pgo_parse_profile(profile_text, session.pgo_use)
+        if prof.error != "" {
+            eprint(f"\x1b[1;31m{prof.error}\x1b[0m\n")
+            return 1
+        }
+        atom guided: PgoGuided = pgo_apply(source, session.pgo_use, prof)
+        source = guided.source
+        if guided.matched == 0 && guided.pulse_hits == 0 {
+            eprint("\x1b[1;33m[warn] --pgo-use: profile matched no site in this program (stale profile?); building un-guided\x1b[0m\n")
+        }
+        if session.verbose { print(guided.summary) }
+    }
     // ~link closure for this file: stdlib bodies merged by
     // the interface, dependencies first.
     shadow lib_sources: Vec<str> = spawn Vec<str> {}
@@ -314,7 +397,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     // Incremental check: replay a recorded result when source,
     // path, linked module bodies and compiler version all
     // match. Dumps and emission always run the real pipeline.
-    atom use_cache: bool = session.incremental && !session.dump_tokens && !session.dump_ast && !session.dump_mir && !session.emit_xil && !session.emit_llvm && !session.emit_obj
+    atom use_cache: bool = session.incremental && !session.dump_tokens && !session.dump_ast && !session.dump_mir && !session.emit_xil && !session.emit_llvm && !session.emit_obj && session.report == "" && session.pgo_generate == "" && session.pgo_use == ""
     shadow key: str = ""
     if use_cache {
         shadow key_material: Vec<str> = spawn Vec<str> {}
@@ -395,6 +478,27 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         io_write_atomic(incremental_cache_path(key), incremental_encode(record))
     }
     if errors > 0 { return 1 }
+    if session.report != "" {
+        if session.report == "allocation" {
+            print(report_allocation(source))
+        } else { if session.report == "layout" {
+            print(report_layout(source))
+        } else {
+            shadow lib_paths: Vec<str> = spawn Vec<str> {}
+            shadow lpi: int = 0
+            while lpi < linked_names.len() {
+                lib_paths.push(driver_library_module_path(linked_names.get(lpi)))
+                lpi += 1
+            }
+            print(report_unsafe(source, path, lib_paths, lib_sources))
+        } }
+        return 0
+    }
+    atom target_error: str = driver_target_error(session)
+    if target_error != "" {
+        eprint(f"{target_error}\n")
+        return 1
+    }
     if session.emit_llvm {
         atom emitted_llvm: LlvmResult = llvm_emit_module(nodes, summary.module, body)
         if emitted_llvm.error != "" {
@@ -403,6 +507,9 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         }
         if session.command == "build" {
             return driver_finish_build_llvm(emitted_llvm.code, session)
+        }
+        if session.target != "" {
+            beam f"target triple = \"{session.target}\""
         }
         beam emitted_llvm.code
         return 0
@@ -424,6 +531,9 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         }
         if session.command == "build" {
             return driver_finish_build_llvm(emitted_llvm.code, session)
+        }
+        if session.target != "" {
+            beam f"target triple = \"{session.target}\""
         }
         beam emitted_llvm.code
         return 0
@@ -488,8 +598,14 @@ pulse driver_find_xprt() -> str {
         diverge Option.Some(v) -> { if v != "" { candidates.push(v) } }
         diverge Option.None -> { }
     }
+    probe os_env_get("XPHAGE_CROSS_XPRT") {
+        diverge Option.Some(v) -> { if v != "" { candidates.push(v) } }
+        diverge Option.None -> { }
+    }
     candidates.push("build/std/xprt/xprt.o")
     candidates.push("build/xprt_lib.o")
+    candidates.push("build/xprt/libxprt.a")
+    candidates.push("xprt/libxprt.a")
     if home != "" {
         candidates.push(f"{home}/lib/libxprt.a")
         candidates.push(f"{home}/xprt/libxprt.a")
@@ -563,13 +679,15 @@ pulse driver_finish_build(code: str, session: Session) -> int {
     if str_contains(code, "xprt_") && xprt == "" {
         return driver_xprt_missing()
     }
-    shadow cmd: str = f"{cxx} -std=c++17 -O2 {driver_shell_quote(gen)}"
+    shadow opt: str = "-O2"
+    if session.optimize { opt = "-O3" }
+    shadow cmd: str = f"{cxx} -std=c++17 {opt} {driver_shell_quote(gen)}"
     if xprt != "" {
         cmd = f"{cmd} {driver_shell_quote(xprt)}"
         atom numeric: str = driver_xprt_numeric_sibling(xprt)
         if numeric != "" { cmd = f"{cmd} {driver_shell_quote(numeric)}" }
     }
-    cmd = f"{cmd} -o {driver_shell_quote(session.output)} -lpthread -lm -ldl"
+    cmd = f"{cmd}{driver_link_libs(session)} -o {driver_shell_quote(session.output)} -lpthread -lm -ldl"
     atom rc: int = os_exec(cmd)
     if rc != 0 {
         eprint(f"C++ compilation failed. Check: {gen}\n")
@@ -596,9 +714,38 @@ pulse driver_finish_build_llvm(code: str, session: Session) -> int {
         diverge Option.Some(v) -> { if v != "" { clang = v } }
         diverge Option.None -> { }
     }
+    shadow opt: str = "-O2"
+    if session.optimize { opt = "-O3" }
+    shadow target_arg: str = ""
+    shadow output: str = session.output
+    shadow wasm_libs: str = ""
+    if session.target != "" {
+        target_arg = f" --target={session.target}"
+        if target_is_wasm(session.target) {
+            shadow sdk: str = ""
+            probe os_env_get("XPHAGE_WASI_SDK") {
+                diverge Option.Some(v) -> { sdk = v }
+                diverge Option.None -> { sdk = "" }
+            }
+            if sdk == "" {
+                probe os_env_get("WASI_SDK_PATH") {
+                    diverge Option.Some(v) -> { sdk = v }
+                    diverge Option.None -> { sdk = "" }
+                }
+            }
+            if sdk != "" { clang = f"{sdk}/bin/clang" }
+            if !str_ends_with(output, ".wasm") { output = f"{output}.wasm" }
+            wasm_libs = " -lwasi-emulated-getpid -lwasi-emulated-signal -lwasi-emulated-process-clocks -lwasi-emulated-pthread"
+            shadow ei: int = 0
+            while ei < session.exports.len() {
+                wasm_libs = f"{wasm_libs} -Wl,--export={session.exports.get(ei)}"
+                ei += 1
+            }
+        }
+    }
     atom runtime: str = driver_xprt_link_args(str_contains(code, "xprt_"))
     if runtime == "!" { return driver_xprt_missing() }
-    atom cmd: str = f"{clang} -O2 -Wno-override-module {driver_shell_quote(gen)}{runtime} -o {driver_shell_quote(session.output)} -lm"
+    atom cmd: str = f"{clang}{target_arg} {opt} -Wno-override-module {driver_shell_quote(gen)}{runtime}{driver_link_libs(session)}{wasm_libs} -o {driver_shell_quote(output)} -lm"
     atom rc: int = os_exec(cmd)
     if rc != 0 {
         eprint(f"LLVM compilation failed. Check: {gen}\n")
@@ -637,7 +784,7 @@ pulse driver_finish_lysogen(bytes: ref Vec<int>, session: Session) -> int {
     }
     atom runtime: str = driver_xprt_link_args(str_contains(content, "xprt_"))
     if runtime == "!" { return driver_xprt_missing() }
-    atom cmd: str = f"{cc} {driver_shell_quote(obj)}{runtime} -o {driver_shell_quote(session.output)} -lm"
+    atom cmd: str = f"{cc} {driver_shell_quote(obj)}{runtime}{driver_link_libs(session)} -o {driver_shell_quote(session.output)} -lm"
     atom rc: int = os_exec(cmd)
     if rc != 0 {
         eprint(f"linking failed. Check: {obj}\n")
@@ -667,6 +814,15 @@ pulse driver_help() -> int {
     beam "  xpcompiler build --backend=llvm <files...>  Compile via LLVM IR + clang"
     beam "  xpcompiler build --backend=lysogen <files...>  Compile via the Lysogen native backend (x86_64 ELF object + cc link)"
     beam "  xpcompiler --emit=obj -o <obj> <files...>      Emit a Lysogen ELF relocatable object"
+    beam "  xpcompiler build --backend=llvm --target=<triple> <files...>  Cross-compile via clang --target (wasm needs XPHAGE_WASI_SDK + wasm xprt)"
+    beam "  xpcompiler build --backend=lysogen --target=x86_64-unknown-linux-gnu <files...>  Lysogen target triple (x86_64 today; AArch64 fails loudly)"
+    beam "  xpcompiler link -o <out> <objs/archives...> [-lfoo]  Link ELF objects/archives (XCU/own linker not ported yet)"
+    beam "  xpcompiler --allocation-report <files...>  Escape-class report"
+    beam "  xpcompiler --unsafe-report <files...>    Trust-zone unsafe-surface report"
+    beam "  xpcompiler --layout-report <files...>    Layout + check-elimination report"
+    beam "  xpcompiler --pgo-generate=<file> <files...>  Build training binary (writes profile on exit)"
+    beam "  xpcompiler --pgo-use=<file> <files...>       Rebuild guided by a training profile (PGO)"
+    beam "  xpcompiler lsp                         Language server (stdio JSON-RPC)"
     beam "  xpcompiler --dump-tokens <files...>    Dump lexer tokens"
     beam "  xpcompiler --dump-ast <files...>       Dump AST"
     beam "  xpcompiler --dump-mir <files...>       Dump MIR"
@@ -709,6 +865,23 @@ pulse driver_explain(session: Session) -> int {
 pulse main() -> int {
     atom args: Vec<str> = os_args()
     atom session: Session = session_from_args(args)
+    if session.library_path != "" {
+        os_env_set("XPHAGE_LIBRARY_PATH", session.library_path)
+    }
+    if session.command == "option_error" {
+        eprint(f"\x1b[1;31m[error]\x1b[0m {session.explain_code}\n")
+        return 1
+    }
+    if session.command == "lsp_help" {
+        beam "Usage: xphage lsp"
+        beam "  Language Server Protocol over stdio: live diagnostics"
+        beam "  from the real semantic analyzer, completion, hover,"
+        beam "  go-to-definition."
+        return 0
+    }
+    if session.command == "link" {
+        return driver_link(session)
+    }
     if session.command == "version" { return driver_version(session) }
     if session.command == "help" { return driver_help() }
     if session.command == "explain" { return driver_explain(session) }
@@ -888,9 +1061,11 @@ pulse main() -> int {
     if session.command == "backend_unsupported" {
         if session.backend == "xcu" {
             eprint("xpcompiler: --emit=xcu is not ported yet (the Lysogen XCU format and linker are a later chunk; --emit=obj emits the ELF object)\n")
+        } else { if session.backend == "ir" {
+            eprint("xpcompiler: --emit=ir is not ported yet (the XPIR text dump is a later chunk; --dump-mir dumps the MIR CFG)\n")
         } else {
             eprint(f"xpcompiler: --backend={session.backend} is not ported yet (xil, lysogen and llvm are the bootstrap backends)\n")
-        }
+        } }
         return 2
     }
     if session.command == "unknown" {
@@ -931,6 +1106,19 @@ pulse main() -> int {
         i += 1
     }
     shadow worst: int = 0
+    if session.inputs.len() > 1 && (session.pgo_generate != "" || session.pgo_use != "") {
+        eprint("xpcompiler: --pgo-generate/--pgo-use with several input files is not ported yet (train and guide one file at a time)\n")
+        return 1
+    }
+    if session.report != "" && session.inputs.len() > 1 {
+        i = 0
+        while i < session.inputs.len() {
+            atom report_code: int = driver_check_file(session.inputs.get(i), lib_names, session)
+            if report_code > worst { worst = report_code }
+            i += 1
+        }
+        return worst
+    }
     if (session.emit_xil || session.emit_llvm || session.emit_obj || session.command == "build") && session.inputs.len() > 1 {
         // Several files, one program: each file checks on
         // its own first (per-file diagnostics, the orphan
@@ -1011,5 +1199,163 @@ pulse driver_emit_multi(session: Session, lib_names: ref Vec<str>) -> int {
         return driver_finish_build(emitted.code, session)
     }
     beam emitted.code
+    return 0
+}
+
+// ---- --target= / link (stage 0 driver parity) ---------------
+
+pulse driver_link_libs(session: Session) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < session.link_libs.len() {
+        out = f"{out} {session.link_libs.get(i)}"
+        i += 1
+    }
+    return out
+}
+
+// "" when the session's --target= is one this backend can
+// honour, else the error line to print (stage 0's wording
+// where stage 0 has one; a named xpcompiler limit where
+// stage 0 can do something xpcompiler cannot yet).
+pulse driver_target_error(session: Session) -> str {
+    if session.target == "" { return "" }
+    atom arch: str = target_arch(session.target)
+    shadow lysogen: bool = session.emit_obj || session.backend == "lysogen"
+    shadow llvm: bool = session.emit_llvm || session.backend == "llvm"
+    if lysogen {
+        if arch == "aarch64" {
+            return f"xpcompiler: --backend=lysogen --target={session.target}: the AArch64 Lysogen emitter is not ported yet (x86_64 only today; stage 0 emits AArch64, xpcompiler will not silently emit the wrong architecture)"
+        }
+        if arch != "x86_64" {
+            return f"\x1b[1;31mlysogen: target '{session.target}' is not supported (x86_64 and AArch64 native backends); use --backend=llvm for other targets\x1b[0m"
+        }
+        atom platform: str = target_platform(session.target)
+        if session.command == "build" && platform != "" && platform != "linux-gnu" {
+            shadow cross: str = ""
+            probe os_env_get("XPHAGE_CROSS_XPRT") {
+                diverge Option.Some(v) -> { cross = v }
+                diverge Option.None -> { cross = "" }
+            }
+            if cross == "" {
+                return f"\x1b[1;31mlysogen: target platform '{platform}' needs a target-platform xprt archive: set XPHAGE_CROSS_XPRT to a libxprt.a built for that platform (and pass the target sysroot lib dir with -L for copy-relocation sizing)\x1b[0m"
+            }
+        }
+        return ""
+    }
+    if llvm {
+        if target_pointer_bits(session.target) == 32 {
+            return f"xpcompiler: --backend=llvm --target={session.target}: 32-bit targets are not ported yet (the LLVM backend emits a 64-bit-pointer IR model today; stage 0 codegen covers wasm32-wasi, xpcompiler will not silently emit a wrong-width module)"
+        }
+        if arch != "x86_64" && arch != "aarch64" && arch != "riscv64" && arch != "wasm64" && arch != "ppc64" && arch != "ppc64le" && arch != "s390x" && arch != "loongarch64" && arch != "mips64" {
+            return f"\x1b[1;31mLLVM codegen: Target lookup failed: no available target are compatible with triple \"{session.target}\"\x1b[0m"
+        }
+        if target_is_wasm(session.target) && session.command == "build" {
+            shadow sdk: str = ""
+            probe os_env_get("XPHAGE_WASI_SDK") {
+                diverge Option.Some(v) -> { sdk = v }
+                diverge Option.None -> { sdk = "" }
+            }
+            if sdk == "" {
+                probe os_env_get("WASI_SDK_PATH") {
+                    diverge Option.Some(v) -> { sdk = v }
+                    diverge Option.None -> { sdk = "" }
+                }
+            }
+            shadow wasm_xprt: str = ""
+            probe os_env_get("XPHAGE_WASM_XPRT") {
+                diverge Option.Some(v) -> { wasm_xprt = v }
+                diverge Option.None -> { wasm_xprt = "" }
+            }
+            if wasm_xprt == "" && io_exists("xprt/libxprt-wasm64.a") {
+                wasm_xprt = "xprt/libxprt-wasm64.a"
+            }
+            if sdk == "" || wasm_xprt == "" {
+                return "\x1b[1;31mwasm target: cannot find the wasm64 xprt runtime archive (xprt/libxprt-wasm64.a under $XPHAGE_HOME, the install tree, or ./; or set $XPHAGE_WASM_XPRT) — build it with `make xprt-wasm64 WASI_SDK=<wasi-sdk dir>` in a source checkout (note: upstream wasi-sdk ships no wasm64 sysroot yet, so that build fails loudly until it does; wasm64 object emission works today)\x1b[0m"
+            }
+        }
+        return ""
+    }
+    // xil/transpiler and plain checks record the triple and
+    // otherwise ignore it, as stage 0 does.
+    return ""
+}
+
+// `xpcompiler link -o <out> [--platform=...] [--interp=...]
+// [--needed=SONAME] [--entry=...] <objs/archives...> [-lfoo]
+// [-Ldir]` -- stage 0's Lysogen linker surface. ELF inputs
+// link with the system cc (the same link the Lysogen
+// backend's build performs); XCU inputs, non-host platforms
+// and AArch64 objects need stage 0's own linker, which is
+// not ported yet, and fail loudly by name.
+pulse driver_link(session: Session) -> int {
+    if session.inputs.len() == 0 || !session.output_set {
+        eprint("\x1b[1;31m[error]\x1b[0m usage: xpcompiler link -o <out> <objs/archives...> [-lfoo]\n")
+        return 1
+    }
+    if session.link_platform != "" && session.link_platform != "linux-gnu" {
+        eprint(f"xpcompiler: link --platform={session.link_platform} is not ported yet (the Lysogen own linker emits {session.link_platform} ELF; xpcompiler links host ELF with the system cc today)\n")
+        return 1
+    }
+    shadow i: int = 0
+    while i < session.inputs.len() {
+        atom input: str = session.inputs.get(i)
+        if !io_exists(input) {
+            eprint(f"\x1b[1;31m[error]\x1b[0m lysogen link: cannot read {input}\n")
+            return 1
+        }
+        if str_ends_with(input, ".xcu") {
+            eprint(f"xpcompiler: link {input}: the Lysogen XCU format and own linker are not ported yet (link ELF objects/archives, or use stage 0)\n")
+            return 1
+        }
+        shadow head: str = ""
+        probe io_read(input) {
+            diverge Result.Ok(text) -> { head = text }
+            diverge Result.Err(e) -> { head = "" }
+        }
+        if head.len() >= 20 && cast(head.byte_at(0), int) == 127 && head.slice(1, 4) == "ELF" {
+            atom machine: int = cast(head.byte_at(18), int) + cast(head.byte_at(19), int) * 256
+            if machine == 183 {
+                eprint(f"xpcompiler: link {input}: AArch64 objects need the Lysogen own linker, which is not ported yet (host x86_64 ELF links today)\n")
+                return 1
+            }
+            if machine != 62 {
+                eprint(f"xpcompiler: link {input}: ELF machine {machine} is not ported yet (host x86_64 ELF links today)\n")
+                return 1
+            }
+        }
+        i += 1
+    }
+    shadow cc: str = "cc"
+    probe os_env_get("CC") {
+        diverge Option.Some(v) -> { if v != "" { cc = v } }
+        diverge Option.None -> { }
+    }
+    shadow cmd: str = cc
+    i = 0
+    while i < session.inputs.len() {
+        cmd = f"{cmd} {driver_shell_quote(session.inputs.get(i))}"
+        i += 1
+    }
+    cmd = f"{cmd}{driver_link_libs(session)}"
+    i = 0
+    while i < session.link_needed.len() {
+        cmd = f"{cmd} -Wl,--no-as-needed -l:{session.link_needed.get(i)}"
+        i += 1
+    }
+    if session.link_entry != "" {
+        cmd = f"{cmd} -Wl,-e,{session.link_entry}"
+    }
+    if session.link_interp != "" {
+        cmd = f"{cmd} -Wl,--dynamic-linker,{session.link_interp}"
+    }
+    cmd = f"{cmd} -o {driver_shell_quote(session.output)}"
+    if session.verbose { eprint(f"[link] {cmd}\n") }
+    atom rc: int = os_exec(cmd)
+    if rc != 0 {
+        eprint(f"\x1b[1;31m[error]\x1b[0m lysogen link: {cc} exited {rc}\n")
+        return 1
+    }
+    beam f"\x1b[1;32m[ok]\x1b[0m {session.output}  (lysogen link)"
     return 0
 }
