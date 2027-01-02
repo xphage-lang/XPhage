@@ -55,8 +55,8 @@ source
 | `xpcompiler_mir_dataflow` | `rustc_mir_dataflow` | reachability, liveness |
 | `xpcompiler_monomorphize` | `rustc_monomorphize` | demand-driven generic specialization, nexus/impl method desugaring |
 | `xpcompiler_codegen_xil` | `rustc_codegen_*` | MIR -> goto C++, scalar + forge/enum/probe/generic subset |
-| `xpcompiler_codegen_llvm` | `rustc_codegen_llvm` | LLVM IR text, scalar subset, loud outside it |
-| `xpcompiler_codegen_lysogen` | `rustc_codegen_*` (own backend) | x86_64 machine code -> ELF64 object, scalar subset |
+| `xpcompiler_codegen_llvm` | `rustc_codegen_llvm` | LLVM IR text, scalar/forge/enum/container/closure/`?` subset, loud outside it |
+| `xpcompiler_codegen_lysogen` | `rustc_codegen_*` (own backend) | x86_64 machine code -> ELF64 object, same subset |
 | `xpcompiler_const_eval` | `rustc_const_eval` | integer folding |
 | `xpcompiler_query_system` | `rustc_query_system` | dep graph, query cache |
 | `xpcompiler_incremental` | `rustc_incremental` | result cache, replay on hit |
