@@ -1,0 +1,667 @@
+// xpcompiler_codegen_lysogen/enum -- enum values and
+// probe/diverge for the Lysogen backend, on forge.xh's
+// aggregate machinery.
+//
+// Layout: tag word at offset 0, then one 8-byte payload
+// slot per payload position of the widest variant. Every
+// payload value encodes into its slot word -- int/bool/
+// char as themselves, float as its bit pattern, str and
+// aggregate as the ptr -- so variants whose payload types
+// differ per position share the layout safely. Slots past
+// the active variant's payload are zero; copy, assignment
+// and comparison switch on the tag and touch only the
+// active variant's payload.
+//
+// Construction is Enum.Variant(args) or the unit form
+// Enum.Variant (also with ::), arguments evaluated left
+// to right and deep-copied into the payload. A default
+// enum is its first variant with that variant's payload
+// defaults.
+//
+// probe evaluates the scrutinee once into a temp slot,
+// then tests arms in source order: enum patterns compare
+// the tag and bind payload copies, "_" always matches,
+// literal patterns (int/float/str/bool/char, a bare
+// identifier reading as a str literal, as stage 0's probe
+// lowering treats it) compare the scrutinee value. Arm
+// bodies are blocks or a single statement/expression;
+// return/break/continue arms transfer as written.
+
+pulse lys_variant_index(ctx: ref LysCtx, enum_name: str, variant: str) -> int {
+    atom decl: int = lys_decl_index(ctx, enum_name)
+    if decl < 0 { return -1 }
+    shadow index: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    while item >= 0 {
+        if ctx.module_nodes.get(item).text == variant { return index }
+        index += 1
+        item = ctx.module_nodes.get(item).c
+    }
+    return -1
+}
+
+pulse lys_variant_payload(ctx: mut_ref LysCtx, enum_name: str, variant: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom decl: int = lys_decl_index(ctx, enum_name)
+    if decl < 0 { return out }
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    while item >= 0 {
+        atom vnode = ctx.module_nodes.get(item)
+        if vnode.text == variant {
+            atom raw: Vec<str> = lys_split_types(vnode.aux)
+            shadow i: int = 0
+            while i < raw.len() {
+                atom canon: str = lys_canon_ty(ctx, raw.get(i))
+                if canon == "" {
+                    lys_fail(ctx, f"type {raw.get(i)} (payload of {enum_name}.{variant})")
+                    return out
+                }
+                out.push(canon)
+                i += 1
+            }
+            return out
+        }
+        item = vnode.c
+    }
+    return out
+}
+
+pulse lys_variant_count(ctx: ref LysCtx, enum_name: str) -> int {
+    atom decl: int = lys_decl_index(ctx, enum_name)
+    if decl < 0 { return 0 }
+    shadow count: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    while item >= 0 {
+        count += 1
+        item = ctx.module_nodes.get(item).c
+    }
+    return count
+}
+
+pulse lys_variant_name_at(ctx: ref LysCtx, enum_name: str, index: int) -> str {
+    atom decl: int = lys_decl_index(ctx, enum_name)
+    if decl < 0 { return "" }
+    shadow i: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    while item >= 0 {
+        if i == index { return ctx.module_nodes.get(item).text }
+        i += 1
+        item = ctx.module_nodes.get(item).c
+    }
+    return ""
+}
+
+pulse lys_enum_slots(ctx: ref LysCtx, enum_name: str) -> int {
+    atom decl: int = lys_decl_index(ctx, enum_name)
+    if decl < 0 { return 0 }
+    shadow slots: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+    while item >= 0 {
+        atom payload: Vec<str> = lys_split_types(ctx.module_nodes.get(item).aux)
+        if payload.len() > slots { slots = payload.len() }
+        item = ctx.module_nodes.get(item).c
+    }
+    return slots
+}
+
+// Store the payload value in rax/xmm0 into slot `index`
+// of the enum whose ptr is on top of the expression
+// stack (peeked), deep-copying an aggregate payload.
+pulse lys_store_payload_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, index: int) -> int {
+    if lys_is_aggregate(ctx, ty) {
+        lys_copy_value(ctx, nodes, ty)
+        if ctx.error != "" { return 0 }
+    }
+    if ty == "float" {
+        lys_movq_rax_xmm0(ctx)
+    }
+    lys_load_rsp(ctx, LYS_RCX, 0)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, (index + 1) * 8)
+    return 0
+}
+
+// Load payload slot `index` of the enum ptr in rax:
+// result in rax, or xmm0 for a float payload.
+pulse lys_load_payload(ctx: mut_ref LysCtx, ty: str, index: int) -> int {
+    lys_load_mem(ctx, LYS_RAX, LYS_RAX, (index + 1) * 8)
+    if ty == "float" {
+        lys_movq_xmm0_rax(ctx)
+    }
+    return 0
+}
+
+// Default enum value: first variant, payload defaults.
+pulse lys_enum_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, enum_name: str) -> str {
+    lys_alloc(ctx, lys_enum_slots(ctx, enum_name) + 1)
+    lys_push_rax(ctx)
+    lys_load_rsp(ctx, LYS_RCX, 0)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+    shadow i: int = 0
+    while i < lys_enum_slots(ctx, enum_name) {
+        lys_load_rsp(ctx, LYS_RCX, 0)
+        lys_e(ctx, 49)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
+        i += 1
+    }
+    atom first: str = lys_variant_name_at(ctx, enum_name, 0)
+    atom payload: Vec<str> = lys_variant_payload(ctx, enum_name, first)
+    i = 0
+    while i < payload.len() {
+        lys_default_value(ctx, nodes, payload.get(i))
+        if ctx.error != "" { return "" }
+        if lys_is_aggregate(ctx, payload.get(i)) {
+            // Fresh default, owned as it stands.
+            lys_load_rsp(ctx, LYS_RCX, 0)
+            lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
+        } else {
+            lys_store_payload_stack(ctx, nodes, payload.get(i), i)
+            if ctx.error != "" { return "" }
+        }
+        i += 1
+    }
+    lys_pop_into(ctx, LYS_RAX)
+    return enum_name
+}
+
+// Construct one variant from argument nodes (-1: unit).
+pulse lys_enum_construct(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, enum_name: str, variant: str, first_arg: int) -> str {
+    atom index: int = lys_variant_index(ctx, enum_name, variant)
+    if index < 0 {
+        lys_fail(ctx, f"variant {enum_name}.{variant}")
+        return ""
+    }
+    lys_validate_decl(ctx, enum_name, "")
+    if ctx.error != "" { return "" }
+    atom payload: Vec<str> = lys_variant_payload(ctx, enum_name, variant)
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = first_arg
+    while arg >= 0 {
+        arg_nodes.push(arg)
+        arg = nodes.get(arg).c
+    }
+    if arg_nodes.len() != payload.len() {
+        lys_fail(ctx, f"variant {enum_name}.{variant} with {arg_nodes.len()} arguments")
+        return ""
+    }
+    // Arguments evaluate left to right and ride the
+    // expression stack (word form) while the allocation
+    // happens, so a payload expression reading the value
+    // being replaced still sees the old one.
+    shadow i: int = 0
+    while i < arg_nodes.len() {
+        atom value_ty: str = lys_expr(ctx, nodes, arg_nodes.get(i))
+        if ctx.error != "" { return "" }
+        lys_convert(ctx, value_ty, payload.get(i))
+        if ctx.error != "" { return "" }
+        lys_push_value_word(ctx, payload.get(i))
+        i += 1
+    }
+    lys_alloc(ctx, lys_enum_slots(ctx, enum_name) + 1)
+    lys_push_rax(ctx)
+    lys_load_rsp(ctx, LYS_RCX, 0)
+    lys_mov_imm32(ctx, LYS_RAX, index)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+    i = 0
+    while i < lys_enum_slots(ctx, enum_name) {
+        lys_load_rsp(ctx, LYS_RCX, 0)
+        lys_e(ctx, 49)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
+        i += 1
+    }
+    // Payload words sit below the base ptr: argument i is
+    // at [rsp + 8 + (count-1-i)*8]. Copy each into its
+    // slot (aggregate payloads deep-copy from the word).
+    i = 0
+    while i < payload.len() {
+        atom offset: int = 8 + (payload.len() - 1 - i) * 8
+        lys_load_rsp(ctx, LYS_RAX, offset)
+        if payload.get(i) == "float" {
+            lys_movq_xmm0_rax(ctx)
+        }
+        lys_store_payload_stack(ctx, nodes, payload.get(i), i)
+        if ctx.error != "" { return "" }
+        i += 1
+    }
+    lys_pop_into(ctx, LYS_RAX)
+    lys_drop_stack(ctx, payload.len() * 8)
+    return enum_name
+}
+
+// Flatten a field chain to segments (Shape.Circle,
+// Geo::Shape.Circle); empty when not rooted at a name.
+pulse lys_field_segments(nodes: ref Vec<Node>, idx: int) -> Vec<str> {
+    shadow reversed: Vec<str> = spawn Vec<str> {}
+    shadow cur: int = idx
+    while cur >= 0 && nodes.get(cur).kind == ND_FIELD {
+        reversed.push(nodes.get(cur).text)
+        cur = nodes.get(cur).a
+    }
+    shadow out: Vec<str> = spawn Vec<str> {}
+    if cur < 0 || nodes.get(cur).kind != ND_IDENT {
+        return out
+    }
+    out.push(nodes.get(cur).text)
+    shadow i: int = reversed.len() - 1
+    while i >= 0 {
+        out.push(reversed.get(i))
+        i -= 1
+    }
+    return out
+}
+
+// The enum a field chain constructs, variant written
+// through the one-element Vec; "" when not a variant.
+pulse lys_enum_chain(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int, variant: mut_ref Vec<str>) -> str {
+    atom segments: Vec<str> = lys_field_segments(nodes, idx)
+    if segments.len() < 2 { return "" }
+    shadow joined: str = segments.get(0)
+    shadow i: int = 1
+    while i < segments.len() - 1 {
+        joined = f"{joined}::{segments.get(i)}"
+        i += 1
+    }
+    if lys_is_enum(ctx, joined) {
+        variant.push(segments.get(segments.len() - 1))
+        return joined
+    }
+    shadow dotted: str = segments.get(0)
+    i = 1
+    while i < segments.len() - 1 {
+        dotted = f"{dotted}.{segments.get(i)}"
+        i += 1
+    }
+    if lys_is_enum(ctx, dotted) {
+        variant.push(segments.get(segments.len() - 1))
+        return dotted
+    }
+    return ""
+}
+
+// Copy contents src -> dst, dst at [rsp], src at
+// [rsp+8]: tag, zeroed inactive slots, then only the
+// active variant's payload deep-copied under a switch.
+pulse lys_enum_assign_contents_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, enum_name: str) -> int {
+    lys_load_rsp(ctx, LYS_RAX, 8)
+    lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+    lys_load_rsp(ctx, LYS_RCX, 0)
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+    lys_push_rax(ctx)
+    shadow i: int = 0
+    while i < lys_enum_slots(ctx, enum_name) {
+        lys_load_rsp(ctx, LYS_RCX, 8)
+        lys_e(ctx, 49)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
+        i += 1
+    }
+    atom merge_label: int = lys_new_label(ctx)
+    shadow v: int = 0
+    while v < lys_variant_count(ctx, enum_name) {
+        atom variant: str = lys_variant_name_at(ctx, enum_name, v)
+        atom payload: Vec<str> = lys_variant_payload(ctx, enum_name, variant)
+        if payload.len() > 0 {
+            lys_load_rsp(ctx, LYS_RAX, 0)
+            lys_e(ctx, 72)
+            lys_e(ctx, 61)
+            lys_e32(ctx, v)
+            atom copy_label: int = lys_new_label(ctx)
+            atom next_label: int = lys_new_label(ctx)
+            lys_jcc(ctx, 4, copy_label)
+            lys_jmp(ctx, next_label)
+            lys_bind_label(ctx, copy_label)
+            shadow pi: int = 0
+            while pi < payload.len() {
+                // src at [rsp+16] (tag word pushed), dst
+                // at [rsp+8].
+                lys_load_rsp(ctx, LYS_RAX, 16)
+                lys_load_payload(ctx, payload.get(pi), pi)
+                if lys_is_aggregate(ctx, payload.get(pi)) {
+                    lys_copy_value(ctx, nodes, payload.get(pi))
+                    if ctx.error != "" { return 0 }
+                }
+                if payload.get(pi) == "float" {
+                    lys_movq_rax_xmm0(ctx)
+                }
+                lys_load_rsp(ctx, LYS_RCX, 8)
+                lys_store_mem(ctx, LYS_RAX, LYS_RCX, (pi + 1) * 8)
+                pi += 1
+            }
+            lys_jmp(ctx, merge_label)
+            lys_bind_label(ctx, next_label)
+        }
+        v += 1
+    }
+    lys_bind_label(ctx, merge_label)
+    lys_drop_stack(ctx, 8)
+    return 0
+}
+
+// Structural enum comparison, operands on the stack
+// (rhs [rsp], lhs [rsp+8]): tag first, then the active
+// payload lexicographically.
+pulse lys_enum_compare_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, enum_name: str) -> int {
+    atom result_slot: int = ctx.next_slot
+    ctx.next_slot += 1
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    atom merge_label: int = lys_new_label(ctx)
+    lys_load_rsp(ctx, LYS_RAX, 8)
+    lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+    lys_push_rax(ctx)
+    lys_load_rsp(ctx, LYS_RAX, 8)
+    lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+    lys_pop_into(ctx, LYS_RCX)
+    lys_rr(ctx, 57, LYS_RCX, LYS_RAX)
+    atom payload_label: int = lys_new_label(ctx)
+    atom differ_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, payload_label)
+    lys_bind_label(ctx, differ_label)
+    if op == "<" {
+        lys_load_rsp(ctx, LYS_RAX, 8)
+        lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+        lys_push_rax(ctx)
+        lys_load_rsp(ctx, LYS_RAX, 8)
+        lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+        lys_pop_into(ctx, LYS_RCX)
+        // rax holds the rhs tag, rcx the lhs tag: lhs <
+        // rhs is rhs > lhs.
+        lys_cmp_rax_rcx(ctx, 15)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    }
+    lys_jmp(ctx, merge_label)
+    lys_bind_label(ctx, payload_label)
+    shadow v: int = 0
+    while v < lys_variant_count(ctx, enum_name) {
+        atom variant: str = lys_variant_name_at(ctx, enum_name, v)
+        atom payload: Vec<str> = lys_variant_payload(ctx, enum_name, variant)
+        lys_load_rsp(ctx, LYS_RAX, 8)
+        lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+        lys_e(ctx, 72)
+        lys_e(ctx, 61)
+        lys_e32(ctx, v)
+        atom arm_label: int = lys_new_label(ctx)
+        atom next_label: int = lys_new_label(ctx)
+        lys_jcc(ctx, 4, arm_label)
+        lys_jmp(ctx, next_label)
+        lys_bind_label(ctx, arm_label)
+        if payload.len() == 0 {
+            if op == "==" {
+                lys_mov_imm32(ctx, LYS_RAX, 1)
+                lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+            }
+        } else {
+            if op == "==" {
+                lys_mov_imm32(ctx, LYS_RAX, 1)
+                lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+            }
+            shadow pi: int = 0
+            while pi < payload.len() {
+                lys_load_rsp(ctx, LYS_RAX, 8)
+                lys_load_payload(ctx, payload.get(pi), pi)
+                lys_push_value_word(ctx, payload.get(pi))
+                lys_load_rsp(ctx, LYS_RAX, 8)
+                lys_load_payload(ctx, payload.get(pi), pi)
+                lys_push_value_word(ctx, payload.get(pi))
+                lys_compare_values_stack(ctx, nodes, "==", payload.get(pi))
+                if ctx.error != "" { return 0 }
+                lys_drop_stack(ctx, 16)
+                atom cont_label: int = lys_new_label(ctx)
+                atom decide_label: int = lys_new_label(ctx)
+                lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+                lys_jcc(ctx, 5, cont_label)
+                lys_bind_label(ctx, decide_label)
+                if op == "==" {
+                    lys_e(ctx, 49)
+                    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+                    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+                } else {
+                    lys_load_rsp(ctx, LYS_RAX, 8)
+                    lys_load_payload(ctx, payload.get(pi), pi)
+                    lys_push_value_word(ctx, payload.get(pi))
+                    lys_load_rsp(ctx, LYS_RAX, 8)
+                    lys_load_payload(ctx, payload.get(pi), pi)
+                    lys_push_value_word(ctx, payload.get(pi))
+                    lys_compare_values_stack(ctx, nodes, "<", payload.get(pi))
+                    if ctx.error != "" { return 0 }
+                    lys_drop_stack(ctx, 16)
+                    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+                }
+                lys_jmp(ctx, merge_label)
+                lys_bind_label(ctx, cont_label)
+                pi += 1
+            }
+        }
+        lys_jmp(ctx, merge_label)
+        lys_bind_label(ctx, next_label)
+        v += 1
+    }
+    lys_bind_label(ctx, merge_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    return 0
+}
+
+// ---- probe / diverge ---------------------------------------
+
+pulse lys_pattern_enum(ctx: ref LysCtx, head: str, variant: mut_ref Vec<str>) -> str {
+    shadow best: str = ""
+    shadow best_variant: str = ""
+    shadow i: int = 0
+    while i < ctx.decl_name.len() {
+        if ctx.decl_kind.get(i) == "enum" {
+            atom name: str = ctx.decl_name.get(i)
+            shadow rest: str = ""
+            if lys_has_prefix(head, f"{name}.") {
+                rest = head.slice(name.len() + 1, head.len())
+            } elif lys_has_prefix(head, f"{name}::") {
+                rest = head.slice(name.len() + 2, head.len())
+            }
+            if rest != "" && str_find(rest, ".") < 0 && str_find(rest, "::") < 0 {
+                if name.len() > best.len() {
+                    best = name
+                    best_variant = rest
+                }
+            }
+        }
+        i += 1
+    }
+    if best != "" { variant.push(best_variant) }
+    return best
+}
+
+// A literal pattern's value in rax/xmm0; returns its
+// type, "" when not a literal pattern.
+pulse lys_pattern_literal(ctx: mut_ref LysCtx, pattern: str) -> str {
+    if pattern == "true" {
+        lys_mov_imm32(ctx, LYS_RAX, 1)
+        return "bool"
+    }
+    if pattern == "false" {
+        lys_e(ctx, 49)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        return "bool"
+    }
+    if pattern.len() >= 2 && pattern.byte_at(0) == 34u8 {
+        atom bytes: Vec<int> = lys_unescape(ctx, pattern.slice(1, pattern.len() - 1))
+        if ctx.error != "" { return "" }
+        lys_lea_section(ctx, LYS_RAX, ".rodata", lys_pool_str(ctx, bytes))
+        return "str"
+    }
+    if pattern.len() >= 3 && pattern.byte_at(0) == 39u8 {
+        atom cp: int = lys_char_literal_value(ctx, pattern)
+        if ctx.error != "" { return "" }
+        lys_mov_imm(ctx, LYS_RAX, cp)
+        return "char"
+    }
+    atom first: int = cast(pattern.byte_at(0), int)
+    if (first >= 48 && first <= 57) || first == 45 {
+        shadow body: str = pattern
+        shadow negative: int = 0
+        if first == 45 {
+            negative = 1
+            body = pattern.slice(1, pattern.len())
+        }
+        if str_contains(body, ".") || str_contains(body, "e") || str_contains(body, "E") {
+            atom bits: LysFloatBits = lys_parse_float_literal(body)
+            if bits.ok == 0 {
+                lys_fail(ctx, f"probe pattern {pattern}")
+                return ""
+            }
+            lys_movsd_load_section(ctx, 0, ".rodata", lys_pool_float(ctx, bits.hi, bits.lo))
+            if negative == 1 {
+                lys_movq_rax_xmm0(ctx)
+                lys_e(ctx, 72)
+                lys_e(ctx, 15)
+                lys_e(ctx, 186)
+                lys_modrm(ctx, 3, 7, LYS_RAX)
+                lys_e(ctx, 63)
+                lys_movq_xmm0_rax(ctx)
+            }
+            return "float"
+        }
+        atom lit: LysIntLit = lys_parse_int_literal(body)
+        if lit.ok == 0 {
+            lys_fail(ctx, f"probe pattern {pattern}")
+            return ""
+        }
+        shadow value: int = lit.value
+        if negative == 1 { value = 0 - value }
+        lys_mov_imm(ctx, LYS_RAX, value)
+        return "int"
+    }
+    if (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95 {
+        lys_lea_section(ctx, LYS_RAX, ".rodata", lys_pool_text(ctx, pattern))
+        return "str"
+    }
+    return ""
+}
+
+pulse lys_arm_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK || node.kind == ND_RETURN || node.kind == ND_EXPR_STMT || node.kind == ND_ASSIGN || node.kind == ND_IF || node.kind == ND_WHILE || node.kind == ND_FOR || node.kind == ND_PROBE || node.kind == ND_ATOM || node.kind == ND_SHADOW || node.kind == ND_UNSAFE || node.kind == ND_CAPSULE {
+        return lys_emit_stmt(ctx, nodes, idx)
+    }
+    lys_expr(ctx, nodes, idx)
+    return 0
+}
+
+pulse lys_probe(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom scrutinee_ty: str = lys_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return 0 }
+    if scrutinee_ty == "void" || scrutinee_ty == "" {
+        lys_fail(ctx, f"probe on {scrutinee_ty}")
+        return 0
+    }
+    atom slot: int = ctx.next_slot
+    ctx.next_slot += 1
+    if scrutinee_ty == "float" {
+        lys_movsd_store_rbp(ctx, 0, lys_slot_disp(slot))
+    } else {
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+    }
+    atom merge_label: int = lys_new_label(ctx)
+    shadow arm: int = node.b
+    while arm >= 0 {
+        atom arm_node = nodes.get(arm)
+        atom pattern: str = arm_node.text
+        atom paren: int = str_find(pattern, "(")
+        shadow head: str = pattern
+        if paren >= 0 { head = pattern.slice(0, paren) }
+        shadow variant_box: Vec<str> = spawn Vec<str> {}
+        shadow pattern_enum: str = ""
+        if head != "_" {
+            pattern_enum = lys_pattern_enum(ctx, head, variant_box)
+        }
+        // Arm test: bool in rax.
+        if head == "_" {
+            lys_mov_imm32(ctx, LYS_RAX, 1)
+        } elif pattern_enum != "" {
+            if scrutinee_ty != pattern_enum {
+                lys_fail(ctx, f"probe pattern {pattern} on {scrutinee_ty}")
+                return 0
+            }
+            atom variant: str = variant_box.get(0)
+            atom variant_index: int = lys_variant_index(ctx, pattern_enum, variant)
+            if variant_index < 0 {
+                lys_fail(ctx, f"probe variant {pattern_enum}.{variant}")
+                return 0
+            }
+            lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+            lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+            lys_e(ctx, 72)
+            lys_e(ctx, 61)
+            lys_e32(ctx, variant_index)
+            lys_setcc_rax(ctx, 4)
+        } else {
+            if lys_is_aggregate(ctx, scrutinee_ty) {
+                lys_fail(ctx, f"probe pattern {pattern} on {scrutinee_ty}")
+                return 0
+            }
+            if scrutinee_ty == "float" {
+                lys_movsd_load_rbp(ctx, 0, lys_slot_disp(slot))
+            } else {
+                lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+            }
+            lys_push_value_word(ctx, scrutinee_ty)
+            atom literal_ty: str = lys_pattern_literal(ctx, pattern)
+            if ctx.error != "" { return 0 }
+            if literal_ty == "" {
+                lys_fail(ctx, f"probe pattern {pattern}")
+                return 0
+            }
+            lys_convert(ctx, literal_ty, scrutinee_ty)
+            if ctx.error != "" { return 0 }
+            lys_push_value_word(ctx, scrutinee_ty)
+            lys_compare_values_stack(ctx, nodes, "==", scrutinee_ty)
+            if ctx.error != "" { return 0 }
+            lys_drop_stack(ctx, 16)
+        }
+        atom arm_label: int = lys_new_label(ctx)
+        atom next_label: int = lys_new_label(ctx)
+        lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+        lys_jcc(ctx, 4, next_label)
+        lys_bind_label(ctx, arm_label)
+        atom mark: int = ctx.loc_name.len()
+        if pattern_enum != "" && arm_node.aux != "" {
+            atom variant: str = variant_box.get(0)
+            atom payload: Vec<str> = lys_variant_payload(ctx, pattern_enum, variant)
+            atom bindings: Vec<str> = str_split(arm_node.aux, ",")
+            if bindings.len() > payload.len() {
+                lys_fail(ctx, f"probe pattern {pattern} bindings")
+                return 0
+            }
+            shadow bi: int = 0
+            while bi < bindings.len() {
+                atom binding: str = lys_trim(bindings.get(bi))
+                if binding != "" && binding != "_" {
+                    atom payload_ty: str = payload.get(bi)
+                    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+                    lys_load_payload(ctx, payload_ty, bi)
+                    atom binding_slot: int = ctx.next_slot
+                    ctx.next_slot += 1
+                    ctx.loc_name.push(binding)
+                    ctx.loc_ty.push(payload_ty)
+                    ctx.loc_slot.push(binding_slot)
+                    ctx.loc_ref.push(0)
+                    lys_store_slot_value(ctx, nodes, payload_ty, lys_slot_disp(binding_slot), -1)
+                    if ctx.error != "" { return 0 }
+                }
+                bi += 1
+            }
+        }
+        lys_arm_body(ctx, nodes, arm_node.a)
+        lys_scope_truncate(ctx, mark)
+        if ctx.error != "" { return 0 }
+        lys_jmp(ctx, merge_label)
+        lys_bind_label(ctx, next_label)
+        arm = arm_node.c
+    }
+    lys_bind_label(ctx, merge_label)
+    return 0
+}
