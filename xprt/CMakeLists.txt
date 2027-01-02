@@ -4,7 +4,7 @@
 # ============================================================
 cmake_minimum_required(VERSION 3.18)
 
-add_library(xprt STATIC xprt.c)
+add_library(xprt STATIC xprt.c xprt_numeric.c)
 target_include_directories(xprt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 if(WIN32)
     # The net primitives are Winsock2-backed; PUBLIC so every
