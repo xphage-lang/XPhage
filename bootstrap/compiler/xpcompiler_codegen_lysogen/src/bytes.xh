@@ -194,6 +194,16 @@ forge LysCtx {
     need_panic: int = 0
     need_panic_msg: int = 0
     need_vortex: int = 0
+    need_fmt_uint: int = 0
+    need_str_dup: int = 0
+    need_str_byte_at: int = 0
+    need_str_char_at: int = 0
+    need_str_char_len_at: int = 0
+    need_str_slice: int = 0
+    need_task_box: int = 0
+    need_args_init: int = 0
+    need_str_cmp: int = 0
+    need_beam_str: int = 0
     fn_strcat: int = -1
     fn_fmt_int: int = -1
     fn_fmt_float: int = -1
@@ -204,6 +214,17 @@ forge LysCtx {
     fn_vortex_pop: int = -1
     fn_vortex_setjmp: int = -1
     fn_vortex_throw: int = -1
+    fn_fmt_uint: int = -1
+    fn_str_dup: int = -1
+    fn_str_oob: int = -1
+    fn_str_byte_at: int = -1
+    fn_str_char_at: int = -1
+    fn_str_char_len_at: int = -1
+    fn_str_slice: int = -1
+    fn_task_trampoline: int = -1
+    fn_task_box: int = -1
+    fn_str_cmp: int = -1
+    fn_beam_str: int = -1
     // Per-type copy/assign/compare helper functions
     // (forge.xh): requested keys ("copy|<ty>",
     // "assign|<ty>", "cmp|<op>|<ty>") and their function
@@ -447,10 +468,19 @@ pulse lys_pool_str(ctx: mut_ref LysCtx, bytes: ref Vec<int>) -> int {
         }
         i += 1
     }
-    atom off: int = ctx.rodata.len()
+    // A str value points at its bytes with the byte length
+    // in the i64 header just before them and a NUL after,
+    // so binary payloads keep their length exactly as
+    // stage 0's std::string does.
+    atom off: int = ctx.rodata.len() + 8
     ctx.pool_start.push(ctx.pool_all.len())
     ctx.pool_len.push(bytes.len())
     ctx.pool_off.push(off)
+    shadow h: int = 0
+    while h < 8 {
+        ctx.rodata.push((bytes.len() >> (h * 8)) & 255)
+        h += 1
+    }
     shadow j: int = 0
     while j < bytes.len() {
         ctx.pool_all.push(bytes.get(j))
