@@ -1,0 +1,1011 @@
+// xpcompiler_mir_build/xpir_bce -- proof-based bounds-check
+// elimination over the emitted XPIR dump, mirroring stage
+// 0's ir_bce must-analysis: upper facts (index < len(vec)),
+// lower facts (index >= 0), counted-loop below facts and
+// len-at-least facts, intersected at CFG joins, killed by
+// stores, shrinking container operations, unknown calls,
+// closure calls and capsule exits. A Vec get/at is
+// rewritten to the unchecked form only when lower and
+// upper are both proven; the counts feed the layout
+// report's proof line. Function summaries (may-mutate-
+// globals, ref parameters) are not in the dump text, so
+// the emitter records them in the context while lowering.
+
+forge BceInstr {
+    dest: str = ""
+    op: str = ""
+    operands: Vec<str> = spawn Vec<str> {}
+    ty: str = ""
+    extra: str = ""
+    block: int = 0
+    line_index: int = 0
+}
+
+forge BceBlock {
+    label: str = ""
+    first: int = 0
+    count: int = 0
+}
+
+forge BceFacts {
+    upper: Vec<str> = spawn Vec<str> {}
+    lower: Vec<str> = spawn Vec<str> {}
+    below: Vec<str> = spawn Vec<str> {}
+    len_at_least: Vec<str> = spawn Vec<str> {}
+}
+
+forge BceFunction {
+    name: str = ""
+    param_names: Vec<str> = spawn Vec<str> {}
+    instrs: Vec<BceInstr> = spawn Vec<BceInstr> {}
+    blocks: Vec<BceBlock> = spawn Vec<BceBlock> {}
+    ident_names: Vec<str> = spawn Vec<str> {}
+    ident_vals: Vec<str> = spawn Vec<str> {}
+}
+
+pulse bce_contains(list: ref Vec<str>, value: str) -> bool {
+    shadow i: int = 0
+    while i < list.len() {
+        if list.get(i) == value { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse bce_add(list: mut_ref Vec<str>, value: str) -> int {
+    if !bce_contains(list, value) { list.push(value) }
+    return list.len()
+}
+
+pulse bce_facts_equal(a: ref BceFacts, b: ref BceFacts) -> bool {
+    if a.upper.len() != b.upper.len() || a.lower.len() != b.lower.len() { return false }
+    if a.below.len() != b.below.len() || a.len_at_least.len() != b.len_at_least.len() { return false }
+    shadow i: int = 0
+    while i < a.upper.len() {
+        if !bce_contains(b.upper, a.upper.get(i)) { return false }
+        i += 1
+    }
+    i = 0
+    while i < a.lower.len() {
+        if !bce_contains(b.lower, a.lower.get(i)) { return false }
+        i += 1
+    }
+    i = 0
+    while i < a.below.len() {
+        if !bce_contains(b.below, a.below.get(i)) { return false }
+        i += 1
+    }
+    i = 0
+    while i < a.len_at_least.len() {
+        if !bce_contains(b.len_at_least, a.len_at_least.get(i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+pulse bce_intersect(a: ref BceFacts, b: ref BceFacts) -> BceFacts {
+    shadow out: BceFacts = spawn BceFacts {}
+    shadow i: int = 0
+    while i < a.upper.len() {
+        if bce_contains(b.upper, a.upper.get(i)) { out.upper.push(a.upper.get(i)) }
+        i += 1
+    }
+    i = 0
+    while i < a.lower.len() {
+        if bce_contains(b.lower, a.lower.get(i)) { out.lower.push(a.lower.get(i)) }
+        i += 1
+    }
+    i = 0
+    while i < a.below.len() {
+        if bce_contains(b.below, a.below.get(i)) { out.below.push(a.below.get(i)) }
+        i += 1
+    }
+    i = 0
+    while i < a.len_at_least.len() {
+        if bce_contains(b.len_at_least, a.len_at_least.get(i)) { out.len_at_least.push(a.len_at_least.get(i)) }
+        i += 1
+    }
+    return out
+}
+
+pulse bce_kill_list(list: mut_ref Vec<str>, id: str, pair: bool) -> int {
+    shadow kept: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < list.len() {
+        atom entry: str = list.get(i)
+        shadow hit: bool = false
+        if pair {
+            atom tab: int = str_find(entry, "\t")
+            shadow first: str = entry
+            shadow second: str = ""
+            if tab >= 0 {
+                first = entry.slice(0, tab)
+                second = entry.slice(tab + 1, entry.len())
+            }
+            if first == id || second == id { hit = true }
+            if str_starts_with(first, f"{id}.") || str_starts_with(second, f"{id}.") { hit = true }
+        } else {
+            if entry == id || str_starts_with(entry, f"{id}.") { hit = true }
+        }
+        if !hit { kept.push(entry) }
+        i += 1
+    }
+    shadow j: int = 0
+    while list.len() > 0 { shadow popped: str = list.pop() }
+    while j < kept.len() {
+        list.push(kept.get(j))
+        j += 1
+    }
+    return list.len()
+}
+
+pulse bce_kill_id(facts: mut_ref BceFacts, id: str) -> int {
+    bce_kill_list(facts.upper, id, true)
+    bce_kill_list(facts.lower, id, false)
+    bce_kill_list(facts.below, id, true)
+    bce_kill_list(facts.len_at_least, id, true)
+    return 0
+}
+
+pulse bce_clear(facts: mut_ref BceFacts) -> int {
+    facts.upper = spawn Vec<str> {}
+    facts.lower = spawn Vec<str> {}
+    facts.below = spawn Vec<str> {}
+    facts.len_at_least = spawn Vec<str> {}
+    return 0
+}
+
+pulse bce_root(id: str) -> str {
+    atom dot: int = str_find(id, ".")
+    if dot >= 0 { return id.slice(0, dot) }
+    return id
+}
+
+pulse bce_kill_globals(facts: mut_ref BceFacts, globals: ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < globals.len() {
+        bce_kill_id(facts, globals.get(i))
+        i += 1
+    }
+    return 0
+}
+
+pulse bce_parse_const(text: str, out: mut_ref Vec<int>) -> bool {
+    if text == "" || str_starts_with(text, "%") { return false }
+    shadow i: int = 0
+    shadow negative: bool = false
+    if text.byte_at(0) == 45u8 {
+        negative = true
+        i = 1
+    }
+    if i >= text.len() { return false }
+    shadow value: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b < 48 || b > 57 { return false }
+        value = value * 10 + b - 48
+        i += 1
+    }
+    if negative { value = 0 - value }
+    out.push(value)
+    return true
+}
+
+pulse bce_split_words(text: str, out: mut_ref Vec<str>) -> int {
+    shadow start: int = 0
+    shadow i: int = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte_at(i) == 32u8 {
+            if i > start { out.push(text.slice(start, i)) }
+            start = i + 1
+        }
+        i += 1
+    }
+    return out.len()
+}
+
+// Parse one dump line into an instruction; false for
+// headers, labels, globals, type declarations and the
+// makeclosure extra lines.
+pulse bce_parse_line(line: str, instr: mut_ref BceInstr) -> bool {
+    if !str_starts_with(line, "  ") { return false }
+    shadow rest: str = str_trim(line)
+    if rest == "" { return false }
+    atom eq: int = str_find(rest, " = ")
+    if eq > 0 {
+        instr.dest = rest.slice(0, eq)
+        rest = rest.slice(eq + 3, rest.len())
+    }
+    shadow segments: Vec<str> = spawn Vec<str> {}
+    shadow start: int = 0
+    shadow i: int = 0
+    while i <= rest.len() {
+        if i == rest.len() || (i + 2 < rest.len() && rest.slice(i, i + 3) == " ; ") {
+            segments.push(rest.slice(start, i))
+            start = i + 3
+            i += 2
+        }
+        i += 1
+    }
+    if segments.len() == 0 { return false }
+    shadow words: Vec<str> = spawn Vec<str> {}
+    bce_split_words(segments.get(0), words)
+    if words.len() == 0 { return false }
+    instr.op = words.get(0)
+    shadow w: int = 1
+    while w < words.len() {
+        instr.operands.push(words.get(w))
+        w += 1
+    }
+    shadow s: int = 1
+    while s < segments.len() {
+        atom segment: str = segments.get(s)
+        if str_starts_with(segment, "ty=") {
+            instr.ty = segment.slice(3, segment.len())
+        } else { if str_starts_with(segment, "from=") {
+            shadow ignored: str = segment
+        } else {
+            if instr.extra != "" { instr.extra = f"{instr.extra} ; " }
+            instr.extra = f"{instr.extra}{segment}"
+        } }
+        s += 1
+    }
+    return true
+}
+
+pulse bce_coll_method(extra: str) -> str {
+    if str_starts_with(extra, "$coll:") { return extra.slice(6, extra.len()) }
+    if str_starts_with(extra, "$collptr:") { return extra.slice(9, extra.len()) }
+    return ""
+}
+
+pulse bce_id_of(ident_names: ref Vec<str>, ident_vals: ref Vec<str>, operand: str) -> str {
+    if !str_starts_with(operand, "%") { return operand }
+    atom name: str = operand.slice(1, operand.len())
+    shadow i: int = ident_names.len() - 1
+    while i >= 0 {
+        if ident_names.get(i) == name { return ident_vals.get(i) }
+        i -= 1
+    }
+    return name
+}
+
+pulse bce_def_index(instrs: ref Vec<BceInstr>, dest: str) -> int {
+    shadow i: int = instrs.len() - 1
+    while i >= 0 {
+        if instrs.get(i).dest == dest { return i }
+        i -= 1
+    }
+    return -1
+}
+
+pulse bce_len_vec(instrs: ref Vec<BceInstr>, ident_names: ref Vec<str>, ident_vals: ref Vec<str>, operand: str, out: mut_ref Vec<str>) -> bool {
+    if !str_starts_with(operand, "%") { return false }
+    atom def: int = bce_def_index(instrs, operand)
+    if def < 0 { return false }
+    atom instr = instrs.get(def)
+    if instr.op != "call" { return false }
+    atom method: str = bce_coll_method(instr.extra)
+    if method != "len" && method != "size" { return false }
+    if !str_starts_with(instr.ty, "Vec<") { return false }
+    if instr.operands.len() == 0 { return false }
+    out.push(bce_id_of(ident_names, ident_vals, instr.operands.get(0)))
+    return true
+}
+
+pulse bce_operand_nonneg(instrs: ref Vec<BceInstr>, ident_names: ref Vec<str>, ident_vals: ref Vec<str>, nonneg: ref Vec<str>, operand: str) -> bool {
+    shadow const_out: Vec<int> = spawn Vec<int> {}
+    if bce_parse_const(operand, const_out) { return const_out.get(0) >= 0 }
+    if !str_starts_with(operand, "%") { return false }
+    if bce_contains(nonneg, bce_id_of(ident_names, ident_vals, operand)) { return true }
+    shadow vec_out: Vec<str> = spawn Vec<str> {}
+    return bce_len_vec(instrs, ident_names, ident_vals, operand, vec_out)
+}
+
+pulse bce_is_pure(extra: str) -> bool {
+    return extra == "$cast" || extra == "iter_has_next" || extra == "xp_to_string" || extra == "xp_str_len" || extra == "xp_str_char_len_at" || extra == "panic"
+}
+
+// One instruction's effect on facts. When mark is set, a
+// proven get is recorded in rewritten (line indices) and
+// counted in counts [eliminated, total].
+pulse bce_transfer(instrs: ref Vec<BceInstr>, instr: BceInstr, ident_names: ref Vec<str>, ident_vals: ref Vec<str>, nonneg: ref Vec<str>, globals: ref Vec<str>, fn_names: ref Vec<str>, fn_known: ref Vec<bool>, fn_mutates: ref Vec<bool>, fn_kills: ref Vec<bool>, fn_refs: ref Vec<str>, facts: mut_ref BceFacts, mark: bool, rewritten: mut_ref Vec<int>, counts: mut_ref Vec<int>) -> int {
+    shadow method: str = ""
+    if instr.op == "call" { method = bce_coll_method(instr.extra) }
+    if method != "" && (method == "get" || method == "at") && str_starts_with(instr.ty, "Vec<") && instr.operands.len() >= 2 {
+        atom vec_id: str = bce_id_of(ident_names, ident_vals, instr.operands.get(0))
+        atom idx_id: str = bce_id_of(ident_names, ident_vals, instr.operands.get(1))
+        shadow const_out: Vec<int> = spawn Vec<int> {}
+        atom idx_const: bool = bce_parse_const(instr.operands.get(1), const_out)
+        shadow lower: bool = bce_operand_nonneg(instrs, ident_names, ident_vals, nonneg, instr.operands.get(1)) || bce_contains(facts.lower, idx_id)
+        shadow upper: bool = bce_contains(facts.upper, f"{idx_id}\t{vec_id}")
+        if !upper {
+            shadow bi: int = 0
+            while bi < facts.below.len() {
+                atom entry: str = facts.below.get(bi)
+                atom tab: int = str_find(entry, "\t")
+                if tab > 0 && entry.slice(0, tab) == idx_id {
+                    shadow bound_out: Vec<int> = spawn Vec<int> {}
+                    if bce_parse_const(entry.slice(tab + 1, entry.len()), bound_out) {
+                        shadow li: int = 0
+                        while li < facts.len_at_least.len() {
+                            atom len_entry: str = facts.len_at_least.get(li)
+                            atom len_tab: int = str_find(len_entry, "\t")
+                            if len_tab > 0 && len_entry.slice(0, len_tab) == vec_id {
+                                shadow n_out: Vec<int> = spawn Vec<int> {}
+                                if bce_parse_const(len_entry.slice(len_tab + 1, len_entry.len()), n_out) && n_out.get(0) >= bound_out.get(0) {
+                                    upper = true
+                                }
+                            }
+                            li += 1
+                        }
+                    }
+                }
+                bi += 1
+            }
+        }
+        if mark {
+            counts.set(1, counts.get(1) + 1)
+            if lower && upper && (!idx_const || const_out.get(0) >= 0) {
+                rewritten.push(instr.line_index)
+                counts.set(0, counts.get(0) + 1)
+            }
+        }
+        if !idx_const {
+            bce_add(facts.upper, f"{idx_id}\t{vec_id}")
+            bce_add(facts.lower, idx_id)
+        } else { if const_out.get(0) >= 0 {
+            bce_add(facts.len_at_least, f"{vec_id}\t{const_out.get(0) + 1}")
+        } }
+        return 0
+    }
+    if method != "" {
+        if method == "len" || method == "size" || method == "is_empty" || method == "has" || method == "get_or" || method == "keys" || method == "values" || method == "to_vec" || method == "push" || method == "add" || method == "reserve" || method == "set" || method == "get_unchecked" || method == "at_unchecked" || method == "get" || method == "at" {
+            return 0
+        }
+        if instr.operands.len() > 0 {
+            bce_kill_id(facts, bce_id_of(ident_names, ident_vals, instr.operands.get(0)))
+        }
+        return 0
+    }
+    if instr.op == "store" {
+        if instr.operands.len() == 2 {
+            bce_kill_id(facts, bce_id_of(ident_names, ident_vals, instr.operands.get(1)))
+        }
+        return 0
+    }
+    if instr.op == "call" || instr.op == "tailcall" {
+        if bce_is_pure(instr.extra) { return 0 }
+        shadow fn_index: int = -1
+        shadow i: int = 0
+        while i < fn_names.len() {
+            if fn_names.get(i) == instr.extra { fn_index = i }
+            i += 1
+        }
+        if fn_index < 0 || !fn_known.get(fn_index) || fn_kills.get(fn_index) {
+            bce_clear(facts)
+            return 0
+        }
+        atom refs: str = fn_refs.get(fn_index)
+        i = 0
+        while i < refs.len() && i < instr.operands.len() {
+            if refs.byte_at(i) == 49u8 {
+                bce_kill_id(facts, bce_id_of(ident_names, ident_vals, instr.operands.get(i)))
+            }
+            i += 1
+        }
+        if fn_mutates.get(fn_index) { bce_kill_globals(facts, globals) }
+        return 0
+    }
+    if instr.op == "callclosure" || instr.op == "capsule_exit" {
+        bce_clear(facts)
+        return 0
+    }
+    return 0
+}
+
+pulse bce_edge_facts(instrs: ref Vec<BceInstr>, block: BceBlock, ident_names: ref Vec<str>, ident_vals: ref Vec<str>, on_true: mut_ref BceFacts, on_false: mut_ref BceFacts) -> int {
+    if block.count == 0 { return 0 }
+    atom last = instrs.get(block.first + block.count - 1)
+    if last.op != "brcond" || last.operands.len() == 0 { return 0 }
+    atom def: int = bce_def_index(instrs, last.operands.get(0))
+    if def < 0 { return 0 }
+    atom cmp = instrs.get(def)
+    if cmp.operands.len() != 2 { return 0 }
+    atom a: str = cmp.operands.get(0)
+    atom b: str = cmp.operands.get(1)
+    shadow vec_out: Vec<str> = spawn Vec<str> {}
+    if bce_len_vec(instrs, ident_names, ident_vals, b, vec_out) {
+        shadow const_out: Vec<int> = spawn Vec<int> {}
+        if !bce_parse_const(a, const_out) {
+            if cmp.op == "lt" { bce_add(on_true.upper, f"{bce_id_of(ident_names, ident_vals, a)}\t{vec_out.get(0)}") }
+            if cmp.op == "ge" { bce_add(on_false.upper, f"{bce_id_of(ident_names, ident_vals, a)}\t{vec_out.get(0)}") }
+        }
+    } else {
+        shadow vec_out2: Vec<str> = spawn Vec<str> {}
+        if bce_len_vec(instrs, ident_names, ident_vals, a, vec_out2) {
+            shadow const_out: Vec<int> = spawn Vec<int> {}
+            if !bce_parse_const(b, const_out) {
+                if cmp.op == "gt" { bce_add(on_true.upper, f"{bce_id_of(ident_names, ident_vals, b)}\t{vec_out2.get(0)}") }
+                if cmp.op == "le" { bce_add(on_false.upper, f"{bce_id_of(ident_names, ident_vals, b)}\t{vec_out2.get(0)}") }
+            }
+        }
+    }
+    shadow const_b: Vec<int> = spawn Vec<int> {}
+    shadow const_a: Vec<int> = spawn Vec<int> {}
+    atom has_b: bool = bce_parse_const(b, const_b)
+    atom has_a: bool = bce_parse_const(a, const_a)
+    if has_b && const_b.get(0) == 0 {
+        if !has_a {
+            if cmp.op == "ge" { bce_add(on_true.lower, bce_id_of(ident_names, ident_vals, a)) }
+            if cmp.op == "lt" { bce_add(on_false.lower, bce_id_of(ident_names, ident_vals, a)) }
+        }
+    } else { if has_a && const_a.get(0) == 0 {
+        if !has_b {
+            if cmp.op == "le" { bce_add(on_true.lower, bce_id_of(ident_names, ident_vals, b)) }
+            if cmp.op == "gt" { bce_add(on_false.lower, bce_id_of(ident_names, ident_vals, b)) }
+        }
+    } }
+    if has_b && !has_a {
+        atom cv: int = const_b.get(0)
+        if cmp.op == "lt" { bce_add(on_true.below, f"{bce_id_of(ident_names, ident_vals, a)}\t{cv}") }
+        if cmp.op == "le" { bce_add(on_true.below, f"{bce_id_of(ident_names, ident_vals, a)}\t{cv + 1}") }
+        if cmp.op == "ge" { bce_add(on_false.below, f"{bce_id_of(ident_names, ident_vals, a)}\t{cv}") }
+        if cmp.op == "gt" { bce_add(on_false.below, f"{bce_id_of(ident_names, ident_vals, a)}\t{cv + 1}") }
+    } else { if has_a && !has_b {
+        atom cv: int = const_a.get(0)
+        if cmp.op == "gt" { bce_add(on_true.below, f"{bce_id_of(ident_names, ident_vals, b)}\t{cv}") }
+        if cmp.op == "ge" { bce_add(on_true.below, f"{bce_id_of(ident_names, ident_vals, b)}\t{cv + 1}") }
+        if cmp.op == "le" { bce_add(on_false.below, f"{bce_id_of(ident_names, ident_vals, b)}\t{cv}") }
+        if cmp.op == "lt" { bce_add(on_false.below, f"{bce_id_of(ident_names, ident_vals, b)}\t{cv + 1}") }
+    } }
+    shadow vec_b: Vec<str> = spawn Vec<str> {}
+    if bce_len_vec(instrs, ident_names, ident_vals, b, vec_b) && has_a {
+        atom cv: int = const_a.get(0)
+        if cmp.op == "le" && cv > 0 { bce_add(on_true.len_at_least, f"{vec_b.get(0)}\t{cv}") }
+        if cmp.op == "lt" && cv + 1 > 0 { bce_add(on_true.len_at_least, f"{vec_b.get(0)}\t{cv + 1}") }
+        if cmp.op == "gt" && cv > 0 { bce_add(on_false.len_at_least, f"{vec_b.get(0)}\t{cv}") }
+        if cmp.op == "ge" && cv + 1 > 0 { bce_add(on_false.len_at_least, f"{vec_b.get(0)}\t{cv + 1}") }
+    } else {
+        shadow vec_a: Vec<str> = spawn Vec<str> {}
+        if bce_len_vec(instrs, ident_names, ident_vals, a, vec_a) && has_b {
+            atom cv: int = const_b.get(0)
+            if cmp.op == "ge" && cv > 0 { bce_add(on_true.len_at_least, f"{vec_a.get(0)}\t{cv}") }
+            if cmp.op == "gt" && cv + 1 > 0 { bce_add(on_true.len_at_least, f"{vec_a.get(0)}\t{cv + 1}") }
+            if cmp.op == "lt" && cv > 0 { bce_add(on_false.len_at_least, f"{vec_a.get(0)}\t{cv}") }
+            if cmp.op == "le" && cv + 1 > 0 { bce_add(on_false.len_at_least, f"{vec_a.get(0)}\t{cv + 1}") }
+        }
+    }
+    return 0
+}
+
+// A store source is provably non-negative when it is a
+// non-negative constant, a Vec len, a non-negative slot,
+// or such a value plus a non-negative constant.
+pulse bce_src_nonneg(instrs: ref Vec<BceInstr>, ident_names: ref Vec<str>, ident_vals: ref Vec<str>, nonneg: ref Vec<str>, src: str) -> bool {
+    if bce_operand_nonneg(instrs, ident_names, ident_vals, nonneg, src) { return true }
+    if !str_starts_with(src, "%") { return false }
+    atom def: int = bce_def_index(instrs, src)
+    if def < 0 { return false }
+    atom instr = instrs.get(def)
+    if instr.op != "add" || instr.operands.len() != 2 { return false }
+    shadow const_out: Vec<int> = spawn Vec<int> {}
+    if bce_parse_const(instr.operands.get(1), const_out) && const_out.get(0) >= 0 && bce_operand_nonneg(instrs, ident_names, ident_vals, nonneg, instr.operands.get(0)) { return true }
+    shadow const_out2: Vec<int> = spawn Vec<int> {}
+    if bce_parse_const(instr.operands.get(0), const_out2) && const_out2.get(0) >= 0 && bce_operand_nonneg(instrs, ident_names, ident_vals, nonneg, instr.operands.get(1)) { return true }
+    return false
+}
+
+// Run the analysis over one function and record rewritten
+// line indices plus counts.
+pulse bce_run_function(instrs: ref Vec<BceInstr>, blocks: ref Vec<BceBlock>, ident_names: ref Vec<str>, ident_vals: ref Vec<str>, globals: ref Vec<str>, fn_names: ref Vec<str>, fn_known: ref Vec<bool>, fn_mutates: ref Vec<bool>, fn_kills: ref Vec<bool>, fn_refs: ref Vec<str>, rewritten: mut_ref Vec<int>, counts: mut_ref Vec<int>) -> int {
+    if blocks.len() == 0 { return 0 }
+    // Non-negative slots: optimistic candidate set of every
+    // stored identity, dropped on any bad store.
+    shadow nonneg: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < instrs.len() {
+        atom instr = instrs.get(i)
+        if instr.op == "store" && instr.operands.len() == 2 && str_starts_with(instr.operands.get(1), "%") {
+            bce_add(nonneg, bce_id_of(ident_names, ident_vals, instr.operands.get(1)))
+        }
+        i += 1
+    }
+    shadow changed_nn: bool = true
+    while changed_nn {
+        changed_nn = false
+        i = 0
+        while i < instrs.len() {
+            atom instr = instrs.get(i)
+            if instr.op == "store" && instr.operands.len() == 2 {
+                atom dst: str = bce_id_of(ident_names, ident_vals, instr.operands.get(1))
+                if bce_contains(nonneg, dst) {
+                    shadow ok: bool = false
+                    atom extra: str = instr.extra
+                    if extra == "+=" {
+                        shadow const_out: Vec<int> = spawn Vec<int> {}
+                        ok = bce_parse_const(instr.operands.get(0), const_out) && const_out.get(0) >= 0
+                    } else { if extra == "-=" || extra == "*=" || extra == "/=" || extra == "%=" || extra == "&=" || extra == "|=" || extra == "^=" || extra == "<<=" || extra == ">>=" {
+                        ok = false
+                    } else {
+                        ok = bce_src_nonneg(instrs, ident_names, ident_vals, nonneg, instr.operands.get(0))
+                    } }
+                    if !ok {
+                        bce_kill_list(nonneg, dst, false)
+                        changed_nn = true
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    // Successor edges. Only the first terminator is a real
+    // edge; fallthrough when the block has no terminator.
+    shadow edge_from: Vec<int> = spawn Vec<int> {}
+    shadow edge_to: Vec<int> = spawn Vec<int> {}
+    shadow edge_facts: Vec<BceFacts> = spawn Vec<BceFacts> {}
+    shadow bi: int = 0
+    while bi < blocks.len() {
+        atom block = blocks.get(bi)
+        shadow has_term: bool = false
+        shadow ii: int = 0
+        while ii < block.count {
+            atom op: str = instrs.get(block.first + ii).op
+            if op == "br" || op == "brcond" || op == "ret" { has_term = true }
+            ii += 1
+        }
+        ii = 0
+        shadow stopped: bool = false
+        while ii < block.count && !stopped {
+            atom term = instrs.get(block.first + ii)
+            if term.op == "ret" {
+                stopped = true
+            } else { if term.op == "br" {
+                if term.operands.len() >= 1 {
+                    shadow target: int = bce_block_index(blocks, term.operands.get(0))
+                    if target >= 0 {
+                        edge_from.push(bi)
+                        edge_to.push(target)
+                        edge_facts.push(spawn BceFacts {})
+                    }
+                }
+                stopped = true
+            } else { if term.op == "brcond" {
+                if term.operands.len() >= 3 {
+                    shadow on_true: BceFacts = spawn BceFacts {}
+                    shadow on_false: BceFacts = spawn BceFacts {}
+                    bce_edge_facts(instrs, block, ident_names, ident_vals, on_true, on_false)
+                    shadow target_t: int = bce_block_index(blocks, term.operands.get(1))
+                    shadow target_f: int = bce_block_index(blocks, term.operands.get(2))
+                    if target_t >= 0 {
+                        edge_from.push(bi)
+                        edge_to.push(target_t)
+                        edge_facts.push(on_true)
+                    }
+                    if target_f >= 0 {
+                        edge_from.push(bi)
+                        edge_to.push(target_f)
+                        edge_facts.push(on_false)
+                    }
+                }
+                stopped = true
+            } } }
+            ii += 1
+        }
+        if !has_term && bi + 1 < blocks.len() {
+            edge_from.push(bi)
+            edge_to.push(bi + 1)
+            edge_facts.push(spawn BceFacts {})
+        }
+        bi += 1
+    }
+    // Universe for the optimistic initialisation.
+    shadow universe: BceFacts = spawn BceFacts {}
+    shadow idxs: Vec<str> = spawn Vec<str> {}
+    shadow vecs: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < instrs.len() {
+        atom instr = instrs.get(i)
+        shadow method: str = ""
+        if instr.op == "call" { method = bce_coll_method(instr.extra) }
+        if (method == "get" || method == "at") && instr.operands.len() >= 2 {
+            atom vec_id: str = bce_id_of(ident_names, ident_vals, instr.operands.get(0))
+            atom idx_id: str = bce_id_of(ident_names, ident_vals, instr.operands.get(1))
+            bce_add(universe.upper, f"{idx_id}\t{vec_id}")
+            bce_add(universe.lower, idx_id)
+            bce_add(idxs, idx_id)
+            bce_add(vecs, vec_id)
+            shadow const_out: Vec<int> = spawn Vec<int> {}
+            if bce_parse_const(instr.operands.get(1), const_out) {
+                bce_add_int(bounds, const_out.get(0) + 1)
+            }
+        }
+        if (instr.op == "lt" || instr.op == "le" || instr.op == "gt" || instr.op == "ge") && instr.operands.len() == 2 {
+            shadow const_a: Vec<int> = spawn Vec<int> {}
+            if bce_parse_const(instr.operands.get(0), const_a) {
+                bce_add_int(bounds, const_a.get(0))
+                bce_add_int(bounds, const_a.get(0) + 1)
+            }
+            shadow const_b: Vec<int> = spawn Vec<int> {}
+            if bce_parse_const(instr.operands.get(1), const_b) {
+                bce_add_int(bounds, const_b.get(0))
+                bce_add_int(bounds, const_b.get(0) + 1)
+            }
+        }
+        i += 1
+    }
+    shadow xi: int = 0
+    while xi < idxs.len() {
+        shadow bound_i: int = 0
+        while bound_i < bounds.len() {
+            bce_add(universe.below, f"{idxs.get(xi)}\t{bounds.get(bound_i)}")
+            bound_i += 1
+        }
+        xi += 1
+    }
+    xi = 0
+    while xi < vecs.len() {
+        shadow bound_i: int = 0
+        while bound_i < bounds.len() {
+            bce_add(universe.len_at_least, f"{vecs.get(xi)}\t{bounds.get(bound_i)}")
+            bound_i += 1
+        }
+        xi += 1
+    }
+    shadow in_facts: Vec<BceFacts> = spawn Vec<BceFacts> {}
+    shadow out_facts: Vec<BceFacts> = spawn Vec<BceFacts> {}
+    bi = 0
+    while bi < blocks.len() {
+        if bi == 0 {
+            in_facts.push(spawn BceFacts {})
+        } else {
+            in_facts.push(universe)
+        }
+        out_facts.push(universe)
+        bi += 1
+    }
+    shadow changed: bool = true
+    shadow rounds: int = 0
+    while changed && rounds < 100 {
+        changed = false
+        rounds += 1
+        bi = 0
+        while bi < blocks.len() {
+            if bi != 0 {
+                shadow merged: BceFacts = spawn BceFacts {}
+                shadow first_pred: bool = true
+                shadow ei: int = 0
+                while ei < edge_from.len() {
+                    if edge_to.get(ei) == bi {
+                        shadow incoming: BceFacts = out_facts.get(edge_from.get(ei))
+                        bce_union_into(incoming, edge_facts.get(ei))
+                        if first_pred {
+                            merged = incoming
+                            first_pred = false
+                        } else {
+                            merged = bce_intersect(merged, incoming)
+                        }
+                    }
+                    ei += 1
+                }
+                if !first_pred && !bce_facts_equal(merged, in_facts.get(bi)) {
+                    in_facts.set(bi, merged)
+                    changed = true
+                }
+            }
+            atom block = blocks.get(bi)
+            shadow facts: BceFacts = in_facts.get(bi)
+            shadow ii: int = 0
+            while ii < block.count {
+                bce_transfer(instrs, instrs.get(block.first + ii), ident_names, ident_vals, nonneg, globals, fn_names, fn_known, fn_mutates, fn_kills, fn_refs, facts, false, rewritten, counts)
+                ii += 1
+            }
+            if !bce_facts_equal(facts, out_facts.get(bi)) {
+                out_facts.set(bi, facts)
+                changed = true
+            }
+            bi += 1
+        }
+    }
+    bi = 0
+    while bi < blocks.len() {
+        atom block = blocks.get(bi)
+        shadow facts: BceFacts = in_facts.get(bi)
+        shadow ii: int = 0
+        while ii < block.count {
+            bce_transfer(instrs, instrs.get(block.first + ii), ident_names, ident_vals, nonneg, globals, fn_names, fn_known, fn_mutates, fn_kills, fn_refs, facts, true, rewritten, counts)
+            ii += 1
+        }
+        bi += 1
+    }
+    return 0
+}
+
+pulse bce_add_int(list: mut_ref Vec<int>, value: int) -> int {
+    shadow i: int = 0
+    while i < list.len() {
+        if list.get(i) == value { return list.len() }
+        i += 1
+    }
+    list.push(value)
+    return list.len()
+}
+
+pulse bce_block_index(blocks: ref Vec<BceBlock>, label: str) -> int {
+    shadow i: int = 0
+    while i < blocks.len() {
+        if blocks.get(i).label == label { return i }
+        i += 1
+    }
+    return -1
+}
+
+pulse bce_union_into(target: mut_ref BceFacts, source: BceFacts) -> int {
+    shadow i: int = 0
+    while i < source.upper.len() {
+        bce_add(target.upper, source.upper.get(i))
+        i += 1
+    }
+    i = 0
+    while i < source.lower.len() {
+        bce_add(target.lower, source.lower.get(i))
+        i += 1
+    }
+    i = 0
+    while i < source.below.len() {
+        bce_add(target.below, source.below.get(i))
+        i += 1
+    }
+    i = 0
+    while i < source.len_at_least.len() {
+        bce_add(target.len_at_least, source.len_at_least.get(i))
+        i += 1
+    }
+    return 0
+}
+
+pulse bce_is_mutating_method(method: str) -> bool {
+    return method == "push" || method == "pop" || method == "set" || method == "clear" || method == "remove" || method == "remove_at" || method == "reserve" || method == "add" || method == "insert" || method == "sort" || method == "reverse"
+}
+
+// Rewrite the whole dump: parse functions, compute the
+// per-pulse summaries stage 0 computes (may-mutate-globals
+// transitively, unbalanced capsule exit, ref parameters
+// recorded by the emitter), run the analysis per function
+// and flip proven gets to the unchecked form.
+// counts = [eliminated, total] across the module.
+pulse xpir_bce_rewrite(text: str, fn_ref_names: ref Vec<str>, fn_ref_flags: ref Vec<str>, counts: mut_ref Vec<int>) -> str {
+    shadow lines: Vec<str> = spawn Vec<str> {}
+    shadow start: int = 0
+    shadow i: int = 0
+    while i < text.len() {
+        if text.byte_at(i) == 10u8 {
+            lines.push(text.slice(start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < text.len() { lines.push(text.slice(start, text.len())) }
+    shadow globals: Vec<str> = spawn Vec<str> {}
+    shadow functions: Vec<BceFunction> = spawn Vec<BceFunction> {}
+    shadow li: int = 0
+    while li < lines.len() {
+        atom line: str = lines.get(li)
+        if str_starts_with(line, "@global ") || str_starts_with(line, "@const ") {
+            atom at: int = str_find(line, " @")
+            if at >= 0 {
+                shadow rest: str = line.slice(at + 2, line.len())
+                atom space: int = str_find(rest, " ")
+                if space >= 0 { rest = rest.slice(0, space) }
+                globals.push(rest)
+            }
+        }
+        if (str_starts_with(line, "fn @") || str_starts_with(line, "async fn @")) && str_ends_with(line, "{") {
+            shadow function: BceFunction = spawn BceFunction {}
+            atom name_start: int = str_find(line, "@") + 1
+            atom paren: int = str_find(line, "(")
+            if paren > name_start {
+                function.name = line.slice(name_start, paren)
+                atom close: int = str_find(line, ") ->")
+                if close > paren + 1 {
+                    shadow params_text: str = line.slice(paren + 1, close)
+                    shadow param_start: int = 0
+                    shadow pi: int = 0
+                    while pi <= params_text.len() {
+                        if pi == params_text.len() || (pi + 1 < params_text.len() && params_text.slice(pi, pi + 2) == ", ") {
+                            atom param: str = params_text.slice(param_start, pi)
+                            shadow last_space: int = -1
+                            shadow ci: int = 0
+                            while ci < param.len() {
+                                if param.byte_at(ci) == 32u8 { last_space = ci }
+                                ci += 1
+                            }
+                            if last_space >= 0 && last_space + 2 <= param.len() {
+                                atom param_name: str = param.slice(last_space + 2, param.len())
+                                function.param_names.push(param_name)
+                                function.ident_names.push(param_name)
+                                function.ident_vals.push(param_name)
+                            }
+                            param_start = pi + 2
+                            pi += 1
+                        }
+                        pi += 1
+                    }
+                }
+            }
+            li += 1
+            while li < lines.len() && lines.get(li) != "}" {
+                atom inner: str = lines.get(li)
+                if inner != "" && !str_starts_with(inner, " ") && str_ends_with(inner, ":") {
+                    shadow block: BceBlock = spawn BceBlock {}
+                    block.label = inner.slice(0, inner.len() - 1)
+                    block.first = function.instrs.len()
+                    function.blocks.push(block)
+                } else {
+                    shadow instr: BceInstr = spawn BceInstr {}
+                    instr.line_index = li
+                    if bce_parse_line(inner, instr) {
+                        if function.blocks.len() > 0 {
+                            instr.block = function.blocks.len() - 1
+                            shadow last: BceBlock = function.blocks.get(function.blocks.len() - 1)
+                            last.count += 1
+                            function.blocks.set(function.blocks.len() - 1, last)
+                        }
+                        if (instr.op == "gep" || instr.op == "gepaddr") && instr.dest != "" && instr.operands.len() >= 1 && instr.extra != "" {
+                            function.ident_names.push(instr.dest.slice(1, instr.dest.len()))
+                            function.ident_vals.push(f"{bce_id_of(function.ident_names, function.ident_vals, instr.operands.get(0))}.{instr.extra}")
+                        }
+                        function.instrs.push(instr)
+                    }
+                }
+                li += 1
+            }
+            functions.push(function)
+        }
+        li += 1
+    }
+    shadow fn_names: Vec<str> = spawn Vec<str> {}
+    shadow fn_known: Vec<bool> = spawn Vec<bool> {}
+    shadow fn_mutates: Vec<bool> = spawn Vec<bool> {}
+    shadow fn_kills: Vec<bool> = spawn Vec<bool> {}
+    shadow fn_refs: Vec<str> = spawn Vec<str> {}
+    shadow fi: int = 0
+    while fi < functions.len() {
+        atom function = functions.get(fi)
+        fn_names.push(function.name)
+        shadow known: bool = function.blocks.len() > 0
+        fn_known.push(known)
+        shadow refs: str = ""
+        shadow ri: int = 0
+        while ri < fn_ref_names.len() {
+            if fn_ref_names.get(ri) == function.name { refs = fn_ref_flags.get(ri) }
+            ri += 1
+        }
+        fn_refs.push(refs)
+        shadow mutates: bool = false
+        shadow kills: bool = false
+        if known {
+            shadow capsule_depth: int = 0
+            shadow ii: int = 0
+            while ii < function.instrs.len() {
+                atom instr = function.instrs.get(ii)
+                if instr.op == "capsule_enter" {
+                    capsule_depth += 1
+                } else { if instr.op == "capsule_exit" {
+                    capsule_depth -= 1
+                    if capsule_depth < 0 { kills = true }
+                } else { if instr.op == "store" && instr.operands.len() == 2 {
+                    atom id: str = bce_id_of(function.ident_names, function.ident_vals, instr.operands.get(1))
+                    atom root: str = bce_root(id)
+                    if bce_contains(globals, root) {
+                        mutates = true
+                    } else { if !bce_contains(function.param_names, root) && !bce_contains(function.ident_names, root) && !str_starts_with(root, "$") && str_find(id, ".") >= 0 {
+                        mutates = true
+                    } }
+                } else { if instr.op == "callclosure" {
+                    mutates = true
+                } else { if instr.op == "call" || instr.op == "tailcall" {
+                    atom method: str = bce_coll_method(instr.extra)
+                    if method != "" {
+                        if bce_is_mutating_method(method) && instr.operands.len() > 0 {
+                            atom root: str = bce_root(bce_id_of(function.ident_names, function.ident_vals, instr.operands.get(0)))
+                            if bce_contains(globals, root) { mutates = true }
+                        }
+                    } else { if !bce_is_pure(instr.extra) && !bce_contains(fn_names, instr.extra) {
+                        mutates = true
+                    } }
+                } } } } }
+                ii += 1
+            }
+        }
+        fn_mutates.push(mutates)
+        fn_kills.push(kills)
+        fi += 1
+    }
+    // fn_names was still growing during the summary scan;
+    // a call to a later-defined pulse is known, so redo the
+    // unknown-callee leg now that every name is present.
+    fi = 0
+    while fi < functions.len() {
+        if fn_known.get(fi) && !fn_mutates.get(fi) {
+            atom function = functions.get(fi)
+            shadow ii: int = 0
+            while ii < function.instrs.len() {
+                atom instr = function.instrs.get(ii)
+                if (instr.op == "call" || instr.op == "tailcall") && bce_coll_method(instr.extra) == "" && !bce_is_pure(instr.extra) && !bce_contains(fn_names, instr.extra) {
+                    fn_mutates.set(fi, true)
+                }
+                ii += 1
+            }
+        }
+        fi += 1
+    }
+    shadow changed_sum: bool = true
+    while changed_sum {
+        changed_sum = false
+        fi = 0
+        while fi < functions.len() {
+            if fn_known.get(fi) {
+                atom function = functions.get(fi)
+                shadow ii: int = 0
+                while ii < function.instrs.len() {
+                    atom instr = function.instrs.get(ii)
+                    if instr.op == "call" || instr.op == "tailcall" {
+                        shadow ci: int = 0
+                        while ci < fn_names.len() {
+                            if fn_names.get(ci) == instr.extra {
+                                if (fn_mutates.get(ci) || !fn_known.get(ci)) && !fn_mutates.get(fi) {
+                                    fn_mutates.set(fi, true)
+                                    changed_sum = true
+                                }
+                                if fn_kills.get(ci) && !fn_kills.get(fi) {
+                                    fn_kills.set(fi, true)
+                                    changed_sum = true
+                                }
+                            }
+                            ci += 1
+                        }
+                    }
+                    ii += 1
+                }
+            }
+            fi += 1
+        }
+    }
+    shadow rewritten: Vec<int> = spawn Vec<int> {}
+    fi = 0
+    while fi < functions.len() {
+        atom function = functions.get(fi)
+        bce_run_function(function.instrs, function.blocks, function.ident_names, function.ident_vals, globals, fn_names, fn_known, fn_mutates, fn_kills, fn_refs, rewritten, counts)
+        fi += 1
+    }
+    shadow out: str = ""
+    li = 0
+    while li < lines.len() {
+        shadow line: str = lines.get(li)
+        shadow flip: bool = false
+        shadow ri: int = 0
+        while ri < rewritten.len() {
+            if rewritten.get(ri) == li { flip = true }
+            ri += 1
+        }
+        if flip {
+            if str_contains(line, "$coll:get") && !str_contains(line, "$coll:get_unchecked") {
+                line = str_replace(line, "$coll:get", "$coll:get_unchecked")
+            }
+            if str_contains(line, "$collptr:get") && !str_contains(line, "$collptr:get_unchecked") {
+                line = str_replace(line, "$collptr:get", "$collptr:get_unchecked")
+            }
+            if str_contains(line, "$coll:at") && !str_contains(line, "$coll:at_unchecked") {
+                line = str_replace(line, "$coll:at", "$coll:at_unchecked")
+            }
+            if str_contains(line, "$collptr:at") && !str_contains(line, "$collptr:at_unchecked") {
+                line = str_replace(line, "$collptr:at", "$collptr:at_unchecked")
+            }
+        }
+        out = f"{out}{line}\n"
+        li += 1
+    }
+    return out
+}
