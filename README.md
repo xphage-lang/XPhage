@@ -846,7 +846,7 @@ Found a vulnerability? Please disclose responsibly — either through GitHub's p
 
 **Report:** [github.com/xphage-lang/XPhage/security/advisories/new](https://github.com/xphage-lang/XPhage/security/advisories/new)
 
-**Email:** [aeoncorexbd@gmail.com](mailto:aeoncorexbd@gmail.com)
+**Email:** [contact@aeoncorex.eu.cc](mailto:contact@aeoncorex.eu.cc)
 
 Do **not** open public issues for security vulnerabilities.
 
