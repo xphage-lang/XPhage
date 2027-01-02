@@ -545,6 +545,140 @@ pulse main() -> int {
         print(libs_listing())
         return 0
     }
+    if session.command == "fmt" {
+        shadow rc: int = 0
+        shadow fi: int = 0
+        while fi < session.inputs.len() {
+            atom path: str = session.inputs.get(fi)
+            shadow src: str = ""
+            shadow read_ok: bool = false
+            probe io_read(path) {
+                diverge Result.Ok(t) -> { src = t read_ok = true }
+                diverge Result.Err(e) -> { read_ok = false }
+            }
+            if !read_ok {
+                eprint(f"fmt: cannot open {path}\n")
+                rc = 1
+            } else {
+                atom formatted: str = fmt_format_source(src)
+                if session.fmt_check {
+                    if formatted != src {
+                        beam f"would reformat {path}"
+                        rc = 1
+                    }
+                } else { if formatted != src {
+                    probe io_write(path, formatted) {
+                        diverge Result.Ok(n) -> { }
+                        diverge Result.Err(e) -> {
+                            eprint(f"fmt: cannot write {path}\n")
+                            rc = 1
+                        }
+                    }
+                } }
+            }
+            fi += 1
+        }
+        return rc
+    }
+    if session.command == "doc" {
+        if session.inputs.len() == 0 {
+            eprint("doc: no source files given\n")
+            return 1
+        }
+        shadow out_dir: str = session.out_dir
+        if out_dir == "" { out_dir = "docs-out" }
+        io_mkdir_all(out_dir)
+        shadow index_body: str = "<h1>API documentation</h1>\n<ul>\n"
+        shadow json: str = "{\n  \"generator\": \"xphage doc\",\n  \"version\": \"0.3.4\",\n  \"items\": ["
+        shadow first_json: bool = true
+        shadow total: int = 0
+        shadow fi: int = 0
+        while fi < session.inputs.len() {
+            atom path: str = session.inputs.get(fi)
+            shadow src: str = ""
+            shadow read_ok: bool = false
+            probe io_read(path) {
+                diverge Result.Ok(t) -> { src = t read_ok = true }
+                diverge Result.Err(e) -> { read_ok = false }
+            }
+            if !read_ok {
+                eprint(f"doc: cannot open {path}\n")
+                return 1
+            }
+            shadow items: Vec<DocItem> = spawn Vec<DocItem> {}
+            doc_extract(path, src, items)
+            shadow body: str = f"<h1>{doc_html_escape(path)}</h1>\n"
+            shadow ii: int = 0
+            while ii < items.len() {
+                atom item = items.get(ii)
+                total += 1
+                body = f"{body}<h2 id=\"{doc_html_escape(item.name)}\">"
+                body = f"{body}{doc_html_escape(item.name)} <span class=\"kind\">{doc_html_escape(item.kind)}</span></h2>\n"
+                body = f"{body}<div class=\"sig\">{doc_html_escape(item.signature)}</div>\n{doc_to_html(item.doc)}"
+                if !first_json { json = f"{json}," }
+                first_json = false
+                json = f"{json}\n    " + "{" + f"\"name\": \"{doc_json_escape(item.name)}\", \"kind\": \"{doc_json_escape(item.kind)}\", \"signature\": \"{doc_json_escape(item.signature)}\", \"file\": \"{doc_json_escape(item.file)}\", \"line\": {item.line}, \"page\": \"{doc_json_escape(doc_page_name(path))}\", \"anchor\": \"{doc_json_escape(item.name)}\"" + "}"
+                ii += 1
+            }
+            io_write(f"{out_dir}/{doc_page_name(path)}", doc_page(path, body))
+            index_body = f"{index_body}<li><a href=\"{doc_page_name(path)}\">"
+            index_body = f"{index_body}{doc_html_escape(path)}</a> ({items.len()} items)</li>\n"
+            fi += 1
+        }
+        index_body = f"{index_body}</ul>\n"
+        io_write(f"{out_dir}/index.html", doc_page("API documentation", index_body))
+        json = f"{json}\n  ]\n" + "}" + "\n"
+        io_write(f"{out_dir}/index.json", json)
+        beam f"doc: {total} items from {session.inputs.len()} file(s) -> {out_dir}/"
+        return 0
+    }
+    if session.command == "split" {
+        if session.inputs.len() == 0 {
+            eprint("split: no source file given\n")
+            return 1
+        }
+        atom path: str = session.inputs.get(0)
+        shadow src: str = ""
+        shadow read_ok: bool = false
+        probe io_read(path) {
+            diverge Result.Ok(t) -> { src = t read_ok = true }
+            diverge Result.Err(e) -> { read_ok = false }
+        }
+        if !read_ok {
+            eprint(f"split: cannot open {path}\n")
+            return 1
+        }
+        shadow toks: Vec<Token> = spawn Vec<Token> {}
+        shadow nodes: Vec<Node> = spawn Vec<Node> {}
+        shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+        lex(src, toks, diags)
+        atom module: int = parse_module(toks, nodes, diags)
+        if diags.len() > 0 {
+            eprint(f"split: parse failed for {path}\n")
+            return 1
+        }
+        shadow stem: str = doc_page_name(path)
+        stem = stem.slice(0, stem.len() - 5)
+        if str_ends_with(stem, "_xp") { stem = stem.slice(0, stem.len() - 3) }
+        atom parts: SplitParts = split_source(nodes, module, src, path, stem)
+        if session.dry_run {
+            print(f"\n\u{1b}[1;36m── .xh (Logic Layer) ──────────────────\u{1b}[0m\n{parts.logic}")
+            print(f"\n\u{1b}[1;36m── .xui (UI Layer) ───────────────────\u{1b}[0m\n{parts.ui}")
+            print(f"\n\u{1b}[1;36m── .xp0 (Execution Layer) ────────────\u{1b}[0m\n{parts.exec}")
+            return 0
+        }
+        shadow out_dir: str = session.out_dir
+        if out_dir == "" { out_dir = "." }
+        io_mkdir_all(out_dir)
+        if parts.logic_nodes > 0 { io_write(f"{out_dir}/{stem}.xh", parts.logic) }
+        if parts.ui_nodes > 0 { io_write(f"{out_dir}/{stem}.xui", parts.ui) }
+        if parts.exec_nodes > 0 { io_write(f"{out_dir}/{stem}.xp0", parts.exec) }
+        beam f"[split] {path} -> {stem}.xh {stem}.xui {stem}.xp0"
+        beam f"  Logic nodes    : {parts.logic_nodes}"
+        beam f"  UI nodes       : {parts.ui_nodes}"
+        beam f"  Execution nodes: {parts.exec_nodes}"
+        return 0
+    }
     if session.command == "unknown" {
         eprint(f"xpcompiler: unknown option `{session.explain_code}` (run `xpcompiler --help`)\n")
         return 2
