@@ -41,10 +41,13 @@ pulse lys_is_container(ty: str) -> bool {
     return lys_container_kind(ty) != ""
 }
 
-// A heap value rides as a ptr and deep-copies on every
-// value store: a forge/enum aggregate or a container.
+// A heap value rides as a ptr and copies on every value
+// store: a forge/enum aggregate, a container, or a
+// closure box (a shallow box copy over the shared
+// environment, so mutated captures stay shared).
 pulse lys_is_heap(ctx: ref LysCtx, ty: str) -> bool {
     if lys_is_container(ty) { return true }
+    if lys_is_closure_type(ty) { return true }
     return lys_is_aggregate(ctx, ty)
 }
 
@@ -70,6 +73,7 @@ pulse lys_normalize_type(ty: str) -> str {
     atom bare: str = lys_bare_type(ty)
     atom scalar: str = lys_norm_ty_quiet(bare)
     if scalar != "" { return scalar }
+    if lys_is_closure_type(bare) { return lys_normalize_closure(bare) }
     atom kind: str = lys_container_kind(bare)
     if kind != "" {
         atom args: Vec<str> = lys_container_args(bare)
@@ -165,6 +169,9 @@ pulse lys_validate_type(ctx: mut_ref LysCtx, ty: str, path: str, in_container: i
     atom bare: str = lys_bare_type(ty)
     atom scalar: str = lys_norm_ty_quiet(bare)
     if scalar != "" { return scalar }
+    if lys_is_closure_type(bare) {
+        return lys_closure_canon(ctx, bare, path)
+    }
     atom kind: str = lys_container_kind(bare)
     if kind != "" {
         atom args: Vec<str> = lys_container_args(bare)
