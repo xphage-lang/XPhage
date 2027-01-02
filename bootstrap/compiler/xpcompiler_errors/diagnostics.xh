@@ -1,6 +1,16 @@
 // xpcompiler_errors -- diagnostics as data (rustc_errors analogue).
 // Phases append Diag values; only the driver renders them, so a
 // future JSON/agent diagnostic mode reuses the same records.
+//
+// Rendering matches stage 0 (compiler/xphage_sema diagnostic.cpp)
+// byte for byte: the human form is the coloured rustc-style block
+// (header, --> location, source snippet with a ^^^ underline,
+// secondary span with --- markers, suggestion/help lines), the
+// plain form is stage 0's one-line lexer/parser/zone shape, and
+// --message-format=json is stage 0's rustc-style object with the
+// plain rendering in `rendered`. Colour is unconditional, as in
+// stage 0: its driver always formats with use_color=true, even
+// when stderr is piped.
 
 forge Diag {
     code: str = ""
@@ -11,21 +21,332 @@ forge Diag {
     // the build continues (XP3010-XP3014 zone findings and
     // XP3018 are warnings by default, as in stage 0).
     severity: str = "error"
+    // Stage 0's optional help line and suggested replacement
+    // ("" = absent; stage 0 renders suggestion before help).
+    help: str = ""
+    suggestion: str = ""
+    // Width of the ^^^ underline; 0 = derive (an identifier
+    // span underlines the identifier, anything else one caret,
+    // stage 0's default underline_len of 1).
+    underline: int = 0
+    // Secondary span ("previous definition here"), byte offsets
+    // into the same source; sec_lo < 0 = absent.
+    sec_lo: int = -1
+    sec_hi: int = -1
+    sec_label: str = ""
+    // Explicit line/column overrides (-1 = derive from lo/hi).
+    // Stage 0 AST nodes often carry a line-only span (col 0:
+    // a declaration, a statement) or a span starting past the
+    // construct (a call span at its first argument); matching
+    // its rendering means recording that span, not the precise
+    // token offset this compiler knows.
+    line: int = -1
+    col: int = -1
+    // Added to the derived column: stage 0's lexer records a
+    // punctuation token's column after the token, a word
+    // token's at its start, so parser diagnostics on
+    // punctuation carry the token length here.
+    col_delta: int = 0
+    end_line: int = -1
+    end_col: int = -1
+    sec_line: int = -1
+    sec_col: int = -1
+    // "rich" (sema block), "plain" (path:line:col: sev[code]: msg,
+    // lexer/parser), "plain-line" (path:line: sev[code]: msg,
+    // trust-zone findings) or "plain-msg" (message only, ~link
+    // and other driver-level errors stage 0 records as strings).
+    style: str = "rich"
+    // Emission-order rank for the driver's stage-0 ordering:
+    // 10 lexer/parser, 20 declaration collection (duplicates),
+    // 25 echo/FFI safety, 30 the check_program walk, 40 loan
+    // liveness. Within a rank, source order.
+    rank: int = 30
+}
+
+// Stage 0's phase rank for a code, when the emitter does not
+// set one explicitly.
+pulse diag_rank_for(code: str) -> int {
+    if code.len() >= 3 && code.slice(0, 3) == "XP1" { return 10 }
+    if code == "XP2010" || code == "XP2011" || code == "XP2021" { return 20 }
+    if code == "XP3015" || code == "XP3016" || code == "XP3017" || code == "XP3018" || code == "XP3019" { return 25 }
+    if code == "XP3020" || code == "XP3021" { return 40 }
+    return 30
+}
+
+pulse diag_push(diags: mut_ref Vec<Diag>, d: Diag) -> int {
+    shadow diag: Diag = d
+    if diag.rank == 30 { diag.rank = diag_rank_for(diag.code) }
+    // One fault, one diagnostic (stage 0's error() dedup):
+    // the same code, message and position reported by two
+    // checks is one fault. Warnings are not deduplicated.
+    if diag.severity != "warning" {
+        shadow i: int = 0
+        while i < diags.len() {
+            atom prev = diags.get(i)
+            if prev.severity != "warning" && prev.code == diag.code && prev.message == diag.message && prev.lo == diag.lo && prev.line == diag.line && prev.col == diag.col {
+                return diags.len()
+            }
+            i += 1
+        }
+    }
+    diags.push(diag)
+    return diags.len()
 }
 
 pulse diag_emit(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int) -> int {
-    diags.push(spawn Diag { code: code message: message lo: lo hi: hi })
-    return diags.len()
+    return diag_push(diags, spawn Diag { code: code message: message lo: lo hi: hi })
 }
 
 pulse diag_emit_warn(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int) -> int {
-    diags.push(spawn Diag { code: code message: message lo: lo hi: hi severity: "warning" })
-    return diags.len()
+    return diag_push(diags, spawn Diag { code: code message: message lo: lo hi: hi severity: "warning" })
 }
 
-pulse diag_render(source: str, file: str, d: Diag) -> str {
+// Error with stage 0's help line and an explicit underline.
+pulse diag_emit_help(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int, underline: int, help: str) -> int {
+    return diag_push(diags, spawn Diag { code: code message: message lo: lo hi: hi underline: underline help: help })
+}
+
+pulse diag_emit_warn_help(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int, underline: int, help: str) -> int {
+    return diag_push(diags, spawn Diag { code: code message: message lo: lo hi: hi underline: underline help: help severity: "warning" })
+}
+
+// Error at a stage-0 line-only span: the column is recorded
+// explicitly (usually 0) while the line derives from lo.
+pulse diag_emit_col(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int, underline: int, help: str, col: int) -> int {
+    return diag_push(diags, spawn Diag { code: code message: message lo: lo hi: hi underline: underline help: help col: col })
+}
+
+pulse diag_emit_warn_col(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int, underline: int, help: str, col: int) -> int {
+    return diag_push(diags, spawn Diag { code: code message: message lo: lo hi: hi underline: underline help: help col: col severity: "warning" })
+}
+
+// One-line diagnostic, stage 0's lexer/parser shape.
+pulse diag_emit_plain(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int) -> int {
+    return diag_push(diags, spawn Diag { code: code message: message lo: lo hi: hi style: "plain" })
+}
+
+// Lexer diagnostic: rank 9, ahead of the parser's 10 --
+// stage 0 returns lexer errors alone, never parsing.
+pulse diag_emit_lex(diags: mut_ref Vec<Diag>, message: str, lo: int, hi: int) -> int {
+    return diag_push(diags, spawn Diag { code: "XP1000" message: message lo: lo hi: hi style: "plain" rank: 9 })
+}
+
+// Trust-zone finding: path:line only, message carries the
+// stage-0 suffix the driver appends per mode (zone.xh).
+pulse diag_emit_zone(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int, severity: str) -> int {
+    return diag_push(diags, spawn Diag { code: code message: message lo: lo hi: hi style: "plain-line" severity: severity rank: 5 })
+}
+
+pulse diag_severity_color(severity: str) -> str {
+    if severity == "warning" { return "\x1b[1;33m" }
+    if severity == "note" { return "\x1b[1;36m" }
+    if severity == "help" { return "\x1b[1;32m" }
+    return "\x1b[1;31m"
+}
+
+// The text of 1-based line `line` in `source`, "" when the
+// line does not exist (stage 0 read_line over the file; here
+// the driver hands the renderer the source it checked).
+pulse diag_line_text(source: str, line: int) -> str {
+    if line < 1 { return "" }
+    shadow current: int = 1
+    shadow start: int = 0
+    shadow i: int = 0
+    while i < source.len() {
+        if source.byte_at(i) == 10u8 {
+            if current == line { return source.slice(start, i) }
+            current += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if current == line { return source.slice(start, source.len()) }
+    return ""
+}
+
+pulse diag_spaces(n: int) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < n {
+        out = f"{out} "
+        i += 1
+    }
+    return out
+}
+
+pulse diag_markers(n: int, marker: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < n {
+        out = f"{out}{marker}"
+        i += 1
+    }
+    return out
+}
+
+// Effective primary line/column: explicit override, else the
+// byte offset's position.
+pulse diag_pos(source: str, d: Diag) -> LineCol {
     atom lc = span_line_col(source, d.lo)
-    return f"{file}:{lc.line}:{lc.col}: {d.severity}[{d.code}]: {d.message}"
+    shadow line: int = lc.line
+    shadow col: int = lc.col
+    if d.line >= 0 { line = d.line }
+    if d.col >= 0 { col = d.col } else { col += d.col_delta }
+    return spawn LineCol { line: line col: col }
+}
+
+pulse diag_end_pos(source: str, d: Diag) -> LineCol {
+    atom lc = span_line_col(source, d.hi)
+    shadow line: int = lc.line
+    shadow col: int = lc.col
+    if d.end_line >= 0 { line = d.end_line }
+    if d.end_col >= 0 { col = d.end_col }
+    return spawn LineCol { line: line col: col }
+}
+
+pulse diag_underline_len(source: str, d: Diag) -> int {
+    if d.underline > 0 { return d.underline }
+    // An identifier span underlines the identifier (stage 0
+    // passes the name length at those sites); anything else
+    // is stage 0's single caret.
+    if d.hi > d.lo && d.hi <= source.len() {
+        shadow i: int = d.lo
+        shadow ident: bool = true
+        while i < d.hi {
+            atom c: int = cast(source.byte_at(i), int)
+            shadow ok: bool = false
+            if c >= 97 && c <= 122 { ok = true }
+            if c >= 65 && c <= 90 { ok = true }
+            if c >= 48 && c <= 57 { ok = true }
+            if c == 95 { ok = true }
+            if !ok { ident = false }
+            i += 1
+        }
+        if ident { return d.hi - d.lo }
+    }
+    return 1
+}
+
+// One span's snippet block, stage 0 render_snippet: gutter,
+// first line, underline; a multi-line span underlines the
+// first line to its end, elides whole lines with `...`, and
+// underlines the last line to the exclusive end column (or
+// to its last non-space character when no end column is
+// known). Nothing when the first line's text is unknown.
+pulse diag_snippet(source: str, line: int, col: int, end_line: int, end_col: int, underline: int, marker: str, color: str) -> str {
+    atom first: str = diag_line_text(source, line)
+    if first == "" { return "" }
+    shadow last: str = ""
+    shadow multi: bool = false
+    if end_line > line {
+        last = diag_line_text(source, end_line)
+        if last != "" { multi = true }
+    }
+    shadow gutter: int = f"{line}".len()
+    if multi && f"{end_line}".len() > gutter { gutter = f"{end_line}".len() }
+    shadow col0: int = 0
+    if col > 0 { col0 = col - 1 }
+    shadow reset: str = ""
+    if color != "" { reset = "\x1b[0m" }
+    shadow out: str = f"{diag_spaces(gutter)} |\n"
+    out = f"{out}{diag_spaces(gutter - f\"{line}\".len())}{line} | {first}\n"
+    if !multi {
+        out = f"{out}{color}{diag_spaces(gutter)} | {diag_spaces(col0)}{diag_markers(underline, marker)}{reset}\n"
+    } else {
+        shadow to_eol: int = 1
+        if col0 < first.len() { to_eol = first.len() - col0 }
+        out = f"{out}{color}{diag_spaces(gutter)} | {diag_spaces(col0)}{diag_markers(to_eol, marker)}{reset}\n"
+        if end_line > line + 1 {
+            out = f"{out}{diag_spaces(gutter)} ...\n"
+        }
+        out = f"{out}{diag_spaces(gutter - f\"{end_line}\".len())}{end_line} | {last}\n"
+        shadow tail: int = 0
+        if end_col > 1 {
+            tail = end_col - 1
+        } else {
+            tail = last.len()
+            while tail > 0 && (last.byte_at(tail - 1) == 32u8 || last.byte_at(tail - 1) == 9u8) {
+                tail -= 1
+            }
+            if tail == 0 { tail = 1 }
+        }
+        out = f"{out}{color}{diag_spaces(gutter)} | {diag_markers(tail, marker)}{reset}\n"
+    }
+    out = f"{out}{diag_spaces(gutter)} |\n"
+    return out
+}
+
+// The rich block, with or without colour. Ends with a
+// newline; the driver adds the blank line stage 0's driver
+// adds after a formatted diagnostic.
+pulse diag_render_rich(source: str, file: str, d: Diag, use_color: bool) -> str {
+    shadow color: str = ""
+    shadow reset: str = ""
+    shadow bold: str = ""
+    if use_color {
+        color = diag_severity_color(d.severity)
+        reset = "\x1b[0m"
+        bold = "\x1b[1m"
+    }
+    atom pos = diag_pos(source, d)
+    atom end_pos = diag_end_pos(source, d)
+    shadow shown_file: str = file
+    if shown_file == "" { shown_file = "<unknown>" }
+    shadow out: str = f"{color}{d.severity}"
+    if d.code != "" { out = f"{out}[{d.code}]" }
+    out = f"{out}{reset}{bold}: {d.message}{reset}\n"
+    out = f"{out}  --> {shown_file}:{pos.line}:{pos.col}\n"
+    out = f"{out}{diag_snippet(source, pos.line, pos.col, end_pos.line, end_pos.col, diag_underline_len(source, d), \"^\", color)}"
+    if d.sec_lo >= 0 {
+        atom sec_lc = span_line_col(source, d.sec_lo)
+        atom sec_end = span_line_col(source, d.sec_hi)
+        shadow sec_line: int = sec_lc.line
+        shadow sec_col: int = sec_lc.col
+        if d.sec_line >= 0 { sec_line = d.sec_line }
+        if d.sec_col >= 0 { sec_col = d.sec_col }
+        out = f"{out}  --> {shown_file}:{sec_line}:{sec_col}"
+        if d.sec_label != "" { out = f"{out} ({d.sec_label})" }
+        out = f"{out}\n"
+        out = f"{out}{diag_snippet(source, sec_line, sec_col, sec_end.line, sec_end.col, 1, \"-\", color)}"
+    }
+    shadow help_color: str = ""
+    if use_color { help_color = diag_severity_color("help") }
+    if d.suggestion != "" {
+        out = f"{out}  = {help_color}suggestion{reset}: replace with `{d.suggestion}`\n"
+    }
+    if d.help != "" {
+        out = f"{out}  = {help_color}help{reset}: {d.help}\n"
+    }
+    return out
+}
+
+// The unwrapped one-line text of a plain diagnostic (stage
+// 0's recorded error/warning string).
+pulse diag_plain_text(source: str, file: str, d: Diag) -> str {
+    if d.style == "plain-msg" { return d.message }
+    atom pos = diag_pos(source, d)
+    if d.style == "plain-line" {
+        return f"{file}:{pos.line}: {d.severity}[{d.code}]: {d.message}"
+    }
+    return f"{file}:{pos.line}:{pos.col}: {d.severity}[{d.code}]: {d.message}"
+}
+
+// Human rendering for the driver: rich blocks coloured as
+// stage 0, plain lines wrapped whole in the severity colour
+// (stage 0's driver red-wraps plain errors and yellow-wraps
+// plain warnings behind a `[warn] ` prefix). Rich text ends
+// with a newline, plain text does not; the driver appends
+// one newline either way, giving stage 0's blank line after
+// a rich block and none after a plain line.
+pulse diag_render(source: str, file: str, d: Diag) -> str {
+    if d.style == "rich" {
+        return diag_render_rich(source, file, d, true)
+    }
+    atom text: str = diag_plain_text(source, file, d)
+    if d.severity == "warning" {
+        return f"\x1b[1;33m[warn] {text}\x1b[0m"
+    }
+    return f"\x1b[1;31m{text}\x1b[0m"
 }
 
 pulse diag_json_escape(s: str) -> str {
@@ -41,26 +362,90 @@ pulse diag_json_escape(s: str) -> str {
             out = f"{out}\\r"
         } else { if c == 9 {
             out = f"{out}\\t"
+        } else { if c < 32 {
+            atom hex: str = "0123456789abcdef"
+            out = f"{out}\\u00{hex.slice(c / 16, c / 16 + 1)}{hex.slice(c % 16, c % 16 + 1)}"
         } else {
             out = f"{out}{s.slice(i, i + 1)}"
-        } } } } }
+        } } } } } }
         i += 1
     }
     return out
 }
 
+pulse diag_span_json(source: str, file: str, line: int, col: int, end_line: int, end_col: int, underline: int, primary: bool, label: str) -> str {
+    shadow shown_line: int = line
+    if shown_line == 0 { shown_line = 1 }
+    shadow shown_col: int = col
+    if shown_col == 0 { shown_col = 1 }
+    shadow shown_end_line: int = end_line
+    if shown_end_line == 0 { shown_end_line = shown_line }
+    shadow shown_end_col: int = end_col
+    if shown_end_col == 0 {
+        shadow width: int = underline
+        if width == 0 { width = 1 }
+        shown_end_col = shown_col + width
+    }
+    shadow primary_text: str = "false"
+    if primary { primary_text = "true" }
+    shadow label_text: str = "null"
+    if label != "" { label_text = f"\"{diag_json_escape(label)}\"" }
+    return "{" + "\"file_name\":\"" + diag_json_escape(file) + "\",\"line_start\":" + f"{shown_line}" + ",\"line_end\":" + f"{shown_end_line}" + ",\"column_start\":" + f"{shown_col}" + ",\"column_end\":" + f"{shown_end_col}" + ",\"is_primary\":" + primary_text + ",\"label\":" + label_text + "}"
+}
+
 // rustc-style JSON diagnostic, one object per diagnostic,
-// matching stage 0's --message-format=json shape.
+// matching stage 0's --message-format=json shape. A plain
+// diagnostic is stage 0's plain wrapper: the whole recorded
+// string as the message, null code, no spans.
 pulse diag_render_json(source: str, file: str, d: Diag) -> str {
-    atom lc = span_line_col(source, d.lo)
-    atom lc_end = span_line_col(source, d.hi)
-    atom rendered: str = f"{d.severity}[{d.code}]: {d.message}\n  --> {file}:{lc.line}:{lc.col}\n"
+    if d.style != "rich" {
+        atom level: str = d.severity
+        return "{\"message\":\"" + diag_json_escape(diag_plain_text(source, file, d)) + "\",\"code\":null,\"level\":\"" + level + "\",\"spans\":[],\"children\":[],\"rendered\":null}"
+    }
+    atom pos = diag_pos(source, d)
+    atom end_pos = diag_end_pos(source, d)
+    shadow end_col: int = end_pos.col
+    // A line-only span (col 0) has no usable end column in
+    // stage 0 either: its JSON end is column 1 + underline.
+    if d.col == 0 && d.end_col < 0 { end_col = 0 }
+    if d.hi <= d.lo && d.end_col < 0 { end_col = 0 }
+    // A single-line span's JSON end is column + underline
+    // in stage 0 (its spans are points with a width), not
+    // the extent end xpcompiler carries for the snippet.
+    if end_pos.line == pos.line && d.end_col < 0 { end_col = 0 }
     shadow out: str = "{"
     out = f"{out}\"message\":\"{diag_json_escape(d.message)}\","
-    out = out + "\"code\":{" + "\"code\":\"" + d.code + "\",\"explanation\":null},"
+    if d.code == "" {
+        out = f"{out}\"code\":null,"
+    } else {
+        out = out + "\"code\":{" + "\"code\":\"" + diag_json_escape(d.code) + "\",\"explanation\":null},"
+    }
     out = f"{out}\"level\":\"{d.severity}\","
-    out = out + "\"spans\":[{" + "\"file_name\":\"" + diag_json_escape(file) + "\",\"line_start\":" + f"{lc.line}" + ",\"line_end\":" + f"{lc_end.line}" + ",\"column_start\":" + f"{lc.col}" + ",\"column_end\":" + f"{lc_end.col}" + ",\"is_primary\":true,\"label\":null}],"
-    out = f"{out}\"children\":[],\"rendered\":\"{diag_json_escape(rendered)}\""
+    out = f"{out}\"spans\":[{diag_span_json(source, file, pos.line, pos.col, end_pos.line, end_col, diag_underline_len(source, d), true, \"\")}"
+    if d.sec_lo >= 0 {
+        atom sec_lc = span_line_col(source, d.sec_lo)
+        atom sec_end = span_line_col(source, d.sec_hi)
+        shadow sec_line: int = sec_lc.line
+        shadow sec_col: int = sec_lc.col
+        if d.sec_line >= 0 { sec_line = d.sec_line }
+        if d.sec_col >= 0 { sec_col = d.sec_col }
+        shadow sec_end_col: int = sec_end.col
+        if d.sec_hi <= d.sec_lo { sec_end_col = 0 }
+        if sec_end.line == sec_line { sec_end_col = 0 }
+        out = f"{out},{diag_span_json(source, file, sec_line, sec_col, sec_end.line, sec_end_col, 1, false, d.sec_label)}"
+    }
+    out = f"{out}],\"children\":["
+    shadow first: bool = true
+    if d.help != "" {
+        out = f"{out}" + "{\"message\":\"" + diag_json_escape(d.help) + "\",\"code\":null,\"level\":\"help\",\"spans\":[],\"children\":[],\"rendered\":null}"
+        first = false
+    }
+    if d.suggestion != "" {
+        if !first { out = f"{out}," }
+        out = f"{out}" + "{\"message\":\"suggested replacement: " + diag_json_escape(d.suggestion) + "\",\"code\":null,\"level\":\"help\",\"spans\":[],\"children\":[],\"rendered\":null}"
+    }
+    atom rendered: str = diag_render_rich(source, file, d, false)
+    out = f"{out}],\"rendered\":\"{diag_json_escape(rendered)}\""
     out = f"{out}" + "}"
     return out
 }
