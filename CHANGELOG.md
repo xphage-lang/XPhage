@@ -25,6 +25,15 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler gained LLVM and Lysogen backends for the
+  scalar subset: `--emit=llvm` / `build --backend=llvm`
+  (LLVM IR text, compiled with clang) and `--emit=obj` /
+  `build --backend=lysogen` (own x86_64 machine-code
+  emitter writing ELF64 objects directly, linked with the
+  system cc). Unsupported constructs fail loudly by name;
+  the Lysogen XCU format, own linker and AArch64 are still
+  to come (`--emit=xcu` says so).
+
 - xpcompiler gained `repl` and `lsp` commands plus
   `--emit=cpp`, `--emit=ast`, `--backend=xil` and
   `--message-format=json` diagnostics.
