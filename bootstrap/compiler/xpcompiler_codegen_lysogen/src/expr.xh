@@ -174,6 +174,21 @@ pulse lys_split_params(joined: str) -> Vec<str> {
 // Static type of an expression, "" when unsupported or
 // unknown (emission then fails loudly naming the actual
 // construct). Pure: emits nothing, sets no error.
+// Qualified name of an associated chain (Geo::area,
+// App::Models::rank), "" for anything else: a realm
+// pulse call's callee, flattened by resolve to the
+// qualified pulse name its signature registers under.
+pulse lys_assoc_name(nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 || idx >= nodes.len() { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT { return node.text }
+    if node.kind == ND_FIELD && node.assoc == 1 {
+        atom base: str = lys_assoc_name(nodes, node.a)
+        if base != "" { return f"{base}::{node.text}" }
+    }
+    return ""
+}
+
 pulse lys_expr_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
     if idx < 0 || idx >= nodes.len() { return "" }
     atom node = nodes.get(idx)
@@ -260,6 +275,11 @@ pulse lys_expr_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
             shadow variant_box: Vec<str> = spawn Vec<str> {}
             atom enum_name: str = lys_enum_chain(ctx, nodes, node.a, variant_box)
             if enum_name != "" { return enum_name }
+            atom qualified: str = lys_assoc_name(nodes, node.a)
+            if qualified != "" {
+                atom qsig: int = lys_sig_index(ctx, qualified)
+                if qsig >= 0 { return lys_norm_ty_quiet(ctx.sig_ret.get(qsig)) }
+            }
             atom recv_ty: str = lys_expr_type(ctx, nodes, callee.a)
             atom method_ty: str = lys_container_method_type(recv_ty, callee.text)
             if method_ty != "" { return method_ty }
@@ -773,6 +793,16 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
         if enum_name != "" {
             return lys_enum_construct(ctx, nodes, enum_name, variant_box.get(0), node.b)
         }
+        if callee.assoc == 1 {
+            // A realm pulse call: resolve flattened it to
+            // the qualified pulse name.
+            atom qualified: str = lys_assoc_name(nodes, node.a)
+            if qualified != "" && lys_sig_index(ctx, qualified) >= 0 {
+                return lys_direct_call(ctx, nodes, idx, qualified)
+            }
+            lys_fail(ctx, f"associated call {callee.text}")
+            return ""
+        }
         atom recv_ty: str = lys_expr_type(ctx, nodes, callee.a)
         if lys_is_container(recv_ty) {
             atom canon: str = lys_validate_type(ctx, recv_ty, "", 0)
@@ -859,6 +889,19 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
     if lys_var_type(ctx, name) != "" {
         lys_fail(ctx, f"call through binding {name} of type {lys_var_type(ctx, name)}")
         return ""
+    }
+    return lys_direct_call(ctx, nodes, idx, name)
+}
+
+// Direct call to a registered pulse by name (a plain
+// callee, or a realm pulse by its qualified name).
+pulse lys_direct_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, name: str) -> str {
+    atom node = nodes.get(idx)
+    shadow args: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = node.b
+    while arg >= 0 {
+        args.push(arg)
+        arg = nodes.get(arg).c
     }
     atom sig: int = lys_sig_index(ctx, name)
     if sig < 0 {
