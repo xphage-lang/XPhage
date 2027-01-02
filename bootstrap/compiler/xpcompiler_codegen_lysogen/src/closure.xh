@@ -510,8 +510,7 @@ pulse lys_closure_default(ctx: mut_ref LysCtx, ty: str) -> str {
     atom box_slot: int = lys_new_slot(ctx)
     lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
     lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(box_slot))
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_zero_reg(ctx, LYS_RAX)
     lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
     lys_store_mem(ctx, LYS_RAX, LYS_RCX, 8)
     lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
@@ -655,11 +654,23 @@ pulse lys_queue_pulse(ctx: mut_ref LysCtx, sig: int) -> int {
 // patched through the direct-call table (the same
 // displacement formula).
 pulse lys_lea_fn(ctx: mut_ref LysCtx, fn_index: int) -> int {
+    if ctx.arch == 1 {
+        // adrp x0, fn; add x0, x0, :lo12:fn through the
+        // function's own symbol: the text base is the
+        // linker's choice, so an internal offset patch
+        // cannot spell the page.
+        lys_reloc_here(ctx, 275, ctx.fn_sym.get(fn_index), 0)
+        arm_w(ctx, 0x90000000)
+        lys_reloc_here(ctx, 277, ctx.fn_sym.get(fn_index), 0)
+        arm_w(ctx, 0x91000000)
+        return 0
+    }
     lys_e(ctx, 72)
     lys_e(ctx, 141)
     lys_modrm(ctx, 0, LYS_RAX, LYS_RBP)
     ctx.call_patch_off.push(ctx.text.len())
     ctx.call_patch_fn.push(fn_index)
+    ctx.call_patch_kind.push(0)
     lys_e32(ctx, 0)
     return 0
 }
@@ -698,8 +709,7 @@ pulse lys_pulse_value(ctx: mut_ref LysCtx, name: str, expected: str) -> str {
     lys_lea_fn(ctx, fn_index)
     lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(box_slot))
     lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_zero_reg(ctx, LYS_RAX)
     lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(box_slot))
     lys_store_mem(ctx, LYS_RAX, LYS_RCX, 8)
     lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(box_slot))
@@ -852,13 +862,7 @@ pulse lys_closure_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, ty: 
     shadow arg_kind: Vec<int> = spawn Vec<int> {}
     shadow arg_reg: Vec<int> = spawn Vec<int> {}
     shadow arg_slot: Vec<int> = spawn Vec<int> {}
-    shadow int_regs: Vec<int> = spawn Vec<int> {}
-    int_regs.push(7)
-    int_regs.push(6)
-    int_regs.push(2)
-    int_regs.push(1)
-    int_regs.push(8)
-    int_regs.push(9)
+    shadow int_regs: Vec<int> = lys_int_arg_regs(ctx)
     shadow int_count: int = 0
     shadow float_count: int = 0
     shadow stack_count: int = 0
@@ -880,7 +884,7 @@ pulse lys_closure_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, ty: 
                 stack_count += 1
             }
         } else {
-            if int_count < 6 {
+            if int_count < lys_int_arg_limit(ctx) {
                 arg_kind.push(0)
                 arg_reg.push(int_regs.get(int_count))
                 int_count += 1
@@ -934,12 +938,10 @@ pulse lys_closure_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, ty: 
         } }
         i += 1
     }
-    lys_mov_imm32(ctx, LYS_RAX, float_count)
+    lys_variadic_al(ctx, float_count)
     lys_load_rbp(ctx, 11, lys_slot_disp(fn_slot))
     // call r11
-    lys_e(ctx, 65)
-    lys_e(ctx, 255)
-    lys_modrm(ctx, 3, 2, 3)
+    lys_call_reg(ctx, 11)
     if area > 0 {
         lys_add_rsp(ctx, area)
         ctx.depth -= area
@@ -966,13 +968,7 @@ pulse lys_closure_prologue(ctx: mut_ref LysCtx, ty: str, cap_names: ref Vec<str>
         i += 1
     }
     atom params: Vec<str> = lys_closure_params(ty)
-    shadow int_regs: Vec<int> = spawn Vec<int> {}
-    int_regs.push(7)
-    int_regs.push(6)
-    int_regs.push(2)
-    int_regs.push(1)
-    int_regs.push(8)
-    int_regs.push(9)
+    shadow int_regs: Vec<int> = lys_int_arg_regs(ctx)
     shadow int_count: int = 1
     shadow float_count: int = 0
     shadow stack_count: int = 0
@@ -1001,7 +997,7 @@ pulse lys_closure_prologue(ctx: mut_ref LysCtx, ty: str, cap_names: ref Vec<str>
                 stack_count += 1
             }
         } else {
-            if int_count < 6 {
+            if int_count < lys_int_arg_limit(ctx) {
                 lys_store_rbp(ctx, int_regs.get(int_count), lys_slot_disp(slot))
                 int_count += 1
             } else {
@@ -1091,7 +1087,7 @@ pulse lys_emit_closure_fn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, index: int)
                     stack_count += 1
                 }
             } else {
-                if int_count < 6 {
+                if int_count < lys_int_arg_limit(ctx) {
                     arg_kind.push(0)
                     arg_reg.push(int_regs.get(int_count))
                     int_count += 1
@@ -1143,7 +1139,7 @@ pulse lys_emit_closure_fn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, index: int)
             } }
             i += 1
         }
-        lys_mov_imm32(ctx, LYS_RAX, float_count)
+        lys_variadic_al(ctx, float_count)
         lys_call_fn(ctx, fn_index)
         if area > 0 {
             lys_add_rsp(ctx, area)
