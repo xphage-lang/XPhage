@@ -8,8 +8,10 @@
 // dataflow and code generation run on this CFG, not the AST.
 //
 // Statements keep the AST index of their expression: MIR owns
-// control flow and locals, the expression tree stays in the AST
-// arena until a later phase lowers it to operands.
+// control flow and locals, and operand lowering
+// (mir_build/expr.xh) decomposes each expression tree into
+// MirOperand temporaries (operand.xh) that ownership dataflow
+// reads; the AST index stays for spans and code generation.
 
 forge MirStmt {
     // let | assign | expr | beam | probe | bind | let_zero | for_elem
@@ -67,6 +69,11 @@ forge MirBlock {
     // reaches (-1 when there is no catch). Reachability
     // follows it like any successor.
     catch_target: int = -1
+    // Operand lowering range: body.operands[op_first ..
+    // op_first+op_count) are this block's operands, in
+    // evaluation order (set by mir_lower_operands).
+    op_first: int = 0
+    op_count: int = 0
 }
 
 forge MirLocal {
@@ -81,6 +88,11 @@ forge MirBody {
     blocks: Vec<MirBlock>
     stmts: Vec<MirStmt>
     locals: Vec<MirLocal>
+    // Operand lowering of every statement/terminator
+    // expression (operand.xh, mir_build/expr.xh), in
+    // evaluation order per block. Empty until
+    // mir_lower_operands runs.
+    operands: Vec<MirOperand>
 }
 
 pulse mir_new_block(body: mut_ref MirBody, pulse_name: str) -> int {
@@ -149,5 +161,6 @@ pulse mir_dump(body: ref MirBody) -> str {
         out = f"{out}\n"
         i += 1
     }
+    out = f"{out}{mir_operand_dump(body)}"
     return out
 }
