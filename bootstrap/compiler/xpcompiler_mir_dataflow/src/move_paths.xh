@@ -1,0 +1,303 @@
+// xpcompiler_mir_dataflow/move_paths -- move-path dataflow
+// (rustc_mir_dataflow's MaybeInitializedPlaces analogue, in
+// XPhage's value-copy ownership terms). A forward may-analysis
+// over the CFG: a place is in a block's moved-in set when some
+// path to that block moved it into an `own` sink (an `own`
+// call argument, an `own` binding, an `own` return) and no
+// assignment re-initialised it since. Joins union, loops
+// iterate to a fixpoint over the back edge, and the vortex
+// exception edge is a successor like any other -- the same
+// state the structured borrowck walker merges by hand for
+// XP3001, now computed once on MIR operands so the loan
+// analysis (XP3020/XP3021) and later transforms share it.
+//
+// Events come from operand lowering: a call operand names its
+// callee and argument operands, so an argument place flowing
+// into an `own` parameter is a move event; a let/assign
+// statement kills its destination place (assignment
+// re-initialises), and a let whose declared type is `own`
+// moves its right-hand place. Scalars never move.
+
+forge MirMovePaths {
+    // Moved-in place count per block.
+    moved_in: Vec<int>
+    // Flattened moved-in sets: "block:place" entries.
+    entries: Vec<str>
+    // Distinct places moved anywhere in the CFG.
+    places: Vec<str>
+}
+
+pulse mirdf_mp_contains(set: ref Vec<str>, place: str) -> bool {
+    shadow i: int = 0
+    while i < set.len() {
+        if set.get(i) == place { return true }
+        i += 1
+    }
+    return false
+}
+
+pulse mirdf_mp_overlap(a: str, b: str) -> bool {
+    if a == "" || b == "" { return false }
+    if a == b { return true }
+    if b.len() > a.len() && str_starts_with(b, a) {
+        atom next: int = cast(b.byte_at(a.len()), int)
+        if next == 46 || next == 91 { return true }
+    }
+    if a.len() > b.len() && str_starts_with(a, b) {
+        atom next: int = cast(a.byte_at(b.len()), int)
+        if next == 46 || next == 91 { return true }
+    }
+    return false
+}
+
+pulse mirdf_mp_add(set: mut_ref Vec<str>, place: str) -> int {
+    if place != "" && !mirdf_mp_contains(set, place) { set.push(place) }
+    return set.len()
+}
+
+// Assignment re-initialises: drop the place and every
+// partial place inside it.
+pulse mirdf_mp_kill(set: mut_ref Vec<str>, place: str) -> int {
+    shadow kept: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < set.len() {
+        if !mirdf_mp_overlap(set.get(i), place) { kept.push(set.get(i)) }
+        i += 1
+    }
+    set = kept
+    return set.len()
+}
+
+pulse mirdf_mp_is_scalar(type_text: str) -> bool {
+    shadow base: str = type_text
+    if str_starts_with(base, "own ") { base = base.slice(4, base.len()) }
+    if str_starts_with(base, "ref ") { base = base.slice(4, base.len()) }
+    if str_starts_with(base, "mut_ref ") { base = base.slice(8, base.len()) }
+    if base == "int" || base == "float" || base == "bool" || base == "char" { return true }
+    if base == "i8" || base == "i16" || base == "i32" || base == "i64" { return true }
+    if base == "u8" || base == "u16" || base == "u32" || base == "u64" { return true }
+    if base == "f32" || base == "f64" || base == "usize" || base == "isize" { return true }
+    return false
+}
+
+// Pulse signatures by name: comma-joined parameter
+// qualifiers, collected from every pulse declaration in
+// the arena (linked stdlib pulses included, so an `own`
+// parameter of a ~link-ed pulse is a move sink).
+pulse mirdf_mp_signatures(nodes: ref Vec<Node>, names: mut_ref Vec<str>, quals: mut_ref Vec<str>, returns: mut_ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < nodes.len() {
+        atom node = nodes.get(i)
+        if node.kind == ND_PULSE && node.text != "" {
+            shadow params: str = ""
+            shadow param: int = node.a
+            while param >= 0 {
+                atom aux: str = nodes.get(param).aux
+                shadow qual: str = "value"
+                if str_starts_with(aux, "own ") { qual = "own" }
+                if str_starts_with(aux, "mut_ref ") { qual = "mut_ref" }
+                if str_starts_with(aux, "ref ") { qual = "ref" }
+                if params == "" { params = qual } else { params = f"{params},{qual}" }
+                param = nodes.get(param).c
+            }
+            shadow ret: str = "value"
+            if str_starts_with(node.aux, "own ") { ret = "own" }
+            if str_starts_with(node.aux, "mut_ref ") { ret = "mut_ref" }
+            if str_starts_with(node.aux, "ref ") { ret = "ref" }
+            if !mirdf_mp_contains(names, node.text) {
+                names.push(node.text)
+                quals.push(params)
+                returns.push(ret)
+            }
+        }
+        i += 1
+    }
+    return names.len()
+}
+
+pulse mirdf_mp_param_qual(params: str, nth: int) -> str {
+    shadow start: int = 0
+    shadow seen: int = 0
+    shadow i: int = 0
+    while i <= params.len() {
+        if i == params.len() || params.byte_at(i) == 44u8 {
+            if seen == nth { return params.slice(start, i) }
+            seen += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    return "value"
+}
+
+// Transfer one block: apply its operand move events and
+// statement re-initialisations, in evaluation order, to
+// the moved set. Returns the moved-out set.
+pulse mirdf_mp_transfer(nodes: ref Vec<Node>, body: ref MirBody, block_id: int, moved_in: ref Vec<str>, sig_names: ref Vec<str>, sig_quals: ref Vec<str>, sig_returns: ref Vec<str>) -> Vec<str> {
+    shadow moved: Vec<str> = moved_in
+    atom block = body.blocks.get(block_id)
+    shadow si: int = block.first
+    while si < block.first + block.count {
+        atom stmt = body.stmts.get(si)
+        // Operand events of this statement, in order
+        // (the block's operand range only).
+        shadow oi: int = block.op_first
+        while oi < block.op_first + block.op_count {
+            atom o = body.operands.get(oi)
+            if o.block == block_id && o.stmt == si && o.kind == "call" {
+                shadow sig: int = -1
+                shadow gi: int = 0
+                while gi < sig_names.len() {
+                    if sig_names.get(gi) == o.op { sig = gi }
+                    gi += 1
+                }
+                if sig >= 0 && o.b != "" {
+                    atom args: Vec<str> = str_split(o.b, ",")
+                    shadow ai: int = 0
+                    while ai < args.len() {
+                        if mirdf_mp_param_qual(sig_quals.get(sig), ai) == "own" {
+                            atom arg_place: str = args.get(ai)
+                            if !str_starts_with(arg_place, "_xp_op_") && !str_starts_with(arg_place, "const:") {
+                                mirdf_mp_add(moved, arg_place)
+                            }
+                        }
+                        ai += 1
+                    }
+                }
+            }
+            oi += 1
+        }
+        if stmt.kind == "let" && stmt.dest != "" {
+            atom ty: str = mir_local_ty(body, block.owner, stmt.dest)
+            if str_starts_with(ty, "own ") && stmt.expr >= 0 {
+                atom place: str = mirb_place_of(nodes, stmt.expr)
+                if place != "" && !mirdf_mp_is_scalar(ty) { mirdf_mp_add(moved, place) }
+            }
+            mirdf_mp_kill(moved, stmt.dest)
+        }
+        if stmt.kind == "assign" && stmt.op == "=" && stmt.dest != "" {
+            mirdf_mp_kill(moved, stmt.dest)
+        }
+        if stmt.kind == "bind" || stmt.kind == "for_elem" {
+            if stmt.dest != "" { mirdf_mp_kill(moved, stmt.dest) }
+        }
+        si += 1
+    }
+    // Terminator: an `own` return moves its operand place.
+    if block.terminator == "return" && block.cond >= 0 {
+        shadow sig: int = -1
+        shadow gi: int = 0
+        while gi < sig_names.len() {
+            if sig_names.get(gi) == block.owner { sig = gi }
+            gi += 1
+        }
+        if sig >= 0 && sig_returns.get(sig) == "own" {
+            atom place: str = mirb_place_of(nodes, block.cond)
+            if place != "" { mirdf_mp_add(moved, place) }
+        }
+    }
+    return moved
+}
+
+pulse mir_move_paths(nodes: ref Vec<Node>, body: ref MirBody) -> MirMovePaths {
+    shadow result: MirMovePaths = spawn MirMovePaths {}
+    shadow nb: int = body.blocks.len()
+    shadow sig_names: Vec<str> = spawn Vec<str> {}
+    shadow sig_quals: Vec<str> = spawn Vec<str> {}
+    shadow sig_returns: Vec<str> = spawn Vec<str> {}
+    mirdf_mp_signatures(nodes, sig_names, sig_quals, sig_returns)
+    // Per-block moved-in sets.
+    shadow states: Vec<Vec<str>> = spawn Vec<Vec<str>> {}
+    shadow bi: int = 0
+    while bi < nb {
+        result.moved_in.push(0)
+        shadow empty: Vec<str> = spawn Vec<str> {}
+        states.push(empty)
+        bi += 1
+    }
+    // Predecessor lists, from terminator successors.
+    shadow preds: Vec<Vec<int>> = spawn Vec<Vec<int>> {}
+    bi = 0
+    while bi < nb {
+        shadow empty: Vec<int> = spawn Vec<int> {}
+        preds.push(empty)
+        bi += 1
+    }
+    bi = 0
+    while bi < nb {
+        atom block = body.blocks.get(bi)
+        shadow succ: int = 0
+        while succ < 3 {
+            shadow target: int = block.target
+            if succ == 1 { target = block.target2 }
+            if succ == 2 { target = block.catch_target }
+            if target >= 0 && target < nb && body.blocks.get(target).owner == block.owner {
+                shadow list: Vec<int> = preds.get(target)
+                list.push(bi)
+                preds.set(target, list)
+            }
+            succ += 1
+        }
+        bi += 1
+    }
+    shadow changed: int = 1
+    shadow rounds: int = 0
+    while changed == 1 && rounds < nb + 2 {
+        changed = 0
+        rounds += 1
+        bi = 0
+        while bi < nb {
+            shadow moved_in: Vec<str> = spawn Vec<str> {}
+            atom pred_list: Vec<int> = preds.get(bi)
+            shadow pi: int = 0
+            while pi < pred_list.len() {
+                atom pred: int = pred_list.get(pi)
+                atom pred_out: Vec<str> = mirdf_mp_transfer(nodes, body, pred, states.get(pred), sig_names, sig_quals, sig_returns)
+                shadow oi: int = 0
+                while oi < pred_out.len() {
+                    mirdf_mp_add(moved_in, pred_out.get(oi))
+                    oi += 1
+                }
+                pi += 1
+            }
+            atom stored: Vec<str> = states.get(bi)
+            if stored.len() != moved_in.len() { changed = 1 }
+            shadow mi: int = 0
+            while mi < moved_in.len() {
+                if !mirdf_mp_contains(stored, moved_in.get(mi)) { changed = 1 }
+                mi += 1
+            }
+            states.set(bi, moved_in)
+            bi += 1
+        }
+    }
+    bi = 0
+    while bi < nb {
+        atom set: Vec<str> = states.get(bi)
+        result.moved_in.set(bi, set.len())
+        shadow ei: int = 0
+        while ei < set.len() {
+            result.entries.push(f"{bi}:{set.get(ei)}")
+            mirdf_mp_add(result.places, set.get(ei))
+            ei += 1
+        }
+        bi += 1
+    }
+    return result
+}
+
+// Is `place` (or a place overlapping it) moved on some
+// path into `block`?
+pulse mir_move_path_moved_in(paths: ref MirMovePaths, block: int, place: str) -> bool {
+    shadow ei: int = 0
+    while ei < paths.entries.len() {
+        atom prefix: str = f"{block}:"
+        atom entry: str = paths.entries.get(ei)
+        if str_starts_with(entry, prefix) {
+            atom moved: str = entry.slice(prefix.len(), entry.len())
+            if mirdf_mp_overlap(moved, place) { return true }
+        }
+        ei += 1
+    }
+    return false
+}
