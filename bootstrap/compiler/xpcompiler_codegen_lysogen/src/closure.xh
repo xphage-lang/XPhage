@@ -202,9 +202,17 @@ pulse lys_closure_body_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int, bou
         atom left: str = lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys)
         atom right: str = lys_closure_body_type(ctx, nodes, node.b, bound_names, bound_tys)
         if left == "str" || right == "str" { return "str" }
-        if left == "float" || left == "f32" || right == "float" || right == "f32" { return "float" }
+        if left == "float" || left == "f32" || right == "float" || right == "f32" {
+            if left == "f32" || right == "f32" {
+                if left != "float" && right != "float" { return "f32" }
+            }
+            return "float"
+        }
         if left == "" || right == "" { return "" }
-        return "int"
+        // Sized/extended operands keep their type (a u8
+        // closure body is a u8, not an int).
+        if left != "int" { return left }
+        return right
     }
     if node.kind == ND_UNARY {
         if node.text == "!" { return "bool" }
@@ -212,6 +220,61 @@ pulse lys_closure_body_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int, bou
             return lys_try_ok_type(ctx, lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys))
         }
         return lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys)
+    }
+    if node.kind == ND_CALL && node.a >= 0 {
+        // A call through a closure parameter (or any
+        // bound-typed callee): the bound names are the
+        // closure's parameters, invisible to lys_expr_type,
+        // so the callee type resolves here first.
+        atom callee_ty: str = lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys)
+        if lys_is_closure_type(callee_ty) {
+            return lys_bare_type(lys_closure_ret(callee_ty))
+        }
+        atom callee = nodes.get(node.a)
+        if callee.kind == ND_FIELD && callee.a >= 0 {
+            atom recv_ty: str = lys_closure_body_type(ctx, nodes, callee.a, bound_names, bound_tys)
+            if lys_is_extended(recv_ty) {
+                atom numeric_ty: str = lys_numeric_method_type(recv_ty, callee.text)
+                if numeric_ty != "" { return numeric_ty }
+            }
+            atom method_ty: str = lys_container_method_type(recv_ty, callee.text)
+            if method_ty != "" { return method_ty }
+            if recv_ty == "str" {
+                if callee.text == "len" || callee.text == "size" { return "int" }
+                if callee.text == "byte_at" { return "u8" }
+                if callee.text == "char_at" { return "char" }
+                if callee.text == "char_len_at" { return "int" }
+                if callee.text == "slice" { return "str" }
+            }
+        }
+        return lys_expr_type(ctx, nodes, idx)
+    }
+    if node.kind == ND_FIELD && node.a >= 0 {
+        atom base_ty: str = lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys)
+        if lys_is_forge(ctx, base_ty) {
+            atom decl: int = lys_decl_index(ctx, base_ty)
+            shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(decl)).a
+            while item >= 0 {
+                atom fnode = ctx.module_nodes.get(item)
+                if fnode.text == node.text {
+                    if fnode.aux != "" { return lys_normalize_type(fnode.aux) }
+                    return "int"
+                }
+                item = fnode.c
+            }
+        }
+        return lys_expr_type(ctx, nodes, idx)
+    }
+    if node.kind == ND_INDEX && node.a >= 0 {
+        atom recv_ty: str = lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys)
+        if lys_is_simd(recv_ty) { return lys_simd_elem(recv_ty) }
+        if lys_container_kind(recv_ty) == "Vec" {
+            return lys_container_elems(recv_ty).get(0)
+        }
+        return lys_expr_type(ctx, nodes, idx)
+    }
+    if node.kind == ND_CLOSURE {
+        return lys_closure_signature(ctx, nodes, idx, "")
     }
     return lys_expr_type(ctx, nodes, idx)
 }
