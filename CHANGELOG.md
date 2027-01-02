@@ -917,6 +917,29 @@ of the release notes, not an afterthought.
   1994; Talpin & Jouvelot, JFP 1992; Minamide,
   Morrisett & Harper, POPL 1996.
 
+- xpcompiler driver parity: `--target=<triple>` now
+  follows the main compiler per backend (check/XIL
+  ignore it, Lysogen accepts x86_64 and rejects other
+  triples with the main compiler's errors, LLVM stamps
+  the triple and passes it to clang, so an aarch64
+  module assembles to an AArch64 object; AArch64
+  Lysogen and 32-bit LLVM targets fail loudly by name
+  instead of emitting the wrong architecture), the
+  `link` subcommand links host ELF objects/archives
+  (`--needed=`/`--interp=`/`--entry=`/`-l`/`-L`
+  honoured), `--allocation-report`, `--unsafe-report`
+  and `--layout-report` print the main compiler's
+  report shapes, `--pgo-generate=`/`--pgo-use=`
+  implement profile-guided layout and Vec presizing
+  with the main compiler's profile format, and the LSP
+  server gained hover, completion, go-to-definition,
+  document/workspace symbols, formatting and
+  incremental sync over byte-exact Content-Length
+  framing. `-O`/`-O3`, `-v`, `--export=`, `--needed=`
+  and `--library-path=` are honoured, and invalid
+  `--zone=`/`--message-format=`/`--platform=` values
+  get the main compiler's exact errors.
+
 ### Changed
 
 - Professional install/version messages, following the
@@ -937,6 +960,16 @@ of the release notes, not an afterthought.
   reports, diagnostic explanations, and the LLVM backend
   error; `--help` now says PhageUI instead of the old Fusion
   name.
+
+### Fixed
+
+- xpcompiler operator precedence now matches the main
+  compiler's Pratt levels: `&`, `^` and `|` bind tighter
+  than `==` and shifts bind looser than `+`, so
+  `a | 1 == 3` and `1 << 1 + 1` type-check and evaluate
+  as the main compiler does (the golden
+  `bitwise_precedence` program passes on all three
+  xpcompiler backends); it previously reported XP2065.
 
 ### Fixed
 
