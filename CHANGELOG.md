@@ -33,6 +33,16 @@ of the release notes, not an afterthought.
   system cc). Unsupported constructs fail loudly by name;
   the Lysogen XCU format, own linker and AArch64 are still
   to come (`--emit=xcu` says so).
+- xpcompiler's LLVM and Lysogen backends now compile
+  forge and enum values with probe/diverge -- spawn with
+  named fields and defaults, field access/assignment,
+  variant construction, payload bindings, wildcard and
+  literal arms, nested and generic mixes, and structural
+  equality/ordering -- gated byte-identical against the
+  main compiler on both backends, with Vec/Map/Set,
+  closures, vortex/catch and extern aggregates still
+  failing loudly by name. The Lysogen backend also gained
+  `char`.
 
 - xpcompiler gained `repl` and `lsp` commands plus
   `--emit=cpp`, `--emit=ast`, `--backend=xil` and
@@ -814,6 +824,10 @@ of the release notes, not an afterthought.
   name.
 
 ### Fixed
+
+- xpcompiler now accepts assigning a probe payload
+  binding (or its fields), as the main compiler does;
+  it previously reported XP2030.
 
 - CI builds that failed on every push: the Lean formal job
   rejected its own "no `sorry`" comments (the grep exclusion
