@@ -51,6 +51,21 @@ pulse llvm_sig_params(ctx: ref LlvmCtx, index: int) -> Vec<str> {
 // error messages name receiver types through it. An
 // unsupported construct reports its own type text so the
 // failure names it.
+// Qualified name of an associated chain (Geo::area,
+// App::Models::rank), "" for anything else: a realm
+// pulse call's callee, flattened by resolve to the
+// qualified pulse name its signature registers under.
+pulse llvm_assoc_name(nodes: ref Vec<Node>, idx: int) -> str {
+    if idx < 0 || idx >= nodes.len() { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT { return node.text }
+    if node.kind == ND_FIELD && node.assoc == 1 {
+        atom base: str = llvm_assoc_name(nodes, node.a)
+        if base != "" { return f"{base}::{node.text}" }
+    }
+    return ""
+}
+
 pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
     if idx < 0 || idx >= nodes.len() { return "int" }
     atom node = nodes.get(idx)
@@ -116,6 +131,11 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
             shadow variant_box: Vec<str> = spawn Vec<str> {}
             atom enum_name: str = llvm_enum_chain(ctx, nodes, node.a, variant_box)
             if enum_name != "" { return enum_name }
+            atom qualified: str = llvm_assoc_name(nodes, node.a)
+            if qualified != "" {
+                atom qsig: int = llvm_sig_index(ctx, qualified)
+                if qsig >= 0 { return ctx.sig_rets.get(qsig) }
+            }
             atom recv_ty: str = llvm_expr_type(ctx, nodes, callee.a)
             atom method_ty: str = llvm_container_method_type(recv_ty, callee.text)
             if method_ty != "" { return method_ty }
@@ -677,6 +697,13 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
             return llvm_enum_construct(ctx, nodes, enum_name, variant_box.get(0), node.b)
         }
         if callee.assoc == 1 {
+            // A realm pulse call: resolve flattened it to
+            // the qualified pulse name.
+            atom qualified: str = llvm_assoc_name(nodes, node.a)
+            atom qsig: int = llvm_sig_index(ctx, qualified)
+            if qualified != "" && qsig >= 0 {
+                return llvm_direct_call(ctx, nodes, idx, qualified, qsig)
+            }
             llvm_fail(ctx, f"associated call {callee.text}")
             return llvm_val("int", "0")
         }
@@ -736,6 +763,15 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         llvm_fail(ctx, f"call to unknown pulse {name}")
         return llvm_val("int", "0")
     }
+    return llvm_direct_call(ctx, nodes, idx, name, sig)
+}
+
+// Direct call to a registered pulse by name: arguments
+// left to right, missing trailing ones from their
+// parameter defaults, each coerced to the declared
+// parameter type.
+pulse llvm_direct_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, name: str, sig: int) -> LlvmVal {
+    atom node = nodes.get(idx)
     // Arguments left to right, missing trailing ones from
     // their parameter defaults, each coerced to the
     // declared parameter type.
