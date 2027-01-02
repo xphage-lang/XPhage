@@ -363,6 +363,12 @@ pulse tc_spawn_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expect
         }
         return ty_con1(ctx.infer.tys, "Vec", elem_ty)
     }
+    // The spawned type is validated (XP2064 Map/Set closure
+    // key) unless the expected type already names it, as an
+    // annotated binding does: stage 0 reports that once.
+    shadow spawn_validated: bool = false
+    if expected >= 0 && tc_type_contains_fn(node.text) && tc_type_contains_fn(infer_render(ctx.infer, expected)) { spawn_validated = true }
+    if !spawn_validated { tc_validate_type_text(node.text, node, diags) }
     atom spawn_ty: int = tc_type_text(ctx, node.text)
     atom head: str = infer_head(ctx.infer, spawn_ty)
     atom forge_node: int = defs_forge(ctx.db, head)
@@ -442,6 +448,20 @@ pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expe
             expected_ret = expected_node.a
         }
     }
+    // XP2065 closure shape against the expected pulse type
+    // (stage 0): a parameter-count disagreement, and an
+    // annotated parameter whose concrete type disagrees with
+    // the expected parameter, are each named before the
+    // initializer/argument mismatch that follows from them.
+    shadow closure_param_count: int = 0
+    shadow count_param: int = node.a
+    while count_param >= 0 {
+        closure_param_count += 1
+        count_param = nodes.get(count_param).c
+    }
+    if expected_ret >= 0 && closure_param_count != expected_params.len() {
+        diag_emit(diags, "XP2065", f"this closure takes {closure_param_count} parameter(s) but the expected type `{infer_render(ctx.infer, expected)}` takes {expected_params.len()}", node.lo, node.hi)
+    }
     atom mark: int = ctx.names.len()
     shadow param_tys: Vec<int> = spawn Vec<int> {}
     shadow param: int = node.a
@@ -451,6 +471,20 @@ pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expe
         shadow param_ty: int = -1
         if param_node.aux != "" {
             param_ty = tc_type_text(ctx, param_node.aux)
+            if position < expected_params.len() {
+                atom want: int = expected_params.get(position)
+                atom want_resolved: int = infer_resolve(ctx.infer, want)
+                atom found_resolved: int = infer_resolve(ctx.infer, param_ty)
+                atom want_kind: int = ctx.infer.tys.get(want_resolved).kind
+                atom found_kind: int = ctx.infer.tys.get(found_resolved).kind
+                if want_kind != TY_VAR && want_kind != TY_UNKNOWN && want_kind != TY_PARAM && found_kind != TY_VAR && found_kind != TY_UNKNOWN && found_kind != TY_PARAM {
+                    atom want_text: str = infer_render(ctx.infer, want)
+                    atom found_text: str = infer_render(ctx.infer, param_ty)
+                    if want_text != found_text && !str_contains(want_text, "?") {
+                        diag_emit(diags, "XP2065", f"mismatched types in closure parameter: expected `{want_text}`, found `{found_text}`", param_node.lo, param_node.hi)
+                    }
+                }
+            }
         } else {
             if position < expected_params.len() {
                 param_ty = expected_params.get(position)
@@ -479,7 +513,7 @@ pulse tc_closure_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expe
             tc_block(ctx, nodes, node.b, diags)
         } else {
             atom actual: int = tc_expr(ctx, nodes, node.b, ret_ty, diags)
-            tc_expect(ctx, ret_ty, actual, body, "return value", false, diags)
+            tc_expect(ctx, ret_ty, actual, body, "closure return value", false, diags)
         }
         ctx.fn_depth -= 1
         ctx.return_ty = saved_return
@@ -513,6 +547,19 @@ pulse tc_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
         if found >= 0 { return found }
         atom pulse_node: int = defs_pulse(ctx.db, node.text)
         if pulse_node >= 0 {
+            if nodes.get(pulse_node).generics != "" {
+                // XP2068: a generic pulse has no single
+                // closure value yet; wrap it in a lambda.
+                diag_emit(diags, "XP2068", f"generic pulse `{node.text}` cannot be used as a closure value yet", node.lo, node.hi)
+                // Error-recovery type marked with its origin:
+                // calling the binding is then XP2003, as
+                // stage 0 diagnoses both.
+                atom marked: int = infer_unknown(ctx.infer)
+                shadow marked_node = ctx.infer.tys.get(marked)
+                marked_node.name = "generic-pulse"
+                ctx.infer.tys.set(marked, marked_node)
+                return marked
+            }
             if ast_is_extern_pulse(nodes.get(pulse_node)) {
                 // XP2069: an extern pulse has a C ABI, not a
                 // closure value; wrap it (stage 0's message).
