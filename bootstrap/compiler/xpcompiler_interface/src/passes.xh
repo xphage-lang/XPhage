@@ -12,6 +12,7 @@ forge CompileSummary {
     mir_stmts: int = 0
     mir_locals: int = 0
     mir_unreachable: int = 0
+    mir_operands: int = 0
     diagnostics: int = 0
 }
 
@@ -31,6 +32,7 @@ pulse run_compiler_with_link_sources(source: str, lib_names: ref Vec<str>, lib_s
     borrowck_module(nodes, module, diags)
     lint_module(nodes, module, diags)
     atom mir_blocks: int = mir_build_module(nodes, module, body)
+    atom mir_operands: int = mir_lower_operands(nodes, body)
     atom flow: MirDataflow = mir_dataflow(nodes, body)
     return spawn CompileSummary {
         module: module
@@ -39,6 +41,7 @@ pulse run_compiler_with_link_sources(source: str, lib_names: ref Vec<str>, lib_s
         mir_stmts: body.stmts.len()
         mir_locals: body.locals.len()
         mir_unreachable: flow.unreachable
+        mir_operands: mir_operands
         diagnostics: diags.len()
     }
 }
@@ -99,6 +102,7 @@ pulse run_compiler_multi(sources: ref Vec<str>, lib_names: ref Vec<str>, lib_sou
     borrowck_module(nodes, module, diags)
     lint_module(nodes, module, diags)
     atom mir_blocks: int = mir_build_module(nodes, module, body)
+    atom mir_operands: int = mir_lower_operands(nodes, body)
     atom flow: MirDataflow = mir_dataflow(nodes, body)
     return spawn CompileSummary {
         module: module
@@ -107,6 +111,7 @@ pulse run_compiler_multi(sources: ref Vec<str>, lib_names: ref Vec<str>, lib_sou
         mir_stmts: body.stmts.len()
         mir_locals: body.locals.len()
         mir_unreachable: flow.unreachable
+        mir_operands: mir_operands
         diagnostics: diags.len()
     }
 }
