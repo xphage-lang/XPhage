@@ -240,35 +240,67 @@ pulse mir_move_paths(nodes: ref Vec<Node>, body: ref MirBody) -> MirMovePaths {
         }
         bi += 1
     }
-    shadow changed: int = 1
-    shadow rounds: int = 0
-    while changed == 1 && rounds < nb + 2 {
-        changed = 0
-        rounds += 1
-        bi = 0
-        while bi < nb {
-            shadow moved_in: Vec<str> = spawn Vec<str> {}
-            atom pred_list: Vec<int> = preds.get(bi)
-            shadow pi: int = 0
-            while pi < pred_list.len() {
-                atom pred: int = pred_list.get(pi)
-                atom pred_out: Vec<str> = mirdf_mp_transfer(nodes, body, pred, states.get(pred), sig_names, sig_quals, sig_returns)
-                shadow oi: int = 0
-                while oi < pred_out.len() {
-                    mirdf_mp_add(moved_in, pred_out.get(oi))
-                    oi += 1
+    // Worklist fixpoint: a block is revisited only when a
+    // predecessor's moved-out set grew, so a merged module
+    // with thousands of blocks does not pay rounds x blocks
+    // transfer scans.
+    shadow out_states: Vec<Vec<str>> = spawn Vec<Vec<str>> {}
+    bi = 0
+    while bi < nb {
+        shadow empty_out: Vec<str> = spawn Vec<str> {}
+        out_states.push(empty_out)
+        bi += 1
+    }
+    shadow queue: Vec<int> = spawn Vec<int> {}
+    shadow in_queue: Vec<bool> = spawn Vec<bool> {}
+    bi = 0
+    while bi < nb {
+        queue.push(bi)
+        in_queue.push(true)
+        bi += 1
+    }
+    shadow head: int = 0
+    while head < queue.len() {
+        atom cur: int = queue.get(head)
+        head += 1
+        in_queue.set(cur, false)
+        shadow moved_in: Vec<str> = spawn Vec<str> {}
+        atom pred_list: Vec<int> = preds.get(cur)
+        shadow pi: int = 0
+        while pi < pred_list.len() {
+            atom pred_out: Vec<str> = out_states.get(pred_list.get(pi))
+            shadow oi: int = 0
+            while oi < pred_out.len() {
+                mirdf_mp_add(moved_in, pred_out.get(oi))
+                oi += 1
+            }
+            pi += 1
+        }
+        states.set(cur, moved_in)
+        atom new_out: Vec<str> = mirdf_mp_transfer(nodes, body, cur, moved_in, sig_names, sig_quals, sig_returns)
+        atom old_out: Vec<str> = out_states.get(cur)
+        shadow grew: bool = new_out.len() != old_out.len()
+        shadow mi: int = 0
+        while mi < new_out.len() {
+            if !mirdf_mp_contains(old_out, new_out.get(mi)) { grew = true }
+            mi += 1
+        }
+        if grew {
+            out_states.set(cur, new_out)
+            atom block = body.blocks.get(cur)
+            shadow succ: int = 0
+            while succ < 3 {
+                shadow target: int = block.target
+                if succ == 1 { target = block.target2 }
+                if succ == 2 { target = block.catch_target }
+                if target >= 0 && target < nb && body.blocks.get(target).owner == block.owner {
+                    if !in_queue.get(target) {
+                        queue.push(target)
+                        in_queue.set(target, true)
+                    }
                 }
-                pi += 1
+                succ += 1
             }
-            atom stored: Vec<str> = states.get(bi)
-            if stored.len() != moved_in.len() { changed = 1 }
-            shadow mi: int = 0
-            while mi < moved_in.len() {
-                if !mirdf_mp_contains(stored, moved_in.get(mi)) { changed = 1 }
-                mi += 1
-            }
-            states.set(bi, moved_in)
-            bi += 1
         }
     }
     bi = 0
