@@ -8,8 +8,9 @@
 //
 // Types are the canonical scalars (int, float, bool,
 // char, str, void), forge/enum aggregate names (forge.xh
-// / enum.xh) and Vec/Map/Set container types
-// (container.xh). Anything else -- closure, sized
+// / enum.xh), Vec/Map/Set container types
+// (container.xh) and closure types (closure.xh, with the
+// `?` operator in try.xh). Anything else -- sized
 // integers, f32, raw pointers, a scalar reference -- is a
 // loud error naming the type or construct, never a silent
 // wrong value. Numeric conversions follow stage 0:
@@ -220,10 +221,21 @@ pulse lys_expr_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         if node.text == "stderr" || node.text == "stdout" || node.text == "stdin" {
             return "int"
         }
+        atom sig: int = lys_sig_index(ctx, node.text)
+        if sig >= 0 {
+            atom params: Vec<str> = lys_split_params(ctx.sig_params.get(sig))
+            return lys_closure_type_text(params, ctx.sig_ret.get(sig))
+        }
         return ""
+    }
+    if node.kind == ND_CLOSURE {
+        return lys_closure_signature(ctx, nodes, idx, "")
     }
     if node.kind == ND_UNARY {
         if node.text == "!" { return "bool" }
+        if node.text == "?" {
+            return lys_try_ok_type(ctx, lys_expr_type(ctx, nodes, node.a))
+        }
         return lys_expr_type(ctx, nodes, node.a)
     }
     if node.kind == ND_BINARY {
@@ -240,6 +252,10 @@ pulse lys_expr_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
     }
     if node.kind == ND_CALL && node.a >= 0 {
         atom callee = nodes.get(node.a)
+        atom callee_ty: str = lys_expr_type(ctx, nodes, node.a)
+        if lys_is_closure_type(callee_ty) {
+            return lys_bare_type(lys_closure_ret(callee_ty))
+        }
         if callee.kind == ND_FIELD {
             shadow variant_box: Vec<str> = spawn Vec<str> {}
             atom enum_name: str = lys_enum_chain(ctx, nodes, node.a, variant_box)
@@ -377,6 +393,9 @@ pulse lys_load_var(ctx: mut_ref LysCtx, name: str) -> str {
     atom local: int = lys_local_index(ctx, name)
     if local >= 0 {
         atom ty: str = ctx.loc_ty.get(local)
+        if lys_env_index(ctx.loc_slot.get(local)) >= 0 {
+            return lys_load_capture(ctx, ty, lys_env_index(ctx.loc_slot.get(local)))
+        }
         atom disp: int = lys_slot_disp(ctx.loc_slot.get(local))
         if ty == "float" {
             lys_movsd_load_rbp(ctx, 0, disp)
@@ -399,6 +418,9 @@ pulse lys_load_var(ctx: mut_ref LysCtx, name: str) -> str {
         lys_load_got(ctx, LYS_RAX, name)
         return "int"
     }
+    if lys_sig_index(ctx, name) >= 0 {
+        return lys_pulse_value(ctx, name, "")
+    }
     lys_fail(ctx, f"name {name}")
     return ""
 }
@@ -409,6 +431,10 @@ pulse lys_store_var(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, name: str) -> str
     atom local: int = lys_local_index(ctx, name)
     if local >= 0 {
         atom ty: str = ctx.loc_ty.get(local)
+        if lys_env_index(ctx.loc_slot.get(local)) >= 0 {
+            lys_store_capture(ctx, nodes, ty, lys_env_index(ctx.loc_slot.get(local)))
+            return ty
+        }
         atom disp: int = lys_slot_disp(ctx.loc_slot.get(local))
         lys_store_slot_value(ctx, nodes, ty, disp, -1)
         return ty
@@ -539,12 +565,17 @@ pulse lys_common_type(ctx: mut_ref LysCtx, op: str, left_ty: str, right_ty: str)
         lys_fail(ctx, f"operator {op} on {left_ty} and {right_ty}")
         return ""
     }
+    if left_ty == "" || right_ty == "" {
+        // Unknown operand type: no error here, so the
+        // caller emits the operand and the unsupported
+        // construct names itself.
+        return ""
+    }
     if left_ty == "str" || right_ty == "str" {
         if left_ty == "str" && right_ty == "str" { return "str" }
         lys_fail(ctx, f"operator {op} on {left_ty} and {right_ty}")
         return ""
     }
-    if left_ty == "" || right_ty == "" { return "" }
     if left_ty == "float" || right_ty == "float" { return "float" }
     return "int"
 }
@@ -660,7 +691,9 @@ pulse lys_emit_fstring(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, text: str) -> 
                     return ""
                 }
                 if started == 1 { lys_push_rax(ctx) }
+                ctx.in_fstring += 1
                 atom interp_ty: str = lys_expr(ctx, arena, expr_idx)
+                ctx.in_fstring -= 1
                 if ctx.error != "" { return "" }
                 if interp_ty == "int" {
                     lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
@@ -716,6 +749,21 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
         return ""
     }
     atom callee = nodes.get(node.a)
+    // Call through a closure value: a binding, a forge
+    // field, a Vec index/get result, a call result, an
+    // immediate lambda. A named pulse callee stays a
+    // direct call below; a container method or enum
+    // variant callee is not closure-typed.
+    shadow direct_pulse: int = 0
+    if callee.kind == ND_IDENT && lys_var_type(ctx, callee.text) == "" {
+        direct_pulse = 1
+    }
+    if direct_pulse == 0 {
+        atom callee_ty: str = lys_expr_type(ctx, nodes, node.a)
+        if lys_is_closure_type(callee_ty) {
+            return lys_closure_call(ctx, nodes, idx, lys_normalize_closure(callee_ty))
+        }
+    }
     // Method call: Vec/Map/Set methods (container_method
     // .xh) and str.len()/size() (strlen); every other
     // method fails loudly by name.
@@ -747,7 +795,7 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
         return ""
     }
     if callee.kind != ND_IDENT {
-        lys_fail(ctx, "call through a closure value")
+        lys_fail(ctx, f"call through a {lys_expr_type(ctx, nodes, node.a)} value")
         return ""
     }
     atom name: str = callee.text
@@ -809,7 +857,7 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
         return "void"
     }
     if lys_var_type(ctx, name) != "" {
-        lys_fail(ctx, f"call through binding {name}")
+        lys_fail(ctx, f"call through binding {name} of type {lys_var_type(ctx, name)}")
         return ""
     }
     atom sig: int = lys_sig_index(ctx, name)
@@ -903,7 +951,7 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
     }
     i = 0
     while i < args.len() {
-        atom arg_ty: str = lys_expr(ctx, nodes, args.get(i))
+        atom arg_ty: str = lys_expr_exp(ctx, nodes, args.get(i), params.get(i))
         if ctx.error != "" { return "" }
         lys_convert(ctx, arg_ty, param_tys.get(i))
         if ctx.error != "" { return "" }
@@ -939,11 +987,9 @@ pulse lys_emit_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str 
         if cc >= 0 { symbol = name.slice(cc + 2, name.len()) }
         lys_call_extern(ctx, symbol)
     } else {
-        if ctx.sig_fn.get(sig) < 0 {
-            lys_fail(ctx, f"declared-only pulse {name}")
-            return ""
-        }
-        lys_call_fn(ctx, ctx.sig_fn.get(sig))
+        atom fn_index: int = lys_queue_pulse(ctx, sig)
+        if ctx.error != "" { return "" }
+        lys_call_fn(ctx, fn_index)
     }
     if area > 0 {
         lys_add_rsp(ctx, area)
@@ -1010,6 +1056,9 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         return lys_load_var(ctx, node.text)
     }
     if node.kind == ND_UNARY {
+        if node.text == "?" {
+            return lys_try_expr(ctx, nodes, idx)
+        }
         if node.text == "-" && node.a >= 0 && nodes.get(node.a).kind == ND_INT && nodes.get(node.a).text == "9223372036854775808" {
             // The one decimal spelling past the i64 maximum
             // that must work: -9223372036854775808.
@@ -1174,8 +1223,7 @@ pulse lys_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         return lys_cont_index(ctx, nodes, idx)
     }
     if node.kind == ND_CLOSURE {
-        lys_fail(ctx, "closure literal")
-        return ""
+        return lys_closure_expr(ctx, nodes, idx, "")
     }
     if node.kind == ND_CHAR {
         atom cp: int = lys_char_literal_value(ctx, node.text)
@@ -1272,7 +1320,7 @@ pulse lys_emit_assign_index(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int)
     lys_cont_word_ptr(ctx, canon, recv_slot, index_slot, 0)
     lys_push_rax(ctx)
     if node.text == "=" {
-        atom value_ty: str = lys_expr(ctx, nodes, node.b)
+        atom value_ty: str = lys_expr_exp(ctx, nodes, node.b, elem_ty)
         if ctx.error != "" { return 0 }
         lys_convert(ctx, value_ty, elem_ty)
         if ctx.error != "" { return 0 }
@@ -1364,7 +1412,7 @@ pulse lys_emit_assign(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> in
         if ctx.error != "" { return 0 }
         lys_push_rax(ctx)
         if node.text == "=" {
-            atom value_ty: str = lys_expr(ctx, nodes, node.b)
+            atom value_ty: str = lys_expr_exp(ctx, nodes, node.b, field_ty)
             if ctx.error != "" { return 0 }
             lys_convert(ctx, value_ty, field_ty)
             if ctx.error != "" { return 0 }
@@ -1430,7 +1478,7 @@ pulse lys_emit_assign(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> in
         return 0
     }
     if node.text == "=" {
-        atom value_ty: str = lys_expr(ctx, nodes, node.b)
+        atom value_ty: str = lys_expr_exp(ctx, nodes, node.b, target_ty)
         if ctx.error != "" { return 0 }
         lys_convert(ctx, value_ty, target_ty)
         if ctx.error != "" { return 0 }
