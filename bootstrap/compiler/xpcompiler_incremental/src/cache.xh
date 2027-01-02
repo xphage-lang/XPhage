@@ -22,7 +22,10 @@
 // v6: vortex/catch/finally grammar and XP2079.
 // v7: decimal/bigint/SIMD typing and XP2050-XP2058 numeric
 // diagnostics; flexible-literal context (wrap_arith).
-atom INCREMENTAL_VERSION: int = 7
+// v8: rich diagnostic rendering (span underline, help,
+// stage-0 ordering) and message-format/zone/backend in the
+// key material.
+atom INCREMENTAL_VERSION: int = 8
 
 forge IncrementalRecord {
     key: str = ""
