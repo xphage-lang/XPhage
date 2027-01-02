@@ -236,7 +236,7 @@ pulse lys_write_elf(ctx: mut_ref LysCtx) -> Vec<int> {
     lys_write_shdr(out, n_note, 1, 0, out.len(), 0, 0, 0, 1, 0)
     // ELF header, patched over the reserved 64 bytes:
     // magic, ELFCLASS64, little-endian, System V, ET_REL,
-    // EM_X86_64.
+    // EM_X86_64 or EM_AARCH64.
     out.set(0, 127)
     out.set(1, 69)
     out.set(2, 76)
@@ -245,9 +245,12 @@ pulse lys_write_elf(ctx: mut_ref LysCtx) -> Vec<int> {
     out.set(5, 1)
     out.set(6, 1)
     out.set(7, 0)
-    // e_type ET_REL and e_machine EM_X86_64 as two u16
-    // fields, e_version 1; e_entry/e_phoff stay zero.
-    lys_set32(out, 16, 1 + 62 * 65536)
+    // e_type ET_REL and e_machine (EM_X86_64 62 /
+    // EM_AARCH64 183) as two u16 fields, e_version 1;
+    // e_entry/e_phoff stay zero.
+    shadow machine: int = 62
+    if ctx.arch == 1 { machine = 183 }
+    lys_set32(out, 16, 1 + machine * 65536)
     lys_set32(out, 20, 1)
     shadow shoff_bytes: Vec<int> = spawn Vec<int> {}
     lys_b64(shoff_bytes, shoff)
