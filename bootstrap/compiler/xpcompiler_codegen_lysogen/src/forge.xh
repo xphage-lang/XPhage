@@ -415,6 +415,9 @@ pulse lys_default_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) -> s
         lys_cont_new(ctx)
         return canon
     }
+    if lys_is_extended(ty) {
+        return lys_numeric_default(ctx, ty)
+    }
     if !lys_is_aggregate(ctx, ty) {
         lys_load_default(ctx, ty)
         return ty
@@ -525,6 +528,9 @@ pulse lys_copy_value_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str) ->
     if lys_is_container(ty) {
         return lys_cont_copy(ctx, nodes, ty)
     }
+    if lys_is_extended(ty) {
+        return lys_numeric_copy_body(ctx, ty)
+    }
     lys_validate_decl(ctx, ty, "")
     if ctx.error != "" { return 0 }
     lys_push_rax(ctx)
@@ -559,6 +565,9 @@ pulse lys_assign_contents_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: st
     }
     if lys_is_container(ty) {
         return lys_cont_assign_contents(ctx, nodes, ty)
+    }
+    if lys_is_extended(ty) {
+        return lys_numeric_assign_body(ctx, ty)
     }
     if lys_is_enum(ctx, ty) {
         return lys_enum_assign_contents_stack(ctx, nodes, ty)
@@ -728,6 +737,9 @@ pulse lys_heap_compare_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: str, 
     }
     if lys_is_container(ty) {
         return lys_container_compare(ctx, nodes, op, ty)
+    }
+    if lys_is_extended(ty) {
+        return lys_numeric_compare_body(ctx, op, ty)
     }
     if op == ">" || op == "<=" {
         lys_load_rsp(ctx, LYS_RAX, 0)
