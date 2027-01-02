@@ -349,7 +349,7 @@ pulse lys_alloc(ctx: mut_ref LysCtx, slots: int) -> int {
 // rax: result in rax (int/bool/char/str/aggregate) or
 // xmm0 (float).
 pulse lys_load_member(ctx: mut_ref LysCtx, ty: str, index: int) -> int {
-    if ty == "float" {
+    if ty == "float" || ty == "f32" {
         lys_movsd_load_mem(ctx, LYS_RAX, index * 8)
     } else {
         lys_load_mem(ctx, LYS_RAX, LYS_RAX, index * 8)
@@ -367,7 +367,7 @@ pulse lys_store_member_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str,
         if ctx.error != "" { return 0 }
     }
     lys_load_rsp(ctx, LYS_RCX, 0)
-    if ty == "float" {
+    if ty == "float" || ty == "f32" {
         lys_movsd_store_mem(ctx, LYS_RCX, index * 8)
     } else {
         lys_store_mem(ctx, LYS_RAX, LYS_RCX, index * 8)
@@ -383,13 +383,13 @@ pulse lys_store_slot_value(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, s
         if ctx.error != "" { return 0 }
     }
     if glob_off >= 0 {
-        if ty == "float" {
+        if ty == "float" || ty == "f32" {
             lys_movsd_store_section(ctx, 0, ".data", glob_off)
         } else {
             lys_store_section(ctx, LYS_RAX, ".data", glob_off)
         }
     } else {
-        if ty == "float" {
+        if ty == "float" || ty == "f32" {
             lys_movsd_store_rbp(ctx, 0, slot_disp)
         } else {
             lys_store_rbp(ctx, LYS_RAX, slot_disp)
@@ -576,7 +576,7 @@ pulse lys_assign_contents_body(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: st
             if ctx.error != "" { return 0 }
         }
         lys_load_rsp(ctx, LYS_RCX, 0)
-        if field_ty == "float" {
+        if field_ty == "float" || field_ty == "f32" {
             lys_movsd_store_mem(ctx, LYS_RCX, index * 8)
         } else {
             lys_store_mem(ctx, LYS_RAX, LYS_RCX, index * 8)
@@ -618,7 +618,7 @@ pulse lys_compare_values_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: st
     }
     lys_load_rsp(ctx, LYS_RAX, 8)
     lys_load_rsp(ctx, LYS_RCX, 0)
-    if ty == "float" {
+    if ty == "float" || ty == "f32" {
         lys_movq_xmm0_rax(ctx)
         lys_mov_rr(ctx, LYS_RAX, LYS_RCX)
         // movq xmm1, rax
@@ -627,7 +627,7 @@ pulse lys_compare_values_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: st
         lys_e(ctx, 15)
         lys_e(ctx, 110)
         lys_modrm(ctx, 3, 1, LYS_RAX)
-        lys_apply_binary(ctx, op, "float")
+        lys_apply_binary(ctx, op, ty)
         return 0
     }
     if ty == "str" {
@@ -636,14 +636,14 @@ pulse lys_compare_values_stack(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, op: st
         lys_apply_binary(ctx, op, "str")
         return 0
     }
-    lys_apply_binary(ctx, op, "int")
+    lys_apply_binary(ctx, op, ty)
     return 0
 }
 
 // Push the word form of the value in rax/xmm0 (float
 // bits move through rax).
 pulse lys_push_value_word(ctx: mut_ref LysCtx, ty: str) -> int {
-    if ty == "float" {
+    if ty == "float" || ty == "f32" {
         lys_movq_rax_xmm0(ctx)
     }
     lys_push_rax(ctx)
@@ -824,9 +824,9 @@ pulse lys_emit_fmt_char_helper(ctx: mut_ref LysCtx) -> int {
     lys_push_reg(ctx, LYS_RBX)
     lys_push_reg(ctx, 12)
     lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
-    lys_mov_imm32(ctx, LYS_RDI, 5)
+    lys_mov_imm32(ctx, LYS_RDI, 13)
     lys_call_extern(ctx, "malloc")
-    lys_mov_rr(ctx, 12, LYS_RAX)
+    lys_lea_mem(ctx, 12, LYS_RAX, 8)
     // if cp < 128: one byte.
     lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
     lys_e(ctx, 72)
@@ -840,6 +840,8 @@ pulse lys_emit_fmt_char_helper(ctx: mut_ref LysCtx) -> int {
     lys_e(ctx, 49)
     lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
     lys_store_mem_byte(ctx, 12, 1)
+    lys_mov32(ctx, LYS_RAX, 1)
+    lys_store_mem(ctx, LYS_RAX, 12, -8)
     lys_jmp(ctx, done_label)
     // cp < 2048: two bytes, else three/four through the
     // same shifts lys_push_utf8 encodes at compile time.
@@ -868,6 +870,8 @@ pulse lys_emit_fmt_char_helper(ctx: mut_ref LysCtx) -> int {
     lys_e(ctx, 49)
     lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
     lys_store_mem_byte(ctx, 12, 2)
+    lys_mov32(ctx, LYS_RAX, 2)
+    lys_store_mem(ctx, LYS_RAX, 12, -8)
     lys_jmp(ctx, done_label)
     lys_bind_label(ctx, len3_label)
     lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
@@ -907,6 +911,8 @@ pulse lys_emit_fmt_char_helper(ctx: mut_ref LysCtx) -> int {
     lys_e(ctx, 49)
     lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
     lys_store_mem_byte(ctx, 12, 3)
+    lys_mov32(ctx, LYS_RAX, 3)
+    lys_store_mem(ctx, LYS_RAX, 12, -8)
     lys_jmp(ctx, done_label)
     lys_bind_label(ctx, len4_label)
     // buf[0] = 240 + cp/262144
@@ -952,6 +958,8 @@ pulse lys_emit_fmt_char_helper(ctx: mut_ref LysCtx) -> int {
     lys_e(ctx, 49)
     lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
     lys_store_mem_byte(ctx, 12, 4)
+    lys_mov32(ctx, LYS_RAX, 4)
+    lys_store_mem(ctx, LYS_RAX, 12, -8)
     lys_bind_label(ctx, done_label)
     lys_mov_rr(ctx, LYS_RAX, 12)
     lys_pop_reg(ctx, 12)
