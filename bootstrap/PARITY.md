@@ -456,8 +456,16 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    and output shape; unknown options fail loudly.
    `--backend=xil|llvm|lysogen`, `--emit=cpp|ast|llvm|obj|xcu`
    and `--message-format=json|human` match stage 0
-   (`--emit=ir` fails loudly by name; `--dump-mir` is the
-   MIR dump). `--target=<triple>` follows stage 0 per
+   (`--emit=ir` writes the XPIR text dump to
+   `<out>.xpir` for the core surface -- pulses over
+   int/float/bool/char/str, locals, assignment,
+   arithmetic/comparison/short-circuit logic, named
+   calls, beam, if/elif/else, while with break/continue,
+   return, top-level scalar globals -- byte-identical to
+   stage 0's dump including temp/label numbering;
+   anything outside that surface fails loudly by name
+   rather than dumping an approximation; `--dump-mir` is
+   the MIR dump). `--target=<triple>` follows stage 0 per
    backend: check/XIL record and ignore it (even an
    unknown triple builds, as stage 0), Lysogen accepts
    x86_64 and AArch64 triples (a cross platform without
@@ -555,8 +563,26 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    Pratt levels exactly (`&`/`^`/`|` bind tighter than
    `==`, shifts looser than `+`), so the golden
    `bitwise_precedence` program passes on all three
-   backends; the `|>` pipeline operator is still a
-   front-end gap.
+   backends. The `|>` pipeline operator parses at stage
+   0's precedence (below `||`, left-associative, the
+   right side the whole following expression), type
+   checks with stage 0's diagnostics (XP2004 arity,
+   XP2065 lambda shape, XP2019 method-as-value), and
+   rewrites to the ordinary call in monomorphisation, so
+   named/closure/lambda/call-result/index targets and
+   generic targets run identically on all three
+   backends. Tuple types, literals (including unit and
+   one-element), element reads/writes, flat destructure
+   bindings, and tuples in containers, Map/Set keys,
+   enum payloads and closure elements likewise run on
+   all three backends: monomorphisation concretises a
+   tuple type to a synthetic forge, so copy, equality
+   and ordering keep forge semantics everywhere. A
+   generic method parameter bound only by its closure
+   argument (including a nested-generic closure
+   parameter) now infers at the call site, with stage
+   0's XP2065 shape diagnostic; beaming a tuple, forge,
+   enum or closure is XP2073/XP2067 as in stage 0.
 3. **Backends**: `xpcompiler_codegen_llvm` emits LLVM IR
    text (`--emit=llvm`, `build --backend=llvm` via clang)
    and `xpcompiler_codegen_lysogen` is an own machine-code
@@ -810,10 +836,20 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    byte-identical stdout/stderr/exit against stage 0 on
    both backends, and a sample of the
    same gate passing under the stage-2 binary. Golden
-   closures_big (pipeline operator), closures_tuple and
-   generic_method_closure_infer still stop in the front
-   end and closures_sized on sized types, all
-   pre-existing gaps outside these backends. Stage-0 limits
+   closures_big, closures_tuple,
+   generic_method_closure_infer and closures_sized pass
+   byte-identical on all three backends, as do examples
+   01-10 (example 10's SIMD method call inside an
+   f-string included: the XIL backend now reads binding
+   and declaration types from the module arena while
+   emitting an interpolation arena, and the Lysogen
+   backend types a closure body that calls through a
+   closure parameter). A generic pulse as a pipeline
+   target binds its parameter from the piped argument
+   here (stage 0 leaves the result typed as the
+   parameter and rejects beaming it), and pipeline or
+   tuple misuse that leaks a C++ error in stage 0 gets
+   the proper XP diagnostic here. Stage-0 limits
    not reproduced: a default enum is the first variant
    here (stage 0 leaves a no-initialiser local enum's tag
    undefined), heap globals default-construct (stage 0
