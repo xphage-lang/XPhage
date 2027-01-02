@@ -31,7 +31,9 @@ pulse is_keyword(word: str) -> bool {
     if word == "in" || word == "return" || word == "break" || word == "continue" { return true }
     if word == "probe" || word == "diverge" || word == "beam" { return true }
     if word == "true" || word == "false" || word == "ref" || word == "mut_ref" { return true }
-    if word == "extern" || word == "link" || word == "cast" { return true }
+    if word == "extern" || word == "cast" { return true }
+    // `link` is contextual (only after `~`), as in stage 0:
+    // a parameter may be named `link`.
     if word == "realm" || word == "use" || word == "const" { return true }
     // `vortex`/`finally` are reserved (stage 0 lexer);
     // `catch` stays a contextual identifier, recognised
