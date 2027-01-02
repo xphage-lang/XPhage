@@ -226,7 +226,11 @@ pulse tc_probe_bindings(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, scrutinee: i
         shadow ty: int = -1
         if j < payload_tys.len() { ty = payload_tys.get(j) }
         if ty < 0 { ty = infer_unknown(ctx.infer) }
-        tc_push(ctx, binding_names.get(j), ty, false)
+        // A probe binding is a mutable copy of the
+        // payload, as stage 0 binds it: assigning it (or
+        // a field of an aggregate binding) never touches
+        // the scrutinee, and is not XP2030.
+        tc_push(ctx, binding_names.get(j), ty, true)
         j += 1
     }
     return binding_names.len()
