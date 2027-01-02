@@ -30,7 +30,13 @@ pulse resolve_known(names: ref Vec<str>, name: str) -> bool {
     return resolve_is_builtin(name)
 }
 
-pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diags: mut_ref Vec<Diag>) -> int {
+// `self_candidate` is the binding whose direct closure
+// initializer is being walked; inside that closure it
+// becomes `self_active`, and a reference to it that does
+// not resolve to an outer binding or a parameter is
+// XP2066 (a closure cannot capture itself, stage 0).
+// A nested closure clears it: that reference is XP2002.
+pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, self_candidate: str, self_active: str, diags: mut_ref Vec<Diag>) -> int {
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
     if node.kind == ND_PULSE || node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS || node.kind == ND_IMPL {
@@ -52,33 +58,37 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
                 }
             }
         }
-        resolve_walk(nodes, node.a, names, diags)
-        resolve_walk(nodes, node.b, names, diags)
+        resolve_walk(nodes, node.a, names, "", "", diags)
+        resolve_walk(nodes, node.b, names, "", "", diags)
         while names.len() > mark { names.pop() }
-        resolve_walk(nodes, node.c, names, diags)
+        resolve_walk(nodes, node.c, names, self_candidate, self_active, diags)
         return 1
     }
     if node.kind == ND_PARAM || node.kind == ND_ATOM || node.kind == ND_SHADOW {
-        resolve_walk(nodes, node.a, names, diags)
+        shadow candidate: str = ""
+        if node.a >= 0 && nodes.get(node.a).kind == ND_CLOSURE && !resolve_known(names, node.text) {
+            candidate = node.text
+        }
+        resolve_walk(nodes, node.a, names, candidate, "", diags)
         names.push(node.text)
-        resolve_walk(nodes, node.c, names, diags)
+        resolve_walk(nodes, node.c, names, self_candidate, self_active, diags)
         return 1
     }
     if node.kind == ND_FOR {
-        resolve_walk(nodes, node.a, names, diags)
+        resolve_walk(nodes, node.a, names, self_candidate, self_active, diags)
         atom mark: int = names.len()
         names.push(node.text)
-        resolve_walk(nodes, node.b, names, diags)
+        resolve_walk(nodes, node.b, names, self_candidate, self_active, diags)
         while names.len() > mark { names.pop() }
-        resolve_walk(nodes, node.c, names, diags)
+        resolve_walk(nodes, node.c, names, self_candidate, self_active, diags)
         return 1
     }
     if node.kind == ND_CLOSURE {
         atom mark: int = names.len()
-        resolve_walk(nodes, node.a, names, diags)
-        resolve_walk(nodes, node.b, names, diags)
+        resolve_walk(nodes, node.a, names, "", "", diags)
+        resolve_walk(nodes, node.b, names, "", self_candidate, diags)
         while names.len() > mark { names.pop() }
-        resolve_walk(nodes, node.c, names, diags)
+        resolve_walk(nodes, node.c, names, self_candidate, self_active, diags)
         return 1
     }
     if node.kind == ND_DIVERGE {
@@ -92,9 +102,9 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
             }
             i += 1
         }
-        resolve_walk(nodes, node.a, names, diags)
+        resolve_walk(nodes, node.a, names, self_candidate, self_active, diags)
         while names.len() > mark { names.pop() }
-        resolve_walk(nodes, node.c, names, diags)
+        resolve_walk(nodes, node.c, names, self_candidate, self_active, diags)
         return 1
     }
     if node.kind == ND_VORTEX {
@@ -103,28 +113,28 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
         // in the catch block, and the finally block resolves
         // in the enclosing scope -- try/catch locals are not
         // visible in it, on any backend.
-        resolve_walk(nodes, node.a, names, diags)
+        resolve_walk(nodes, node.a, names, self_candidate, self_active, diags)
         shadow part: int = node.b
         while part >= 0 {
             atom pnode = nodes.get(part)
             if pnode.kind == ND_FINALLY {
-                resolve_walk(nodes, pnode.a, names, diags)
+                resolve_walk(nodes, pnode.a, names, self_candidate, self_active, diags)
             } else {
                 atom mark: int = names.len()
                 if node.text != "" { names.push(node.text) }
-                resolve_walk(nodes, part, names, diags)
+                resolve_walk(nodes, part, names, self_candidate, self_active, diags)
                 while names.len() > mark { names.pop() }
             }
             part = pnode.c
         }
-        resolve_walk(nodes, node.c, names, diags)
+        resolve_walk(nodes, node.c, names, self_candidate, self_active, diags)
         return 1
     }
     if node.kind == ND_BLOCK {
         atom mark: int = names.len()
-        resolve_walk(nodes, node.a, names, diags)
+        resolve_walk(nodes, node.a, names, self_candidate, self_active, diags)
         while names.len() > mark { names.pop() }
-        resolve_walk(nodes, node.c, names, diags)
+        resolve_walk(nodes, node.c, names, self_candidate, self_active, diags)
         return 1
     }
     if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && nodes.get(node.a).aux != "realm-unknown" {
@@ -132,20 +142,28 @@ pulse resolve_walk(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, diag
         // stage 0, distinct from an unresolved value XP2001.
         atom callee = nodes.get(node.a)
         if !resolve_known(names, callee.text) {
-            diag_emit(diags, "XP2002", f"cannot find function `{callee.text}` in this scope", callee.lo, callee.hi)
+            if self_active != "" && callee.text == self_active {
+                diag_emit(diags, "XP2066", f"closure `{callee.text}` cannot capture itself", callee.lo, callee.hi)
+            } else {
+                diag_emit(diags, "XP2002", f"cannot find function `{callee.text}` in this scope", callee.lo, callee.hi)
+            }
         }
-        resolve_walk(nodes, node.b, names, diags)
-        resolve_walk(nodes, node.c, names, diags)
+        resolve_walk(nodes, node.b, names, self_candidate, self_active, diags)
+        resolve_walk(nodes, node.c, names, self_candidate, self_active, diags)
         return 1
     }
     if node.kind == ND_IDENT && node.aux != "link" && node.aux != "realm-unknown" {
         if !resolve_known(names, node.text) {
-            diag_emit(diags, "XP2001", f"unresolved name `{node.text}`", node.lo, node.hi)
+            if self_active != "" && node.text == self_active {
+                diag_emit(diags, "XP2066", f"closure `{node.text}` cannot capture itself", node.lo, node.hi)
+            } else {
+                diag_emit(diags, "XP2001", f"unresolved name `{node.text}`", node.lo, node.hi)
+            }
         }
     }
-    resolve_walk(nodes, node.a, names, diags)
-    resolve_walk(nodes, node.b, names, diags)
-    resolve_walk(nodes, node.c, names, diags)
+    resolve_walk(nodes, node.a, names, self_candidate, self_active, diags)
+    resolve_walk(nodes, node.b, names, self_candidate, self_active, diags)
+    resolve_walk(nodes, node.c, names, self_candidate, self_active, diags)
     return 1
 }
 
@@ -179,7 +197,7 @@ pulse resolve_module_with_libs(nodes: ref Vec<Node>, module: int, lib_names: ref
             }
             item = node.c
         }
-        resolve_walk(nodes, nodes.get(module).a, names, diags)
+        resolve_walk(nodes, nodes.get(module).a, names, "", "", diags)
     }
     return diags.len() - before
 }
