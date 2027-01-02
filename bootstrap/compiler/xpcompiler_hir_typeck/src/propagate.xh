@@ -163,22 +163,29 @@ pulse tc_propagate_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, di
     atom operand: int = tc_expr(ctx, nodes, node.a, -1, diags)
     atom op_shape: TcTryShape = tc_try_shape(ctx, nodes, operand)
     if ctx.fn_depth == 0 {
-        diag_emit(diags, "XP2040", "the `?` operator can only be used inside a pulse", node.lo, node.hi)
+        diag_emit_help(diags, "XP2040", "the `?` operator can only be used inside a pulse", node.lo, node.hi, 1, "`?` returns early from the enclosing function, so it needs one; top-level statements have nothing to return to")
         if op_shape.ok_ty >= 0 { return op_shape.ok_ty }
         return infer_unknown(ctx.infer)
     }
     atom fn_shape: TcTryShape = tc_try_shape(ctx, nodes, ctx.return_ty)
     if fn_shape.kind == 0 {
-        diag_emit(diags, "XP2041", f"the `?` operator can only be used in a pulse that returns Result or Option, but this one returns `{infer_render(ctx.infer, ctx.return_ty)}`", node.lo, node.hi)
+        shadow what: str = f"returns `{infer_render(ctx.infer, ctx.return_ty)}`"
+        if infer_head(ctx.infer, ctx.return_ty) == "void" { what = "returns nothing" }
+        diag_emit_help(diags, "XP2041", f"the `?` operator can only be used in a pulse that returns Result or Option, but `{ctx.fn_name}` {what}", node.lo, node.hi, 1, "change the return type to `Result<T, E>` (or `Option<T>`), or handle the value with `probe` instead of `?`")
         if op_shape.ok_ty >= 0 { return op_shape.ok_ty }
         return infer_unknown(ctx.infer)
     }
     if op_shape.kind == 0 {
-        diag_emit(diags, "XP2042", f"`?` applied to a non-Result/Option value of type `{infer_render(ctx.infer, operand)}`", node.lo, node.hi)
+        atom operand_text: str = infer_render(ctx.infer, operand)
+        diag_emit_help(diags, "XP2042", f"the `?` operator can only be applied to a Result or Option, but this value has type `{operand_text}`", node.lo, node.hi, 1, f"`?` unwraps the success value and returns the failure early; a plain `{operand_text}` has no failure case")
         return infer_unknown(ctx.infer)
     }
     if op_shape.kind > 0 && fn_shape.kind > 0 && op_shape.kind != fn_shape.kind {
-        diag_emit(diags, "XP2043", f"cannot use `?` on `{infer_render(ctx.infer, operand)}` in a pulse that returns `{infer_render(ctx.infer, ctx.return_ty)}`", node.lo, node.hi)
+        shadow op_word: str = "Option"
+        if op_shape.kind == 1 { op_word = "Result" }
+        shadow fn_word: str = "Option"
+        if fn_shape.kind == 1 { fn_word = "Result" }
+        diag_emit_help(diags, "XP2043", f"cannot use `?` on `{infer_render(ctx.infer, operand)}` in a pulse that returns `{infer_render(ctx.infer, ctx.return_ty)}`", node.lo, node.hi, 1, f"`?` does not convert between {op_word} and {fn_word}; `probe` on the value and build the {fn_word} you want")
     }
     if op_shape.kind == 1 && fn_shape.kind == 1 && op_shape.fail_ty >= 0 && fn_shape.fail_ty >= 0 {
         atom op_fail: str = infer_render(ctx.infer, op_shape.fail_ty)
@@ -187,7 +194,7 @@ pulse tc_propagate_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, di
             shadow snap: Vec<int> = infer_snapshot(ctx.infer)
             if !infer_unify(ctx.infer, op_shape.fail_ty, fn_shape.fail_ty) {
                 infer_rollback(ctx.infer, snap)
-                diag_emit(diags, "XP2044", f"`?` would return error type `{op_fail}`, but this pulse returns error type `{fn_fail}`", node.lo, node.hi)
+                diag_emit_help(diags, "XP2044", f"`?` would return error type `{op_fail}`, but `{ctx.fn_name}` returns error type `{fn_fail}`", node.lo, node.hi, 1, "there is no automatic error conversion; change one of the error types so they match, or `probe` and convert the error yourself")
             }
         }
     }
@@ -231,7 +238,7 @@ pulse tc_check_fstring_propagate(ctx: ref TypeCtx, node: ref Node, diags: mut_re
             j += 1
         }
         if has_q == 1 {
-            diag_emit(diags, "XP2045", "the `?` operator cannot be used inside an f-string interpolation", node.lo, node.hi)
+            diag_emit_help(diags, "XP2045", "the `?` operator cannot be used inside an f-string interpolation", node.lo, node.hi, 1, "bind the value first, then interpolate it: `atom v = expr?` and `{v}`")
             return 1
         }
         i = j
