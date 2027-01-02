@@ -11,9 +11,11 @@
 // (.o, elf.xh) for interop or as an XCU object (xcu.xh)
 // for the Lysogen linker (xpcompiler_linker), which links
 // it with the xprt archive and libc without the system
-// cc, stage 0's route. AArch64 emission is a later chunk;
-// asking for it stays a loud error in the driver, never a
-// silent fallback to another backend.
+// cc, stage 0's route. The same shared emitter also
+// emits AArch64 (arm64.xh maps its virtual registers
+// and stack slots onto AAPCS64), selected by the
+// driver's --target=; an unsupported triple stays a
+// loud error in the driver, never a silent fallback.
 //
 // The result carries the object as a Vec<int> of byte values
 // (0-255), not a str: a str can hold NUL bytes and io_write
@@ -69,6 +71,11 @@ forge LysogenResult {
 // index-addressed tables, never nested aggregates.
 forge LysCtx {
     error: str = ""
+    // Target architecture: 0 = x86_64, 1 = AArch64. The
+    // shared emitter walks the same concrete AST either
+    // way; the encoding helpers in x86.xh dispatch on
+    // this, and elf.xh/xcu.xh stamp the object for it.
+    arch: int = 0
     // Section contents under construction.
     text: Vec<int>
     rodata: Vec<int>
@@ -91,11 +98,20 @@ forge LysCtx {
     label_off: Vec<int>
     patch_off: Vec<int>
     patch_label: Vec<int>
+    // Patch shape per entry: 0 = x86_64 rel32 branch,
+    // 1 = AArch64 b (imm26), 2 = AArch64 b.cond (imm19,
+    // condition in the word). Resolved in emit.xh.
+    patch_kind: Vec<int>
     // Direct calls to functions in this object: rel32 field
     // offset and function-table index, patched once every
     // function offset is known (no relocation needed).
     call_patch_off: Vec<int>
     call_patch_fn: Vec<int>
+    // Call patch shape: 0 = x86_64 rel32 call/lea,
+    // 1 = AArch64 bl (imm26). (An AArch64 lea of a
+    // function goes through its symbol relocations, not
+    // a patch: the text base is the linker's choice.)
+    call_patch_kind: Vec<int>
     // Function table: symbol name, .text offset (-1 until
     // emitted), size, and whether the symbol is global
     // (only the `main` wrapper is).
