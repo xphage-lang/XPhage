@@ -560,11 +560,21 @@ pulse lys_epilogue(ctx: mut_ref LysCtx) -> int {
 // reached. Each keeps rsp 16-byte aligned at its own call
 // sites by construction (the push counts are spelled out).
 
+// lea reg, [base+disp], disp8.
+pulse lys_lea_mem(ctx: mut_ref LysCtx, reg: int, base: int, disp: int) -> int {
+    lys_rex(ctx, reg, base)
+    lys_e(ctx, 141)
+    lys_modrm(ctx, 1, reg, base)
+    lys_e(ctx, disp)
+    return ctx.text.len()
+}
+
 // __xp_lysogen_strcat(a, b) -> malloc'd a+b. Strings are
-// never freed: a str value in this backend is a C string
-// pointer with program lifetime, the same leak-by-design
-// the stage-0 scalar subset accepts until the runtime
-// string type lands in this backend.
+// never freed: a str value points at its bytes with the
+// byte length in the i64 header just before them and a
+// NUL after (binary-safe, like stage 0's std::string),
+// with program lifetime -- the leak-by-design the scalar
+// subset accepts until an owning runtime string lands.
 pulse lys_emit_strcat_helper(ctx: mut_ref LysCtx) -> int {
     lys_begin_fn(ctx, ctx.fn_strcat)
     lys_push_reg(ctx, LYS_RBP)
@@ -572,30 +582,40 @@ pulse lys_emit_strcat_helper(ctx: mut_ref LysCtx) -> int {
     lys_push_reg(ctx, LYS_RBX)
     lys_push_reg(ctx, 12)
     lys_push_reg(ctx, 13)
-    lys_sub_rsp(ctx, 8)
-    // rbx = a, r12 = b, r13 = strlen(a) then the buffer.
+    lys_push_reg(ctx, 14)
+    // rbx = a, r12 = b, r13 = len(a), r14 = len(b), then
+    // r13 = the data ptr of the new buffer.
     lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
     lys_mov_rr(ctx, 12, LYS_RSI)
-    lys_call_extern(ctx, "strlen")
-    lys_mov_rr(ctx, 13, LYS_RAX)
-    lys_mov_rr(ctx, LYS_RDI, 12)
-    lys_call_extern(ctx, "strlen")
-    lys_rr(ctx, 1, LYS_RAX, 13)
-    // lea rdi, [rax+1]
-    lys_e(ctx, 72)
-    lys_e(ctx, 141)
-    lys_modrm(ctx, 1, LYS_RDI, LYS_RAX)
-    lys_e(ctx, 1)
+    lys_load_mem(ctx, 13, LYS_RBX, -8)
+    lys_load_mem(ctx, 14, 12, -8)
+    lys_mov_rr(ctx, LYS_RDI, 13)
+    lys_rr(ctx, 1, LYS_RDI, 14)
+    lys_alu_reg_imm32(ctx, 0, LYS_RDI, 9)
     lys_call_extern(ctx, "malloc")
-    lys_mov_rr(ctx, 13, LYS_RAX)
+    lys_mov_rr(ctx, LYS_RDI, 13)
+    lys_rr(ctx, 1, LYS_RDI, 14)
+    lys_store_mem(ctx, LYS_RDI, LYS_RAX, 0)
+    lys_lea_mem(ctx, 13, LYS_RAX, 8)
     lys_mov_rr(ctx, LYS_RDI, 13)
     lys_mov_rr(ctx, LYS_RSI, LYS_RBX)
-    lys_call_extern(ctx, "strcpy")
-    lys_mov_rr(ctx, LYS_RDI, 13)
+    lys_load_mem(ctx, LYS_RDX, LYS_RBX, -8)
+    lys_call_extern(ctx, "memcpy")
+    lys_load_mem(ctx, LYS_RDX, LYS_RBX, -8)
+    lys_lea_mem(ctx, LYS_RDI, 13, 0)
+    lys_rr(ctx, 1, LYS_RDI, LYS_RDX)
     lys_mov_rr(ctx, LYS_RSI, 12)
-    lys_call_extern(ctx, "strcat")
+    lys_mov_rr(ctx, LYS_RDX, 14)
+    lys_call_extern(ctx, "memcpy")
     lys_mov_rr(ctx, LYS_RAX, 13)
-    lys_add_rsp(ctx, 8)
+    lys_rr(ctx, 1, LYS_RAX, 14)
+    lys_load_mem(ctx, LYS_RDX, LYS_RBX, -8)
+    lys_rr(ctx, 1, LYS_RAX, LYS_RDX)
+    lys_e(ctx, 198)
+    lys_modrm(ctx, 0, 0, LYS_RAX)
+    lys_e(ctx, 0)
+    lys_mov_rr(ctx, LYS_RAX, 13)
+    lys_pop_reg(ctx, 14)
     lys_pop_reg(ctx, 13)
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
@@ -615,10 +635,10 @@ pulse lys_emit_fmt_int_helper(ctx: mut_ref LysCtx) -> int {
     lys_push_reg(ctx, LYS_RBX)
     lys_push_reg(ctx, 12)
     lys_mov_rr(ctx, 12, LYS_RDI)
-    lys_mov_imm32(ctx, LYS_RDI, 32)
+    lys_mov_imm32(ctx, LYS_RDI, 40)
     lys_call_extern(ctx, "malloc")
     lys_mov_rr(ctx, LYS_RBX, LYS_RAX)
-    lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+    lys_lea_mem(ctx, LYS_RDI, LYS_RBX, 8)
     lys_mov_imm32(ctx, LYS_RSI, 32)
     lys_lea_section(ctx, LYS_RDX, ".rodata", lys_pool_text(ctx, "%lld"))
     lys_mov_rr(ctx, LYS_RCX, 12)
@@ -626,7 +646,8 @@ pulse lys_emit_fmt_int_helper(ctx: mut_ref LysCtx) -> int {
     lys_e(ctx, 49)
     lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
     lys_call_extern(ctx, "snprintf")
-    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_store_mem(ctx, LYS_RAX, LYS_RBX, 0)
+    lys_lea_mem(ctx, LYS_RAX, LYS_RBX, 8)
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
@@ -647,10 +668,10 @@ pulse lys_emit_fmt_float_helper(ctx: mut_ref LysCtx) -> int {
     lys_push_reg(ctx, 12)
     lys_movq_rax_xmm0(ctx)
     lys_mov_rr(ctx, 12, LYS_RAX)
-    lys_mov_imm32(ctx, LYS_RDI, 64)
+    lys_mov_imm32(ctx, LYS_RDI, 72)
     lys_call_extern(ctx, "malloc")
     lys_mov_rr(ctx, LYS_RBX, LYS_RAX)
-    lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+    lys_lea_mem(ctx, LYS_RDI, LYS_RBX, 8)
     lys_mov_imm32(ctx, LYS_RSI, 64)
     lys_lea_section(ctx, LYS_RDX, ".rodata", lys_pool_text(ctx, "%g"))
     lys_mov_rr(ctx, LYS_RAX, 12)
@@ -658,7 +679,8 @@ pulse lys_emit_fmt_float_helper(ctx: mut_ref LysCtx) -> int {
     // mov eax, 1: one vector argument for snprintf.
     lys_mov_imm32(ctx, LYS_RAX, 1)
     lys_call_extern(ctx, "snprintf")
-    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_store_mem(ctx, LYS_RAX, LYS_RBX, 0)
+    lys_lea_mem(ctx, LYS_RAX, LYS_RBX, 8)
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
@@ -700,22 +722,574 @@ pulse lys_emit_panic_msg_helper(ctx: mut_ref LysCtx) -> int {
     lys_push_reg(ctx, LYS_RBP)
     lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
     lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_load_mem(ctx, 12, LYS_RBX, -8)
+    lys_load_got(ctx, LYS_RDI, "stdout")
+    lys_call_extern(ctx, "fflush")
+    lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "panic: "))
+    lys_mov_imm32(ctx, LYS_RSI, 1)
+    lys_mov_imm32(ctx, LYS_RDX, 7)
+    lys_load_got(ctx, LYS_RCX, "stderr")
+    lys_call_extern(ctx, "fwrite")
+    lys_mov_rr(ctx, LYS_RDI, LYS_RBX)
+    lys_mov_imm32(ctx, LYS_RSI, 1)
+    lys_mov_rr(ctx, LYS_RDX, 12)
+    lys_load_got(ctx, LYS_RCX, "stderr")
+    lys_call_extern(ctx, "fwrite")
+    lys_mov_imm32(ctx, LYS_RDI, 10)
+    lys_load_got(ctx, LYS_RSI, "stderr")
+    lys_call_extern(ctx, "fputc")
+    lys_mov_imm32(ctx, LYS_RDI, 101)
+    lys_call_extern(ctx, "exit")
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_panic_msg)
+    return 0
+}
+
+// ---- sized/str runtime helpers -------------------------------
+// Small encoding helpers the str-method and extern helpers
+// share: 32-bit immediate moves and imm32 ALU forms on any
+// register, and a byte load through base+index.
+
+pulse lys_mov32(ctx: mut_ref LysCtx, dst: int, value: int) -> int {
+    if dst >= 8 {
+        lys_e(ctx, 65)
+        lys_e(ctx, 184 + dst - 8)
+    } else {
+        lys_e(ctx, 184 + dst)
+    }
+    lys_e32(ctx, value)
+    return ctx.text.len()
+}
+
+// cmp/and/add reg, imm32 (48 81 /7, /4, /0).
+pulse lys_alu_reg_imm32(ctx: mut_ref LysCtx, digit: int, reg: int, value: int) -> int {
+    lys_rex(ctx, 0, reg)
+    lys_e(ctx, 129)
+    lys_modrm(ctx, 3, digit, reg)
+    lys_e32(ctx, value)
+    return ctx.text.len()
+}
+
+// shl reg, imm8 (48 C1 /4).
+pulse lys_shl_reg(ctx: mut_ref LysCtx, reg: int, bits: int) -> int {
+    lys_rex(ctx, 0, reg)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 4, reg)
+    lys_e(ctx, bits)
+    return ctx.text.len()
+}
+
+// movzx eax, byte [base+index] (base is never rbp/r13,
+// whose mod=0 form would mean a disp32 follows).
+pulse lys_load_byte_index(ctx: mut_ref LysCtx, base: int, index: int) -> int {
+    shadow rex: int = 64
+    if index >= 8 { rex += 2 }
+    if base >= 8 { rex += 1 }
+    lys_e(ctx, rex)
+    lys_e(ctx, 15)
+    lys_e(ctx, 182)
+    lys_modrm(ctx, 0, LYS_RAX, LYS_RSP)
+    lys_e(ctx, (index & 7) * 8 + (base & 7))
+    return ctx.text.len()
+}
+
+// __xp_lysogen_fmt_uint(v) -> malloc'd "%llu" text, for
+// f-string interpolation of a u64.
+pulse lys_emit_fmt_uint_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_fmt_uint)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_mov_rr(ctx, 12, LYS_RDI)
+    lys_mov_imm32(ctx, LYS_RDI, 40)
+    lys_call_extern(ctx, "malloc")
+    lys_mov_rr(ctx, LYS_RBX, LYS_RAX)
+    lys_lea_mem(ctx, LYS_RDI, LYS_RBX, 8)
+    lys_mov_imm32(ctx, LYS_RSI, 32)
+    lys_lea_section(ctx, LYS_RDX, ".rodata", lys_pool_text(ctx, "%llu"))
+    lys_mov_rr(ctx, LYS_RCX, 12)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_call_extern(ctx, "snprintf")
+    lys_store_mem(ctx, LYS_RAX, LYS_RBX, 0)
+    lys_lea_mem(ctx, LYS_RAX, LYS_RBX, 8)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_fmt_uint)
+    return 0
+}
+
+// __xp_lysogen_str_dup(s) -> malloc'd copy. An extern str
+// return may name a runtime-owned buffer the next call
+// overwrites (xprt_fs_result); stage 0 wraps it in an
+// owning std::string, so the value copies.
+pulse lys_emit_str_dup_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_str_dup)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_push_reg(ctx, 13)
     lys_sub_rsp(ctx, 8)
     lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_rr(ctx, 133, LYS_RBX, LYS_RBX)
+    atom ok_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 5, ok_label)
+    // A null C string return throws stage 0's std::string
+    // construction-from-null error: caught by an enclosing
+    // vortex handler when one is live, else the terminate
+    // message and abort, exactly as stage 0.
+    lys_load_section(ctx, LYS_RAX, ".data", ctx.vor_top_off)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    atom uncaught_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, uncaught_label)
+    lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "basic_string: construction from null is not valid"))
+    lys_call_fn(ctx, ctx.fn_vortex_throw)
+    lys_bind_label(ctx, uncaught_label)
+    lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "terminate called after throwing an instance of 'std::logic_error'\n  what():  basic_string: construction from null is not valid\n"))
+    lys_mov_imm32(ctx, LYS_RSI, 1)
+    lys_mov_imm32(ctx, LYS_RDX, 127)
+    lys_load_got(ctx, LYS_RCX, "stderr")
+    lys_call_extern(ctx, "fwrite")
+    lys_call_extern(ctx, "abort")
+    lys_bind_label(ctx, ok_label)
+    lys_mov_rr(ctx, LYS_RDI, LYS_RBX)
+    lys_call_extern(ctx, "strlen")
+    lys_mov_rr(ctx, 12, LYS_RAX)
+    lys_lea_mem(ctx, LYS_RDI, LYS_RAX, 9)
+    lys_call_extern(ctx, "malloc")
+    lys_store_mem(ctx, 12, LYS_RAX, 0)
+    lys_lea_mem(ctx, 13, LYS_RAX, 8)
+    lys_mov_rr(ctx, LYS_RDI, 13)
+    lys_mov_rr(ctx, LYS_RSI, LYS_RBX)
+    lys_mov_rr(ctx, LYS_RDX, 12)
+    lys_call_extern(ctx, "memcpy")
+    lys_lea_mem(ctx, LYS_RAX, 13, 0)
+    lys_rr(ctx, 1, LYS_RAX, 12)
+    lys_e(ctx, 198)
+    lys_modrm(ctx, 0, 0, LYS_RAX)
+    lys_e(ctx, 0)
+    lys_mov_rr(ctx, LYS_RAX, 13)
+    lys_add_rsp(ctx, 8)
+    lys_pop_reg(ctx, 13)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_str_dup)
+    return 0
+}
+
+// __xp_lysogen_str_oob(what, index, len): stage 0's str
+// method panic contract -- `panic: str.<what>: index <i>
+// out of range (len <n>)` on stderr, exit 101, stdout
+// flushed first.
+pulse lys_emit_str_oob_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_str_oob)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_push_reg(ctx, 13)
+    lys_sub_rsp(ctx, 8)
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_mov_rr(ctx, 12, LYS_RSI)
+    lys_mov_rr(ctx, 13, LYS_RDX)
     lys_load_got(ctx, LYS_RDI, "stdout")
     lys_call_extern(ctx, "fflush")
     lys_load_got(ctx, LYS_RDI, "stderr")
-    lys_lea_section(ctx, LYS_RSI, ".rodata", lys_pool_text(ctx, "panic: %s\n"))
+    lys_lea_section(ctx, LYS_RSI, ".rodata", lys_pool_text(ctx, "panic: str.%s: index %lld out of range (len %lld)\n"))
     lys_mov_rr(ctx, LYS_RDX, LYS_RBX)
+    lys_mov_rr(ctx, LYS_RCX, 12)
+    lys_mov_rr(ctx, 8, 13)
     lys_e(ctx, 49)
     lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
     lys_call_extern(ctx, "fprintf")
     lys_mov_imm32(ctx, LYS_RDI, 101)
     lys_call_extern(ctx, "exit")
     lys_add_rsp(ctx, 8)
+    lys_pop_reg(ctx, 13)
+    lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
     lys_e(ctx, 195)
-    lys_end_fn(ctx, ctx.fn_panic_msg)
+    lys_end_fn(ctx, ctx.fn_str_oob)
+    return 0
+}
+
+// Shared prologue of the str method helpers: rbx = s,
+// r12 = index, r13 = the header length; the bounds check
+// the caller's oob label when index is outside [0, len).
+pulse lys_str_method_prologue(ctx: mut_ref LysCtx, oob_label: int) -> int {
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_push_reg(ctx, 13)
+    lys_sub_rsp(ctx, 8)
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_mov_rr(ctx, 12, LYS_RSI)
+    lys_load_mem(ctx, 13, LYS_RBX, -8)
+    lys_rr(ctx, 57, 12, 13)
+    lys_jcc(ctx, 3, oob_label)
+    return 0
+}
+
+pulse lys_str_method_epilogue(ctx: mut_ref LysCtx) -> int {
+    lys_add_rsp(ctx, 8)
+    lys_pop_reg(ctx, 13)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    return 0
+}
+
+// The oob tail: call the panic helper with the method
+// name; it never returns.
+pulse lys_str_method_oob(ctx: mut_ref LysCtx, oob_label: int, what: str) -> int {
+    lys_bind_label(ctx, oob_label)
+    lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, what))
+    lys_mov_rr(ctx, LYS_RSI, 12)
+    lys_mov_rr(ctx, LYS_RDX, 13)
+    lys_call_helper(ctx, ctx.fn_str_oob)
+    return 0
+}
+
+// __xp_lysogen_str_byte_at(s, i) -> the byte at i.
+pulse lys_emit_str_byte_at_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_str_byte_at)
+    atom oob_label: int = lys_new_label(ctx)
+    lys_str_method_prologue(ctx, oob_label)
+    lys_load_byte_index(ctx, LYS_RBX, 12)
+    lys_str_method_epilogue(ctx)
+    lys_str_method_oob(ctx, oob_label, "byte_at")
+    lys_end_fn(ctx, ctx.fn_str_byte_at)
+    return 0
+}
+
+// The UTF-8 sequence length a lead byte names, in rax
+// (the byte is in rax): 1 for ASCII and for a continuation
+// or invalid lead, else 2/3/4 by the lead pattern.
+pulse lys_utf8_lead_len(ctx: mut_ref LysCtx) -> int {
+    atom done_label: int = lys_new_label(ctx)
+    atom two_label: int = lys_new_label(ctx)
+    atom three_label: int = lys_new_label(ctx)
+    atom four_label: int = lys_new_label(ctx)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, LYS_RCX)
+    lys_e(ctx, 5)
+    lys_alu_reg_imm32(ctx, 7, LYS_RCX, 6)
+    lys_jcc(ctx, 4, two_label)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, LYS_RCX)
+    lys_e(ctx, 4)
+    lys_alu_reg_imm32(ctx, 7, LYS_RCX, 14)
+    lys_jcc(ctx, 4, three_label)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_e(ctx, 72)
+    lys_e(ctx, 193)
+    lys_modrm(ctx, 3, 5, LYS_RCX)
+    lys_e(ctx, 3)
+    lys_alu_reg_imm32(ctx, 7, LYS_RCX, 30)
+    lys_jcc(ctx, 4, four_label)
+    lys_mov32(ctx, LYS_RAX, 1)
+    lys_jmp(ctx, done_label)
+    lys_bind_label(ctx, two_label)
+    lys_mov32(ctx, LYS_RAX, 2)
+    lys_jmp(ctx, done_label)
+    lys_bind_label(ctx, three_label)
+    lys_mov32(ctx, LYS_RAX, 3)
+    lys_jmp(ctx, done_label)
+    lys_bind_label(ctx, four_label)
+    lys_mov32(ctx, LYS_RAX, 4)
+    lys_bind_label(ctx, done_label)
+    return 0
+}
+
+// __xp_lysogen_str_char_len_at(s, i) -> the UTF-8 length
+// at i, 1 when the sequence would run past the end.
+pulse lys_emit_str_char_len_at_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_str_char_len_at)
+    atom oob_label: int = lys_new_label(ctx)
+    lys_str_method_prologue(ctx, oob_label)
+    lys_load_byte_index(ctx, LYS_RBX, 12)
+    lys_utf8_lead_len(ctx)
+    // lea rcx, [r12+rax]; cmp rcx, r13; jbe done
+    lys_e(ctx, 74)
+    lys_e(ctx, 141)
+    lys_modrm(ctx, 0, LYS_RCX, LYS_RSP)
+    lys_e(ctx, 32)
+    lys_rr(ctx, 57, LYS_RCX, 13)
+    atom done_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 6, done_label)
+    lys_mov32(ctx, LYS_RAX, 1)
+    lys_bind_label(ctx, done_label)
+    lys_str_method_epilogue(ctx)
+    lys_str_method_oob(ctx, oob_label, "char_len_at")
+    lys_end_fn(ctx, ctx.fn_str_char_len_at)
+    return 0
+}
+
+// __xp_lysogen_str_char_at(s, i) -> the Unicode scalar at
+// i, U+FFFD for an invalid or truncated sequence.
+pulse lys_emit_str_char_at_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_str_char_at)
+    atom oob_label: int = lys_new_label(ctx)
+    lys_str_method_prologue(ctx, oob_label)
+    lys_load_byte_index(ctx, LYS_RBX, 12)
+    atom bad_label: int = lys_new_label(ctx)
+    atom done_label: int = lys_new_label(ctx)
+    lys_alu_reg_imm32(ctx, 7, LYS_RAX, 128)
+    lys_jcc(ctx, 2, done_label)
+    // r14 = sequence length, r15 = code point accumulator.
+    lys_push_reg(ctx, 14)
+    lys_push_reg(ctx, 15)
+    lys_push_reg(ctx, LYS_RAX)
+    lys_utf8_lead_len(ctx)
+    lys_mov_rr(ctx, 14, LYS_RAX)
+    lys_pop_reg(ctx, LYS_RAX)
+    lys_alu_reg_imm32(ctx, 7, 14, 1)
+    lys_jcc(ctx, 4, bad_label)
+    // lea rcx, [r12+r14]; cmp rcx, r13; ja bad
+    lys_e(ctx, 75)
+    lys_e(ctx, 141)
+    lys_modrm(ctx, 0, LYS_RCX, LYS_RSP)
+    lys_e(ctx, 52)
+    lys_rr(ctx, 57, LYS_RCX, 13)
+    lys_jcc(ctx, 7, bad_label)
+    // cp = b0 & mask(len): 31 / 15 / 7.
+    lys_mov_rr(ctx, 15, LYS_RAX)
+    atom mask_done: int = lys_new_label(ctx)
+    atom mask3_label: int = lys_new_label(ctx)
+    lys_alu_reg_imm32(ctx, 7, 14, 3)
+    lys_jcc(ctx, 4, mask3_label)
+    lys_alu_reg_imm32(ctx, 7, 14, 4)
+    atom mask4_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, mask4_label)
+    lys_alu_reg_imm32(ctx, 4, 15, 31)
+    lys_jmp(ctx, mask_done)
+    lys_bind_label(ctx, mask3_label)
+    lys_alu_reg_imm32(ctx, 4, 15, 15)
+    lys_jmp(ctx, mask_done)
+    lys_bind_label(ctx, mask4_label)
+    lys_alu_reg_imm32(ctx, 4, 15, 7)
+    lys_bind_label(ctx, mask_done)
+    // k in rcx from 1 to len-1: continuation bytes.
+    lys_mov32(ctx, LYS_RCX, 1)
+    atom loop_label: int = lys_new_label(ctx)
+    atom loop_done: int = lys_new_label(ctx)
+    lys_bind_label(ctx, loop_label)
+    lys_rr(ctx, 57, LYS_RCX, 14)
+    lys_jcc(ctx, 3, loop_done)
+    lys_push_reg(ctx, LYS_RCX)
+    // index = i + k via rdx scratch
+    lys_mov_rr(ctx, LYS_RDX, 12)
+    lys_rr(ctx, 1, LYS_RDX, LYS_RCX)
+    lys_load_byte_index(ctx, LYS_RBX, LYS_RDX)
+    lys_pop_reg(ctx, LYS_RCX)
+    lys_mov_rr(ctx, LYS_RDX, LYS_RAX)
+    lys_alu_reg_imm32(ctx, 4, LYS_RDX, 192)
+    lys_alu_reg_imm32(ctx, 7, LYS_RDX, 128)
+    lys_jcc(ctx, 5, bad_label)
+    lys_shl_reg(ctx, 15, 6)
+    lys_alu_reg_imm32(ctx, 4, LYS_RAX, 63)
+    lys_rr(ctx, 9, 15, LYS_RAX)
+    lys_alu_reg_imm32(ctx, 0, LYS_RCX, 1)
+    lys_jmp(ctx, loop_label)
+    lys_bind_label(ctx, loop_done)
+    // Overlong / out-of-range / surrogate checks.
+    atom min_done: int = lys_new_label(ctx)
+    atom min3_label: int = lys_new_label(ctx)
+    lys_alu_reg_imm32(ctx, 7, 14, 3)
+    lys_jcc(ctx, 4, min3_label)
+    lys_alu_reg_imm32(ctx, 7, 14, 4)
+    atom min4_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, min4_label)
+    lys_mov32(ctx, LYS_RCX, 128)
+    lys_jmp(ctx, min_done)
+    lys_bind_label(ctx, min3_label)
+    lys_mov32(ctx, LYS_RCX, 2048)
+    lys_jmp(ctx, min_done)
+    lys_bind_label(ctx, min4_label)
+    lys_mov32(ctx, LYS_RCX, 65536)
+    lys_bind_label(ctx, min_done)
+    lys_rr(ctx, 57, 15, LYS_RCX)
+    lys_jcc(ctx, 2, bad_label)
+    lys_alu_reg_imm32(ctx, 7, 15, 1114111)
+    lys_jcc(ctx, 7, bad_label)
+    lys_alu_reg_imm32(ctx, 7, 15, 55296)
+    atom good_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 2, good_label)
+    lys_alu_reg_imm32(ctx, 7, 15, 57343)
+    lys_jcc(ctx, 6, bad_label)
+    lys_bind_label(ctx, good_label)
+    lys_mov_rr(ctx, LYS_RAX, 15)
+    lys_pop_reg(ctx, 15)
+    lys_pop_reg(ctx, 14)
+    lys_jmp(ctx, done_label)
+    lys_bind_label(ctx, bad_label)
+    lys_pop_reg(ctx, 15)
+    lys_pop_reg(ctx, 14)
+    lys_mov32(ctx, LYS_RAX, 65533)
+    lys_bind_label(ctx, done_label)
+    lys_str_method_epilogue(ctx)
+    lys_str_method_oob(ctx, oob_label, "char_at")
+    lys_end_fn(ctx, ctx.fn_str_char_at)
+    return 0
+}
+
+// __xp_lysogen_str_slice(s, a, b) -> malloc'd s[a..b].
+pulse lys_emit_str_slice_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_str_slice)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_push_reg(ctx, 13)
+    lys_push_reg(ctx, 14)
+    lys_sub_rsp(ctx, 16)
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_mov_rr(ctx, 12, LYS_RSI)
+    lys_mov_rr(ctx, 14, LYS_RDX)
+    lys_load_mem(ctx, 13, LYS_RBX, -8)
+    atom ok_label: int = lys_new_label(ctx)
+    atom oob_a_label: int = lys_new_label(ctx)
+    atom oob_b_label: int = lys_new_label(ctx)
+    // a < 0 or b < a reports a; b > len reports b.
+    lys_rr(ctx, 133, 12, 12)
+    lys_jcc(ctx, 8, oob_a_label)
+    lys_rr(ctx, 57, 14, 12)
+    lys_jcc(ctx, 12, oob_a_label)
+    lys_rr(ctx, 57, 14, 13)
+    lys_jcc(ctx, 15, oob_b_label)
+    lys_jmp(ctx, ok_label)
+    lys_bind_label(ctx, oob_a_label)
+    lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "slice"))
+    lys_mov_rr(ctx, LYS_RSI, 12)
+    lys_mov_rr(ctx, LYS_RDX, 13)
+    lys_call_helper(ctx, ctx.fn_str_oob)
+    lys_bind_label(ctx, oob_b_label)
+    lys_lea_section(ctx, LYS_RDI, ".rodata", lys_pool_text(ctx, "slice"))
+    lys_mov_rr(ctx, LYS_RSI, 14)
+    lys_mov_rr(ctx, LYS_RDX, 13)
+    lys_call_helper(ctx, ctx.fn_str_oob)
+    lys_bind_label(ctx, ok_label)
+    // r14 = b - a (length), malloc(len+9) with the length
+    // header, memcpy, NUL.
+    lys_rr(ctx, 41, 14, 12)
+    lys_mov_rr(ctx, LYS_RDI, 14)
+    lys_alu_reg_imm32(ctx, 0, LYS_RDI, 9)
+    lys_call_extern(ctx, "malloc")
+    lys_store_mem(ctx, 14, LYS_RAX, 0)
+    lys_lea_mem(ctx, LYS_RAX, LYS_RAX, 8)
+    lys_push_reg(ctx, LYS_RAX)
+    lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+    // lea rsi, [rbx+r12]
+    lys_e(ctx, 74)
+    lys_e(ctx, 141)
+    lys_modrm(ctx, 0, LYS_RSI, LYS_RSP)
+    lys_e(ctx, 35)
+    lys_mov_rr(ctx, LYS_RDX, 14)
+    lys_call_extern(ctx, "memcpy")
+    lys_pop_reg(ctx, LYS_RAX)
+    lys_push_reg(ctx, LYS_RAX)
+    lys_rr(ctx, 1, LYS_RAX, 14)
+    lys_e(ctx, 198)
+    lys_modrm(ctx, 0, 0, LYS_RAX)
+    lys_e(ctx, 0)
+    lys_pop_reg(ctx, LYS_RAX)
+    lys_add_rsp(ctx, 16)
+    lys_pop_reg(ctx, 14)
+    lys_pop_reg(ctx, 13)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_str_slice)
+    return 0
+}
+
+// __xp_lysogen_str_cmp(a, b) -> memcmp over the shorter
+// length, then the length order: stage 0's std::string
+// comparison, binary-safe.
+pulse lys_emit_str_cmp_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_str_cmp)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_push_reg(ctx, 13)
+    lys_push_reg(ctx, 14)
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_mov_rr(ctx, 12, LYS_RSI)
+    lys_load_mem(ctx, 13, LYS_RBX, -8)
+    lys_load_mem(ctx, 14, 12, -8)
+    lys_mov_rr(ctx, LYS_RDX, 13)
+    lys_rr(ctx, 57, 13, 14)
+    atom min_done: int = lys_new_label(ctx)
+    lys_jcc(ctx, 6, min_done)
+    lys_mov_rr(ctx, LYS_RDX, 14)
+    lys_bind_label(ctx, min_done)
+    lys_mov_rr(ctx, LYS_RDI, LYS_RBX)
+    lys_mov_rr(ctx, LYS_RSI, 12)
+    lys_call_extern(ctx, "memcmp")
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    atom done_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 5, done_label)
+    lys_rr(ctx, 57, 13, 14)
+    lys_jcc(ctx, 4, done_label)
+    lys_mov32(ctx, LYS_RAX, 1)
+    lys_rr(ctx, 57, 13, 14)
+    atom pos_done: int = lys_new_label(ctx)
+    lys_jcc(ctx, 7, pos_done)
+    lys_mov32(ctx, LYS_RAX, -1)
+    lys_bind_label(ctx, pos_done)
+    lys_bind_label(ctx, done_label)
+    lys_pop_reg(ctx, 14)
+    lys_pop_reg(ctx, 13)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_str_cmp)
+    return 0
+}
+
+// __xp_lysogen_beam_str(s): the bytes plus a newline on
+// stdout, binary-safe (fwrite over the header length).
+pulse lys_emit_beam_str_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_beam_str)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_load_mem(ctx, 12, LYS_RBX, -8)
+    lys_mov_rr(ctx, LYS_RDI, LYS_RBX)
+    lys_mov_imm32(ctx, LYS_RSI, 1)
+    lys_mov_rr(ctx, LYS_RDX, 12)
+    lys_load_got(ctx, LYS_RCX, "stdout")
+    lys_call_extern(ctx, "fwrite")
+    lys_mov_imm32(ctx, LYS_RDI, 10)
+    lys_load_got(ctx, LYS_RSI, "stdout")
+    lys_call_extern(ctx, "fputc")
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_beam_str)
     return 0
 }
