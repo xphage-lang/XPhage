@@ -98,6 +98,17 @@ forge MonoCtx {
     // Target pattern of the method body being rewritten
     // ("" outside one), so Self::f() resolves.
     self_ty: str = ""
+    // Tuple types concretised to synthetic forge
+    // declarations (fields _0, _1, ...): emitted name,
+    // bracket text `(int,str)` and element types
+    // (newline-joined, bracket form), so a tuple value is
+    // an ordinary aggregate on every backend -- copy
+    // semantics, structural equality/ordering, container
+    // elements and keys, closure elements -- exactly as
+    // stage 0's tuple type behaves.
+    tuple_names: Vec<str>
+    tuple_brackets: Vec<str>
+    tuple_elems: Vec<str>
 }
 
 pulse mono_fail(ctx: mut_ref MonoCtx, message: str) -> int {
@@ -160,14 +171,13 @@ pulse mono_bracket_type(ctx: ref MonoCtx, ty: str) -> str {
     }
     atom elems: Vec<str> = mono_tuple_elems(canon)
     if elems.len() > 0 {
-        shadow out: str = "("
+        shadow out_elems: Vec<str> = spawn Vec<str> {}
         shadow i: int = 0
         while i < elems.len() {
-            if i > 0 { out = f"{out}," }
-            out = f"{out}{mono_bracket_type(ctx, elems.get(i))}"
+            out_elems.push(mono_bracket_type(ctx, elems.get(i)))
             i += 1
         }
-        return f"{out})"
+        return mono_tuple_bracket(out_elems)
     }
     atom base: str = mono_type_base(canon)
     if base != "" {
@@ -180,6 +190,13 @@ pulse mono_bracket_type(ctx: ref MonoCtx, ty: str) -> str {
             i += 1
         }
         return f"{out}>"
+    }
+    shadow ti: int = 0
+    while ti < ctx.tuple_names.len() {
+        if ctx.tuple_names.get(ti) == canon {
+            return ctx.tuple_brackets.get(ti)
+        }
+        ti += 1
     }
     atom spec: int = mono_find_spec(ctx, canon)
     if spec >= 0 {
@@ -333,8 +350,25 @@ pulse mono_scope_truncate(ctx: mut_ref MonoCtx, mark: int) -> int {
 }
 
 // Declared field type (bracket form) of a forge type text.
+// A tuple owner answers its element type for `.0`/`._0`.
 pulse mono_field_type(ctx: ref MonoCtx, owner_ty: str, field: str) -> str {
     atom owner: str = mono_bracket_type(ctx, mono_bare_type(owner_ty))
+    atom elems: Vec<str> = mono_tuple_elems(owner)
+    if elems.len() > 0 {
+        shadow digits: str = field
+        if str_starts_with(digits, "_") { digits = digits.slice(1, digits.len()) }
+        shadow index: int = 0
+        shadow numeric: bool = digits.len() > 0
+        shadow di: int = 0
+        while di < digits.len() {
+            atom b: int = cast(digits.byte_at(di), int)
+            if b < 48 || b > 57 { numeric = false }
+            index = index * 10 + (b - 48)
+            di += 1
+        }
+        if numeric && index < elems.len() { return elems.get(index) }
+        return ""
+    }
     shadow i: int = 0
     while i < ctx.field_owners.len() {
         if ctx.field_owners.get(i) == owner && ctx.field_names.get(i) == field {
@@ -621,6 +655,95 @@ pulse mono_concretize_decl_types(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>,
 // instantiating every generic forge/enum it mentions.
 // Builtin containers keep their bracket shape with
 // concretised elements, exactly as codegen consumes them.
+// Emitted name of a tuple type: an injective encoding of
+// the bracket element texts (length-prefixed, `_` and
+// punctuation escaped), so distinct tuple types never
+// share a synthetic declaration.
+pulse mono_tuple_name(elems: ref Vec<str>) -> str {
+    shadow out: str = "__xptuple"
+    shadow i: int = 0
+    while i < elems.len() {
+        atom elem: str = mono_canon_type(elems.get(i))
+        out = f"{out}_{elem.len()}_"
+        shadow j: int = 0
+        while j < elem.len() {
+            atom b: int = cast(elem.byte_at(j), int)
+            if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+                out = f"{out}{elem.slice(j, j + 1)}"
+            } else { if b == 95 {
+                out = f"{out}_u"
+            } else {
+                atom hex: str = "0123456789abcdef"
+                out = f"{out}_x{hex.slice(b / 16, b / 16 + 1)}{hex.slice(b % 16, b % 16 + 1)}"
+            } }
+            j += 1
+        }
+        i += 1
+    }
+    if elems.len() == 0 { out = "__xptuple0" }
+    return out
+}
+
+// Concretise a tuple type to its synthetic forge
+// declaration (fields _0, _1, ... with the element types),
+// registering it once per distinct element list. The
+// declaration joins the concrete module, so every backend
+// emits it through its ordinary forge path.
+pulse mono_instantiate_tuple(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, elems_in: ref Vec<str>) -> str {
+    shadow bracket_elems: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < elems_in.len() {
+        bracket_elems.push(mono_bracket_type(ctx, elems_in.get(i)))
+        i += 1
+    }
+    atom bracket: str = mono_tuple_bracket(bracket_elems)
+    shadow ti: int = 0
+    while ti < ctx.tuple_brackets.len() {
+        if ctx.tuple_brackets.get(ti) == bracket {
+            return ctx.tuple_names.get(ti)
+        }
+        ti += 1
+    }
+    shadow concrete_elems: Vec<str> = spawn Vec<str> {}
+    i = 0
+    while i < bracket_elems.len() {
+        concrete_elems.push(mono_instantiate_type(ctx, nodes, bracket_elems.get(i)))
+        i += 1
+    }
+    if ctx.error != "" { return bracket }
+    atom name: str = mono_tuple_name(bracket_elems)
+    atom decl: int = ast_new(nodes, ND_FORGE, name, 0, 0)
+    shadow first: int = -1
+    shadow last: int = -1
+    i = 0
+    while i < concrete_elems.len() {
+        atom field: int = ast_new(nodes, ND_FIELD_DECL, f"_{i}", 0, 0)
+        shadow fdecl = nodes.get(field)
+        fdecl.aux = concrete_elems.get(i)
+        nodes.set(field, fdecl)
+        if first < 0 { first = field } else { ast_set_c(nodes, last, field) }
+        last = field
+        i += 1
+    }
+    ast_set_a(nodes, decl, first)
+    ctx.tuple_names.push(name)
+    ctx.tuple_brackets.push(bracket)
+    ctx.tuple_elems.push(mono_join_newline(bracket_elems))
+    ctx.type_names.push(name)
+    ctx.type_brackets.push(bracket)
+    ctx.type_nodes.push(decl)
+    ctx.type_kinds.push(ND_FORGE)
+    i = 0
+    while i < bracket_elems.len() {
+        ctx.field_owners.push(bracket)
+        ctx.field_names.push(f"_{i}")
+        ctx.field_tys.push(bracket_elems.get(i))
+        i += 1
+    }
+    mono_append_item(ctx, nodes, decl)
+    return name
+}
+
 pulse mono_instantiate_type(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, ty_in: str) -> str {
     atom ty: str = mono_canon_type(ty_in)
     if ty == "" || ty == "?" { return ty }
@@ -638,16 +761,8 @@ pulse mono_instantiate_type(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, ty_i
         }
         return mono_closure_type_text(out_params, mono_instantiate_type(ctx, nodes, mono_closure_ret(ty)))
     }
-    atom elems: Vec<str> = mono_tuple_elems(ty)
-    if elems.len() > 0 {
-        shadow out: str = "("
-        shadow i: int = 0
-        while i < elems.len() {
-            if i > 0 { out = f"{out}," }
-            out = f"{out}{mono_instantiate_type(ctx, nodes, elems.get(i))}"
-            i += 1
-        }
-        return f"{out})"
+    if mono_is_tuple_type(ty) {
+        return mono_instantiate_tuple(ctx, nodes, mono_tuple_elems(ty))
     }
     if str_starts_with(ty, "[") && str_ends_with(ty, "]") {
         return f"[{mono_instantiate_type(ctx, nodes, ty.slice(1, ty.len() - 1))}]"
