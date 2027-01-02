@@ -361,7 +361,10 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     shadow i: int = 0
     while i < diags.len() {
         atom diag = diags.get(i)
-        atom line: str = f"{diag_render(source, path, diag)}\n"
+        shadow line: str = f"{diag_render(source, path, diag)}\n"
+        if session.message_format == "json" {
+            line = f"{diag_render_json(source, path, diag)}\n"
+        }
         rendered = f"{rendered}{line}"
         eprint(line)
         // Warnings (XP4xxx lint, zone findings, XP3018)
@@ -678,6 +681,45 @@ pulse main() -> int {
         beam f"  UI nodes       : {parts.ui_nodes}"
         beam f"  Execution nodes: {parts.exec_nodes}"
         return 0
+    }
+    if session.command == "repl" {
+        beam "XPhage v0.3.4  AeonCoreX Lab"
+        beam "Type 'exit' to quit."
+        shadow history: str = ""
+        shadow running: bool = true
+        while running {
+            atom line: str = input("xp> ")
+            if line == "" || line == "exit" || line == "quit" {
+                beam "Goodbye!"
+                running = false
+            } else {
+                history = f"{history}{line}\n"
+                io_write("/tmp/xpcompiler-repl.xp", history)
+                shadow repl_session: Session = session
+                repl_session.command = "build"
+                repl_session.emit_xil = true
+                repl_session.output = "/tmp/xpcompiler-repl"
+                repl_session.incremental = false
+                repl_session.quiet = true
+                shadow no_libs: Vec<str> = spawn Vec<str> {}
+                atom rc: int = driver_check_file("/tmp/xpcompiler-repl.xp", no_libs, repl_session)
+                if rc == 0 {
+                    os_exec("/tmp/xpcompiler-repl")
+                } else {
+                    // Roll back the failing line so the session
+                    // stays usable, as stage 0's REPL does.
+                    history = history.slice(0, history.len() - line.len() - 1)
+                }
+            }
+        }
+        return 0
+    }
+    if session.command == "lsp" {
+        return driver_lsp()
+    }
+    if session.command == "backend_unsupported" {
+        eprint(f"xpcompiler: --backend={session.backend} is not ported yet (xil is the bootstrap backend; stage 0 provides llvm/lysogen)\n")
+        return 2
     }
     if session.command == "unknown" {
         eprint(f"xpcompiler: unknown option `{session.explain_code}` (run `xpcompiler --help`)\n")
