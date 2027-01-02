@@ -1,0 +1,562 @@
+// xpcompiler_codegen_llvm/types -- pass state, the scalar
+// type mapping and literal/string encoding for the LLVM IR
+// text emitter (rustc_codegen_llvm analogue, text form: the
+// module is printed as .ll and handed to clang/llc, the same
+// way stage 0's LLVM backend hands its module to LLVM).
+//
+// The subset this backend covers today, honestly: int (i64),
+// float (double), bool (i1, in an alloca slot like every
+// other local), str (ptr to a NUL-terminated C string),
+// char (i32 Unicode scalar) and void. Anything else --
+// Vec/Map/Set, forge/enum values, closures, sized integers,
+// f32, decimal/bigint/SIMD, raw pointers -- fails loudly by
+// name at the reachable use site, never as silent wrong IR.
+// A str is a plain C string here, so a string literal with
+// an embedded NUL is a loud error too, and heap strings
+// produced by concatenation/interpolation are leaked (no
+// owner tracking in this subset; the allocation is real,
+// the free is simply never emitted yet).
+
+forge LlvmResult {
+    code: str = ""
+    error: str = ""
+}
+
+// One emitted value: its canonical XPhage type ("int",
+// "float", "bool", "str", "char", "void", or the offending
+// type text when unsupported) and the IR operand naming it
+// ("%t3", "42", "true", "@.str.0", ...).
+forge LlvmVal {
+    ty: str = "int"
+    reg: str = "0"
+}
+
+forge LlvmCtx {
+    error: str = ""
+    // The function body being emitted, and its entry-block
+    // allocas (kept apart so a local declared in a loop
+    // still allocates once, in the entry block).
+    out: str = ""
+    entry: str = ""
+    tmp: int = 0
+    slot: int = 0
+    label: int = 0
+    // The basic block currently being appended to, and
+    // whether it already has a terminator. Phi nodes read
+    // cur_label for their incoming edges.
+    cur_label: str = "entry"
+    terminated: int = 0
+    ret_ty: str = "void"
+    // Reachable pulse signatures: name, canonical return
+    // type, parameter types newline-joined, declaration
+    // node index in the monomorphised arena.
+    sig_names: Vec<str>
+    sig_rets: Vec<str>
+    sig_params: Vec<str>
+    sig_nodes: Vec<int>
+    // Top-level bindings that get an IR global: name,
+    // canonical type, declaration node index.
+    glob_names: Vec<str>
+    glob_tys: Vec<str>
+    glob_nodes: Vec<int>
+    // Lexical scope stack of the body being emitted: source
+    // name, canonical type and alloca slot ("%v3"). Looked
+    // up from the top, truncated on scope exit, so shadowing
+    // is just a second entry.
+    scope_names: Vec<str>
+    scope_tys: Vec<str>
+    scope_slots: Vec<str>
+    // Enclosing loops, innermost last: the labels break and
+    // continue branch to.
+    loop_break: Vec<str>
+    loop_cont: Vec<str>
+    // Interned string constants: decoded text, its IR
+    // c"..." encoding and byte length including the NUL.
+    str_texts: Vec<str>
+    str_lits: Vec<str>
+    str_lens: Vec<int>
+    // The monomorphised module arena. Signature node
+    // indices (parameter defaults) name nodes here even
+    // when the call site sits in an f-string interpolation
+    // arena, so defaults resolve through this copy.
+    module_nodes: Vec<Node>
+}
+
+pulse llvm_fail(ctx: mut_ref LlvmCtx, message: str) -> int {
+    if ctx.error == "" { ctx.error = message }
+    return 0
+}
+
+pulse llvm_val(ty: str, reg: str) -> LlvmVal {
+    shadow value: LlvmVal = spawn LlvmVal {}
+    value.ty = ty
+    value.reg = reg
+    return value
+}
+
+// Strip an ownership qualifier for type-shape questions.
+pulse llvm_bare_type(ty: str) -> str {
+    shadow bare: str = str_trim(ty)
+    if str_starts_with(bare, "ref ") { return str_trim(bare.slice(4, bare.len())) }
+    if str_starts_with(bare, "mut_ref ") { return str_trim(bare.slice(8, bare.len())) }
+    if str_starts_with(bare, "own ") { return str_trim(bare.slice(4, bare.len())) }
+    return bare
+}
+
+// The canonical subset type a type text names, "" when this
+// backend does not cover it (the caller fails loudly with
+// the original text). i64/isize are the language's int and
+// f64/double its float, exactly as stage 0 widths them.
+pulse llvm_canon_type(ty: str) -> str {
+    atom bare: str = llvm_bare_type(ty)
+    if bare == "int" || bare == "i64" || bare == "isize" { return "int" }
+    if bare == "float" || bare == "f64" || bare == "double" { return "float" }
+    if bare == "bool" { return "bool" }
+    if bare == "str" { return "str" }
+    if bare == "char" { return "char" }
+    if bare == "void" { return "void" }
+    return ""
+}
+
+pulse llvm_ir_type(canon: str) -> str {
+    if canon == "int" { return "i64" }
+    if canon == "float" { return "double" }
+    if canon == "bool" { return "i1" }
+    if canon == "str" { return "ptr" }
+    if canon == "char" { return "i32" }
+    return "void"
+}
+
+// The zero value of a canonical type, as an IR operand.
+pulse llvm_default_reg(canon: str) -> str {
+    if canon == "float" { return "0.000000e+00" }
+    if canon == "bool" { return "false" }
+    if canon == "str" { return "@xp_llvm_empty" }
+    return "0"
+}
+
+pulse llvm_is_numeric(canon: str) -> bool {
+    return canon == "int" || canon == "float" || canon == "bool" || canon == "char"
+}
+
+// An IR-safe name: every byte that is not [A-Za-z0-9_]
+// flattens to '_' (realm paths Geo::make, specialization
+// names), so a pulse/global name is always a valid symbol.
+pulse llvm_mangle(name: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < name.len() {
+        atom b: int = cast(name.byte_at(i), int)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 {
+            out = f"{out}{name.slice(i, i + 1)}"
+        } else {
+            out = f"{out}_"
+        }
+        i += 1
+    }
+    if out == "" { return "_" }
+    return out
+}
+
+// A binding name as the user wrote it: monomorphisation
+// renames locals uniquely (v -> v__xpmono3), and an error
+// should name the source binding, not the rename.
+pulse llvm_display_name(name: str) -> str {
+    atom pos: int = str_find(name, "__xpmono")
+    if pos > 0 { return name.slice(0, pos) }
+    return name
+}
+
+pulse llvm_index_of(names: ref Vec<str>, name: str) -> int {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name { return i }
+        i += 1
+    }
+    return -1
+}
+
+// ---- instruction emission -----------------------------------
+
+pulse llvm_new_tmp(ctx: mut_ref LlvmCtx) -> str {
+    atom reg: str = f"%t{ctx.tmp}"
+    ctx.tmp += 1
+    return reg
+}
+
+pulse llvm_new_label(ctx: mut_ref LlvmCtx) -> str {
+    atom label: str = f"bb{ctx.label}"
+    ctx.label += 1
+    return label
+}
+
+// One instruction in the current block. Appending after a
+// terminator (a statement after return/break, an operand
+// after a panic) first opens a fresh unreachable block, so
+// no caller has to track that itself.
+pulse llvm_insn(ctx: mut_ref LlvmCtx, text: str) -> int {
+    if ctx.terminated == 1 {
+        atom label: str = llvm_new_label(ctx)
+        ctx.out = f"{ctx.out}{label}:\n"
+        ctx.cur_label = label
+        ctx.terminated = 0
+    }
+    ctx.out = f"{ctx.out}  {text}\n"
+    return 0
+}
+
+// Start a named block. A live predecessor branches to it
+// (LLVM blocks never fall through); a terminated one just
+// gives way to the label.
+pulse llvm_emit_label(ctx: mut_ref LlvmCtx, label: str) -> int {
+    if ctx.terminated == 0 {
+        ctx.out = f"{ctx.out}  br label %{label}\n"
+    }
+    ctx.out = f"{ctx.out}{label}:\n"
+    ctx.cur_label = label
+    ctx.terminated = 0
+    return 0
+}
+
+// After a terminator, further code needs a fresh block
+// (unreachable, but valid IR; the optimiser removes it).
+pulse llvm_ensure_block(ctx: mut_ref LlvmCtx) -> int {
+    if ctx.terminated == 1 {
+        llvm_emit_label(ctx, llvm_new_label(ctx))
+    }
+    return 0
+}
+
+pulse llvm_branch(ctx: mut_ref LlvmCtx, text: str) -> int {
+    llvm_insn(ctx, text)
+    ctx.terminated = 1
+    return 0
+}
+
+// ---- literals ------------------------------------------------
+
+pulse llvm_hex_value(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return -1
+}
+
+// Append one Unicode scalar to a string as UTF-8, through
+// the language's own char rendering.
+pulse llvm_push_scalar(text: str, cp: int) -> str {
+    atom ch: char = cast(cp, char)
+    return f"{text}{ch}"
+}
+
+// Decode the inside of a string literal (quotes already
+// stripped) to the bytes it names, with stage 0's escape
+// rules: \n \t \r \0 \\ \" \' \xHH \u{...} are escapes, any
+// other backslash pair stays literal, backslash included.
+pulse llvm_decode_string(ctx: mut_ref LlvmCtx, inner: str) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < inner.len() {
+        atom b: int = cast(inner.byte_at(i), int)
+        if b != 92 || i + 1 >= inner.len() {
+            out = f"{out}{inner.slice(i, i + 1)}"
+            i += 1
+            continue
+        }
+        atom esc: int = cast(inner.byte_at(i + 1), int)
+        if esc == 110 { out = f"{out}\n" i += 2 continue }
+        if esc == 116 { out = f"{out}\t" i += 2 continue }
+        if esc == 114 { out = f"{out}\r" i += 2 continue }
+        if esc == 48 { out = llvm_push_scalar(out, 0) i += 2 continue }
+        if esc == 92 { out = f"{out}\\" i += 2 continue }
+        if esc == 34 { out = f"{out}\"" i += 2 continue }
+        if esc == 39 { out = f"{out}'" i += 2 continue }
+        if esc == 120 && i + 3 < inner.len() {
+            atom hi: int = llvm_hex_value(cast(inner.byte_at(i + 2), int))
+            atom lo: int = llvm_hex_value(cast(inner.byte_at(i + 3), int))
+            if hi >= 0 && lo >= 0 {
+                out = llvm_push_scalar(out, hi * 16 + lo)
+                i += 4
+                continue
+            }
+        }
+        if esc == 117 && i + 2 < inner.len() && cast(inner.byte_at(i + 2), int) == 123 {
+            shadow cp: int = 0
+            shadow j: int = i + 3
+            shadow digits: int = 0
+            while j < inner.len() && llvm_hex_value(cast(inner.byte_at(j), int)) >= 0 {
+                cp = cp * 16 + llvm_hex_value(cast(inner.byte_at(j), int))
+                digits += 1
+                j += 1
+            }
+            if digits > 0 && j < inner.len() && cast(inner.byte_at(j), int) == 125 {
+                if cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+                    llvm_fail(ctx, "unicode escape out of range in string literal")
+                    return out
+                }
+                out = llvm_push_scalar(out, cp)
+                i = j + 1
+                continue
+            }
+        }
+        // Not an escape stage 0 recognises: both bytes stay.
+        out = f"{out}{inner.slice(i, i + 2)}"
+        i += 2
+    }
+    return out
+}
+
+// The IR c"..." encoding of decoded bytes: printable ASCII
+// verbatim, everything else (quote, backslash, controls,
+// UTF-8 bytes) as \XX, plus the terminating NUL.
+pulse llvm_encode_cstring(decoded: str) -> str {
+    atom hex: str = "0123456789ABCDEF"
+    shadow out: str = "c\""
+    shadow i: int = 0
+    while i < decoded.len() {
+        atom b: int = cast(decoded.byte_at(i), int)
+        if b >= 32 && b <= 126 && b != 34 && b != 92 {
+            out = f"{out}{decoded.slice(i, i + 1)}"
+        } else {
+            out = f"{out}\\{hex.slice(b / 16, b / 16 + 1)}{hex.slice(b % 16, b % 16 + 1)}"
+        }
+        i += 1
+    }
+    return f"{out}\\00\""
+}
+
+// Intern a decoded string as a module constant and return
+// its operand. An embedded NUL cannot survive the C-string
+// representation, so it is a loud error, never a truncation.
+pulse llvm_str_const(ctx: mut_ref LlvmCtx, decoded: str) -> str {
+    shadow i: int = 0
+    while i < decoded.len() {
+        if decoded.byte_at(i) == 0u8 {
+            llvm_fail(ctx, "string literal with an embedded NUL (str is a C string in the LLVM backend)")
+            return "@xp_llvm_empty"
+        }
+        i += 1
+    }
+    atom existing: int = llvm_index_of(ctx.str_texts, decoded)
+    if existing >= 0 { return f"@.str.{existing}" }
+    atom index: int = ctx.str_texts.len()
+    ctx.str_texts.push(decoded)
+    ctx.str_lits.push(llvm_encode_cstring(decoded))
+    ctx.str_lens.push(decoded.len() + 1)
+    return f"@.str.{index}"
+}
+
+// An integer literal as a signed i64 operand: decimal, 0x
+// hex and 0b binary, underscores dropped, wrapping at 64
+// bits exactly as the language's int wraps. A sized suffix
+// (32u8) names a type this backend does not cover yet.
+pulse llvm_int_literal(ctx: mut_ref LlvmCtx, text: str) -> str {
+    shadow i: int = 0
+    shadow radix: int = 10
+    if text.len() > 2 && text.byte_at(0) == 48u8 && (text.byte_at(1) == 120u8 || text.byte_at(1) == 88u8) {
+        radix = 16
+        i = 2
+    } elif text.len() > 2 && text.byte_at(0) == 48u8 && (text.byte_at(1) == 98u8 || text.byte_at(1) == 66u8) {
+        radix = 2
+        i = 2
+    }
+    shadow value: int = 0
+    shadow digits: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 95 { i += 1 continue }
+        shadow digit: int = -1
+        if b >= 48 && b <= 57 { digit = b - 48 }
+        if radix == 16 && b >= 65 && b <= 70 { digit = b - 55 }
+        if radix == 16 && b >= 97 && b <= 102 { digit = b - 87 }
+        if digit < 0 || digit >= radix { break }
+        value = value * radix + digit
+        digits += 1
+        i += 1
+    }
+    atom suffix: str = text.slice(i, text.len())
+    if digits == 0 || (suffix != "" && suffix != "i64" && suffix != "isize") {
+        llvm_fail(ctx, f"integer literal {text}")
+        return "0"
+    }
+    return f"{value}"
+}
+
+// Whether a digit string (no point, no leading zero) is
+// numerically greater than a limit digit string of the same
+// scale, comparing digit by digit with zero padding.
+pulse llvm_digits_gt(digits: str, limit: str) -> bool {
+    shadow k: int = 0
+    while k < digits.len() || k < limit.len() {
+        shadow digit: int = 48
+        if k < digits.len() { digit = cast(digits.byte_at(k), int) }
+        shadow limit_digit: int = 48
+        if k < limit.len() { limit_digit = cast(limit.byte_at(k), int) }
+        if digit > limit_digit { return true }
+        if digit < limit_digit { return false }
+        k += 1
+    }
+    return false
+}
+
+// A float literal as an IR double operand. LLVM's text
+// parser wants scientific notation with a decimal point
+// (1e3 and 1. are both rejected), so the literal's digits
+// are renormalised to d.dddde±XX keeping every digit --
+// the parser's decimal conversion is correctly rounded,
+// so the value is the double the source names. Overflow
+// becomes +inf and underflow zero, as a C++ literal does,
+// instead of an llvm-as error.
+pulse llvm_float_literal(ctx: mut_ref LlvmCtx, text: str) -> str {
+    shadow body: str = ""
+    shadow i: int = 0
+    while i < text.len() {
+        if text.byte_at(i) != 95u8 { body = f"{body}{text.slice(i, i + 1)}" }
+        i += 1
+    }
+    if str_ends_with(body, "f64") {
+        body = body.slice(0, body.len() - 3)
+    } elif str_ends_with(body, "f32") || str_ends_with(body, "f") {
+        llvm_fail(ctx, f"float literal {text}")
+        return "0.000000e+00"
+    }
+    // Split mantissa and exponent.
+    shadow mantissa: str = body
+    shadow exp10: int = 0
+    shadow epos: int = str_find(body, "e")
+    if epos < 0 { epos = str_find(body, "E") }
+    if epos >= 0 {
+        mantissa = body.slice(0, epos)
+        shadow esign: int = 1
+        shadow j: int = epos + 1
+        if j < body.len() && (body.byte_at(j) == 43u8 || body.byte_at(j) == 45u8) {
+            if body.byte_at(j) == 45u8 { esign = -1 }
+            j += 1
+        }
+        shadow eval: int = 0
+        while j < body.len() {
+            atom b: int = cast(body.byte_at(j), int)
+            if b < 48 || b > 57 {
+                llvm_fail(ctx, f"float literal {text}")
+                return "0.000000e+00"
+            }
+            eval = eval * 10 + (b - 48)
+            if eval > 100000 { eval = 100000 }
+            j += 1
+        }
+        exp10 = esign * eval
+    }
+    // Digits of the mantissa and where the point sits:
+    // value = digits * 10^(exp10 - frac_digits).
+    shadow digits: str = ""
+    shadow frac: int = 0
+    shadow seen_point: int = 0
+    i = 0
+    while i < mantissa.len() {
+        atom b: int = cast(mantissa.byte_at(i), int)
+        if b == 46 {
+            if seen_point == 1 {
+                llvm_fail(ctx, f"float literal {text}")
+                return "0.000000e+00"
+            }
+            seen_point = 1
+        } elif b >= 48 && b <= 57 {
+            digits = f"{digits}{mantissa.slice(i, i + 1)}"
+            if seen_point == 1 { frac += 1 }
+        } else {
+            llvm_fail(ctx, f"float literal {text}")
+            return "0.000000e+00"
+        }
+        i += 1
+    }
+    if digits == "" {
+        llvm_fail(ctx, f"float literal {text}")
+        return "0.000000e+00"
+    }
+    // Strip leading zeros (value unchanged) and trailing
+    // zeros (each one raises the digit exponent by one).
+    shadow lead: int = 0
+    while lead < digits.len() && digits.byte_at(lead) == 48u8 { lead += 1 }
+    if lead == digits.len() { return "0.000000e+00" }
+    digits = digits.slice(lead, digits.len())
+    shadow trail: int = 0
+    while digits.len() > 1 && digits.byte_at(digits.len() - 1) == 48u8 {
+        digits = digits.slice(0, digits.len() - 1)
+        trail += 1
+    }
+    // Scientific exponent: the first digit sits at 10^sci.
+    atom sci: int = exp10 - frac + trail + digits.len() - 1
+    if sci > 308 { return "0x7FF0000000000000" }
+    if sci == 308 && llvm_digits_gt(digits, "17976931348623158") {
+        // Past the DBL_MAX rounding midpoint the literal
+        // is +inf, as in C++.
+        return "0x7FF0000000000000"
+    }
+    if sci < -324 { return "0.000000e+00" }
+    if sci == -324 && !llvm_digits_gt(digits, "24703282292062327") {
+        // At or below half the smallest subnormal the
+        // literal rounds to zero (and llvm-as would reject
+        // it as an underflow instead).
+        return "0.000000e+00"
+    }
+    shadow mant: str = digits.slice(0, 1)
+    if digits.len() > 1 {
+        mant = f"{mant}.{digits.slice(1, digits.len())}"
+    } else {
+        mant = f"{mant}.0"
+    }
+    shadow esign_text: str = "+"
+    shadow evalue: int = sci
+    if sci < 0 { esign_text = "-" evalue = -sci }
+    shadow etext: str = f"{evalue}"
+    if etext.len() < 2 { etext = f"0{etext}" }
+    return f"{mant}e{esign_text}{etext}"
+}
+
+// A char literal as its Unicode scalar value. The token
+// text keeps its quotes; escapes follow the string rules,
+// a raw scalar is decoded from its UTF-8 bytes.
+pulse llvm_char_literal(ctx: mut_ref LlvmCtx, text: str) -> int {
+    if text.len() < 3 || text.byte_at(0) != 39u8 || text.byte_at(text.len() - 1) != 39u8 {
+        llvm_fail(ctx, f"char literal {text}")
+        return 0
+    }
+    atom inner: str = text.slice(1, text.len() - 1)
+    if inner.len() >= 2 && inner.byte_at(0) == 92u8 {
+        atom decoded: str = llvm_decode_string(ctx, inner)
+        if ctx.error != "" { return 0 }
+        return llvm_utf8_scalar(ctx, decoded, text)
+    }
+    return llvm_utf8_scalar(ctx, inner, text)
+}
+
+// The single Unicode scalar a decoded byte string holds.
+pulse llvm_utf8_scalar(ctx: mut_ref LlvmCtx, bytes: str, original: str) -> int {
+    if bytes.len() == 0 {
+        llvm_fail(ctx, f"char literal {original}")
+        return 0
+    }
+    atom b0: int = cast(bytes.byte_at(0), int)
+    if b0 < 128 {
+        if bytes.len() != 1 {
+            llvm_fail(ctx, f"char literal {original}")
+            return 0
+        }
+        return b0
+    }
+    shadow need: int = 1
+    shadow cp: int = b0
+    if b0 >= 240 { need = 4 cp = b0 - 240 }
+    elif b0 >= 224 { need = 3 cp = b0 - 224 }
+    elif b0 >= 192 { need = 2 cp = b0 - 192 }
+    if bytes.len() != need {
+        llvm_fail(ctx, f"char literal {original}")
+        return 0
+    }
+    shadow i: int = 1
+    while i < need {
+        cp = cp * 64 + (cast(bytes.byte_at(i), int) - 128)
+        i += 1
+    }
+    return cp
+}
