@@ -380,14 +380,7 @@ pulse mono_expr_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, expec
                 elems.push(mono_expr_type(ctx, nodes, elem, ""))
                 elem = nodes.get(elem).c
             }
-            shadow out: str = "("
-            shadow i: int = 0
-            while i < elems.len() {
-                if i > 0 { out = f"{out}," }
-                out = f"{out}{elems.get(i)}"
-                i += 1
-            }
-            return f"{out})"
+            return mono_tuple_bracket(elems)
         }
         if node.text == "[]" {
             if node.a >= 0 {
@@ -437,6 +430,26 @@ pulse mono_expr_type(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int, expec
             atom args: Vec<str> = mono_type_args(base_ty)
             if args.len() == 1 { return args.get(0) }
         }
+        return ""
+    }
+    if node.kind == ND_PIPELINE && node.a >= 0 && node.b >= 0 {
+        // The target's return type: a lambda target reads
+        // its parameter from the argument, a closure value
+        // or named pulse from its signature. A generic
+        // target binds at rewrite, where the node becomes
+        // an ordinary call; here its return pattern may
+        // still name a parameter, so it carries no hint.
+        atom target = nodes.get(node.b)
+        if target.kind == ND_CLOSURE {
+            atom arg_ty: str = mono_expr_type(ctx, nodes, node.a, "")
+            shadow want: str = ""
+            if arg_ty != "" { want = f"pulse({arg_ty}) -> void" }
+            atom closure_ty: str = mono_closure_type_of(ctx, nodes, node.b, want)
+            if mono_is_closure_type(closure_ty) { return mono_closure_ret(closure_ty) }
+            return ""
+        }
+        atom target_ty: str = mono_expr_type(ctx, nodes, node.b, "")
+        if mono_is_closure_type(target_ty) { return mono_closure_ret(target_ty) }
         return ""
     }
     if node.kind == ND_CALL && node.a >= 0 {
