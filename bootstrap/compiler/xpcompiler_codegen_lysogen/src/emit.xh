@@ -1,0 +1,959 @@
+// xpcompiler_codegen_lysogen/emit -- module emission: the
+// concrete (monomorphised) AST to x86_64 machine code.
+// The shape mirrors xpcompiler_codegen_xil: monomorphise
+// first so generic declarations become concrete
+// specializations, then emit only what is reachable from
+// main (plus the top-level initialisation), failing loudly
+// by name on anything outside the scalar/str subset. The
+// MIR body parameter keeps the backend entry shape XIL
+// uses; this chunk walks the concrete AST directly and
+// does not consume MIR yet.
+//
+// Entry contract: an emitted `main` wrapper runs the init
+// pulse (global initialisers, and beside no explicit main
+// the top-level statements, whose return value is the exit
+// code) and then the user's main pulse when one exists,
+// returning its int result as the process exit code.
+// Beside an explicit main, top-level statements other than
+// global initialisers do not run, exactly as stage 0 and
+// the XIL backend scope them.
+
+// Symbol-safe form of a pulse name: realm qualifiers and
+// any other non-identifier byte flatten to '_'.
+pulse lys_mangle(name: str) -> str {
+    shadow out: str = "__xp_"
+    shadow i: int = 0
+    while i < name.len() {
+        atom byte: int = cast(name.byte_at(i), int)
+        shadow keep: int = 0
+        if byte >= 65 && byte <= 90 { keep = 1 }
+        if byte >= 97 && byte <= 122 { keep = 1 }
+        if byte >= 48 && byte <= 57 { keep = 1 }
+        if byte == 95 { keep = 1 }
+        if keep == 1 {
+            out = f"{out}{name.slice(i, i + 1)}"
+        } else {
+            out = f"{out}_"
+        }
+        i += 1
+    }
+    return out
+}
+
+// Declared-only libm pulses stage 0 links against libm;
+// reached ones call through the PLT like any extern.
+pulse lys_is_libm(name: str) -> bool {
+    if name == "sqrt" || name == "cbrt" || name == "pow" { return true }
+    if name == "exp" || name == "exp2" || name == "log" { return true }
+    if name == "log2" || name == "log10" || name == "fabs" { return true }
+    if name == "floor" || name == "ceil" || name == "round" { return true }
+    if name == "trunc" || name == "sin" || name == "cos" { return true }
+    if name == "tan" || name == "asin" || name == "acos" { return true }
+    if name == "atan" || name == "atan2" || name == "sinh" { return true }
+    if name == "cosh" || name == "tanh" { return true }
+    return false
+}
+
+// ---- constant global initialisers ---------------------------
+
+forge LysConst {
+    ok: int = 0
+    ty: str = ""
+    value: int = 0
+    hi: int = 0
+    lo: int = 0
+    bytes: Vec<int>
+}
+
+// Evaluate a constant initialiser for .data/.rodata
+// placement. Failure is not an error: the initialiser then
+// runs in the init pulse instead (a pulse call, a float
+// sum, a division that must panic at run time), which
+// keeps stage 0's semantics either way.
+pulse lys_const_eval(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> LysConst {
+    shadow result: LysConst = spawn LysConst {}
+    if idx < 0 || idx >= nodes.len() { return result }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT {
+        atom lit: LysIntLit = lys_parse_int_literal(node.text)
+        if lit.ok == 0 { return result }
+        result.ok = 1
+        result.ty = "int"
+        result.value = lit.value
+        return result
+    }
+    if node.kind == ND_FLOAT {
+        atom bits: LysFloatBits = lys_parse_float_literal(node.text)
+        if bits.ok == 0 { return result }
+        result.ok = 1
+        result.ty = "float"
+        result.hi = bits.hi
+        result.lo = bits.lo
+        return result
+    }
+    if node.kind == ND_BOOL {
+        result.ok = 1
+        result.ty = "bool"
+        if node.text == "true" { result.value = 1 }
+        return result
+    }
+    if node.kind == ND_STR && !lys_has_prefix(node.text, "f\"") {
+        if node.text.len() < 2 { return result }
+        atom bytes: Vec<int> = lys_unescape(ctx, node.text.slice(1, node.text.len() - 1))
+        if ctx.error != "" { return result }
+        result.ok = 1
+        result.ty = "str"
+        result.bytes = bytes
+        return result
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "-" && node.a >= 0 && nodes.get(node.a).kind == ND_INT && nodes.get(node.a).text == "9223372036854775808" {
+            result.ok = 1
+            result.ty = "int"
+            result.value = -9223372036854775807 - 1
+            return result
+        }
+        atom inner: LysConst = lys_const_eval(ctx, nodes, node.a)
+        if inner.ok == 0 { return result }
+        if node.text == "-" && inner.ty == "int" {
+            result.ok = 1
+            result.ty = "int"
+            result.value = 0 - inner.value
+            return result
+        }
+        if node.text == "-" && inner.ty == "float" {
+            result.ok = 1
+            result.ty = "float"
+            result.hi = inner.hi ^ 2147483648
+            result.lo = inner.lo
+            return result
+        }
+        if node.text == "~" && inner.ty == "int" {
+            result.ok = 1
+            result.ty = "int"
+            result.value = ~inner.value
+            return result
+        }
+        if node.text == "!" && (inner.ty == "bool" || inner.ty == "int") {
+            result.ok = 1
+            result.ty = "bool"
+            if inner.value == 0 { result.value = 1 }
+            return result
+        }
+        return result
+    }
+    if node.kind == ND_BINARY {
+        atom left: LysConst = lys_const_eval(ctx, nodes, node.a)
+        if left.ok == 0 { return result }
+        atom right: LysConst = lys_const_eval(ctx, nodes, node.b)
+        if right.ok == 0 { return result }
+        if left.ty == "str" && right.ty == "str" && node.text == "+" {
+            shadow bytes: Vec<int> = spawn Vec<int> {}
+            shadow i: int = 0
+            while i < left.bytes.len() {
+                bytes.push(left.bytes.get(i))
+                i += 1
+            }
+            i = 0
+            while i < right.bytes.len() {
+                bytes.push(right.bytes.get(i))
+                i += 1
+            }
+            result.ok = 1
+            result.ty = "str"
+            result.bytes = bytes
+            return result
+        }
+        if left.ty != "int" && left.ty != "bool" { return result }
+        if right.ty != "int" && right.ty != "bool" { return result }
+        atom a: int = left.value
+        atom b: int = right.value
+        result.ok = 1
+        result.ty = "int"
+        if node.text == "+" { result.value = a + b return result }
+        if node.text == "-" { result.value = a - b return result }
+        if node.text == "*" { result.value = a * b return result }
+        if node.text == "/" && b != 0 { result.value = a / b return result }
+        if node.text == "%" && b != 0 { result.value = a % b return result }
+        if node.text == "<<" { result.value = a << b return result }
+        if node.text == ">>" { result.value = a >> b return result }
+        if node.text == "&" { result.value = a & b return result }
+        if node.text == "|" { result.value = a | b return result }
+        if node.text == "^" { result.value = a ^ b return result }
+        result.ty = "bool"
+        if node.text == "==" { if a == b { result.value = 1 } return result }
+        if node.text == "!=" { if a != b { result.value = 1 } return result }
+        if node.text == "<" { if a < b { result.value = 1 } return result }
+        if node.text == ">" { if a > b { result.value = 1 } return result }
+        if node.text == "<=" { if a <= b { result.value = 1 } return result }
+        if node.text == ">=" { if a >= b { result.value = 1 } return result }
+        if node.text == "&&" { if a != 0 && b != 0 { result.value = 1 } return result }
+        if node.text == "||" { if a != 0 || b != 0 { result.value = 1 } return result }
+        result.ok = 0
+        return result
+    }
+    return result
+}
+
+// ---- reachability -------------------------------------------
+// Structural scan marking pulses called from a root.
+// F-string interpolations are parsed and scanned too, so a
+// generic specialization used only inside an f-string is
+// still reached (monomorphisation already specialised it).
+
+pulse lys_scan_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_STR {
+        atom sources: Vec<str> = lys_fstring_sources(node.text)
+        shadow i: int = 0
+        while i < sources.len() {
+            shadow arena: Vec<Node> = spawn Vec<Node> {}
+            shadow toks: Vec<Token> = spawn Vec<Token> {}
+            shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+            lex(sources.get(i), toks, diags)
+            shadow parser: Parser = spawn Parser { pos: 0 }
+            atom expr_idx: int = p_parse_expr(parser, toks, arena, diags, 0)
+            if expr_idx >= 0 { lys_scan_expr(ctx, arena, expr_idx) }
+            i += 1
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        if node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
+            atom sig: int = lys_sig_index(ctx, nodes.get(node.a).text)
+            if sig >= 0 { ctx.sig_reach.set(sig, 1) }
+        } else {
+            lys_scan_expr(ctx, nodes, node.a)
+        }
+        shadow arg: int = node.b
+        while arg >= 0 {
+            lys_scan_expr(ctx, nodes, arg)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 {
+            lys_scan_expr(ctx, nodes, nodes.get(field).a)
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    if node.kind == ND_CLOSURE {
+        if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+            lys_scan_block(ctx, nodes, node.b)
+        } else {
+            lys_scan_expr(ctx, nodes, node.b)
+        }
+        return 0
+    }
+    lys_scan_expr(ctx, nodes, node.a)
+    lys_scan_expr(ctx, nodes, node.b)
+    return 0
+}
+
+pulse lys_scan_block(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, block_idx: int) -> int {
+    if block_idx < 0 { return 0 }
+    shadow stmt: int = nodes.get(block_idx).a
+    while stmt >= 0 {
+        lys_scan_stmt(ctx, nodes, stmt)
+        stmt = nodes.get(stmt).c
+    }
+    return 0
+}
+
+pulse lys_scan_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK {
+        lys_scan_block(ctx, nodes, idx)
+        return 0
+    }
+    if node.kind == ND_IF {
+        lys_scan_expr(ctx, nodes, node.a)
+        lys_scan_block(ctx, nodes, node.b)
+        if node.aux == "else" && node.b >= 0 {
+            lys_scan_block(ctx, nodes, nodes.get(node.b).c)
+        }
+        return 0
+    }
+    if node.kind == ND_WHILE || node.kind == ND_FOR {
+        lys_scan_expr(ctx, nodes, node.a)
+        lys_scan_block(ctx, nodes, node.b)
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        lys_scan_expr(ctx, nodes, node.a)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            if nodes.get(arm).a >= 0 && nodes.get(nodes.get(arm).a).kind == ND_BLOCK {
+                lys_scan_block(ctx, nodes, nodes.get(arm).a)
+            } else {
+                lys_scan_stmt(ctx, nodes, nodes.get(arm).a)
+            }
+            arm = nodes.get(arm).c
+        }
+        return 0
+    }
+    if node.kind == ND_VORTEX {
+        lys_scan_block(ctx, nodes, node.a)
+        shadow part: int = node.b
+        while part >= 0 {
+            if nodes.get(part).kind == ND_FINALLY {
+                lys_scan_block(ctx, nodes, nodes.get(part).a)
+            } else {
+                lys_scan_block(ctx, nodes, part)
+            }
+            part = nodes.get(part).c
+        }
+        return 0
+    }
+    if node.kind == ND_UNSAFE || node.kind == ND_CAPSULE || node.kind == ND_FINALLY {
+        lys_scan_block(ctx, nodes, node.a)
+        return 0
+    }
+    // atom/shadow init, assign, return, expr_stmt and the
+    // rest: scan both children as expressions (a target
+    // ident scans to nothing).
+    lys_scan_expr(ctx, nodes, node.a)
+    lys_scan_expr(ctx, nodes, node.b)
+    return 0
+}
+
+// ---- statement emission -------------------------------------
+
+pulse lys_scope_truncate(ctx: mut_ref LysCtx, mark: int) -> int {
+    while ctx.loc_name.len() > mark {
+        ctx.loc_name.pop()
+        ctx.loc_ty.pop()
+        ctx.loc_slot.pop()
+    }
+    return mark
+}
+
+pulse lys_emit_block(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, block_idx: int) -> int {
+    if block_idx < 0 { return 0 }
+    atom mark: int = ctx.loc_name.len()
+    shadow stmt: int = nodes.get(block_idx).a
+    while stmt >= 0 && ctx.error == "" {
+        lys_emit_stmt(ctx, nodes, stmt)
+        stmt = nodes.get(stmt).c
+    }
+    lys_scope_truncate(ctx, mark)
+    return 0
+}
+
+pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if ctx.error != "" || idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK {
+        lys_emit_block(ctx, nodes, idx)
+        return 0
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        // Local binding: allocate the slot, evaluate the
+        // initialiser (the new name is not in scope inside
+        // it, so `shadow x = x + 1` reads an outer x), then
+        // bind and store.
+        atom slot: int = ctx.next_slot
+        ctx.next_slot += 1
+        shadow ty: str = ""
+        if node.aux != "" {
+            ty = lys_norm_ty(ctx, node.aux)
+            if ctx.error != "" { return 0 }
+        }
+        if node.a >= 0 {
+            atom init_ty: str = lys_expr(ctx, nodes, node.a)
+            if ctx.error != "" { return 0 }
+            if ty == "" { ty = init_ty }
+            if ty == "" || ty == "void" {
+                lys_fail(ctx, f"binding {node.text} of type {init_ty}")
+                return 0
+            }
+            lys_convert(ctx, init_ty, ty)
+            if ctx.error != "" { return 0 }
+        } else {
+            if ty == "" { ty = "int" }
+            lys_load_default(ctx, ty)
+        }
+        ctx.loc_name.push(node.text)
+        ctx.loc_ty.push(ty)
+        ctx.loc_slot.push(slot)
+        if ty == "float" {
+            lys_movsd_store_rbp(ctx, 0, lys_slot_disp(slot))
+        } else {
+            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+        }
+        return 0
+    }
+    if node.kind == ND_RETURN {
+        if node.a >= 0 {
+            atom value_ty: str = lys_expr(ctx, nodes, node.a)
+            if ctx.error != "" { return 0 }
+            if ctx.ret_ty != "void" {
+                lys_convert(ctx, value_ty, ctx.ret_ty)
+                if ctx.error != "" { return 0 }
+            }
+        } else {
+            if ctx.ret_ty != "void" {
+                lys_load_default(ctx, ctx.ret_ty)
+            }
+        }
+        lys_jmp(ctx, ctx.ret_label)
+        return 0
+    }
+    if node.kind == ND_IF {
+        atom cond_ty: str = lys_expr(ctx, nodes, node.a)
+        if ctx.error != "" { return 0 }
+        lys_convert(ctx, cond_ty, "bool")
+        if ctx.error != "" { return 0 }
+        atom else_label: int = lys_new_label(ctx)
+        atom end_label: int = lys_new_label(ctx)
+        lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+        lys_jcc(ctx, 4, else_label)
+        lys_emit_block(ctx, nodes, node.b)
+        if ctx.error != "" { return 0 }
+        lys_jmp(ctx, end_label)
+        lys_bind_label(ctx, else_label)
+        if node.aux == "else" && node.b >= 0 {
+            lys_emit_block(ctx, nodes, nodes.get(node.b).c)
+            if ctx.error != "" { return 0 }
+        }
+        lys_bind_label(ctx, end_label)
+        return 0
+    }
+    if node.kind == ND_WHILE {
+        atom start_label: int = lys_new_label(ctx)
+        atom end_label: int = lys_new_label(ctx)
+        lys_bind_label(ctx, start_label)
+        atom cond_ty: str = lys_expr(ctx, nodes, node.a)
+        if ctx.error != "" { return 0 }
+        lys_convert(ctx, cond_ty, "bool")
+        if ctx.error != "" { return 0 }
+        lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+        lys_jcc(ctx, 4, end_label)
+        ctx.loop_break.push(end_label)
+        ctx.loop_cont.push(start_label)
+        lys_emit_block(ctx, nodes, node.b)
+        ctx.loop_break.pop()
+        ctx.loop_cont.pop()
+        if ctx.error != "" { return 0 }
+        lys_jmp(ctx, start_label)
+        lys_bind_label(ctx, end_label)
+        return 0
+    }
+    if node.kind == ND_FOR {
+        if node.a < 0 || nodes.get(node.a).kind != ND_BINARY {
+            lys_fail(ctx, "for-in loop")
+            return 0
+        }
+        atom range = nodes.get(node.a)
+        if range.text == "..=" {
+            lys_fail(ctx, "for-range with ..=")
+            return 0
+        }
+        if range.text != ".." {
+            lys_fail(ctx, "for-in loop")
+            return 0
+        }
+        atom mark: int = ctx.loc_name.len()
+        atom slot: int = ctx.next_slot
+        ctx.next_slot += 1
+        atom lo_ty: str = lys_expr(ctx, nodes, range.a)
+        if ctx.error != "" { return 0 }
+        if lo_ty == "float" || lo_ty == "str" {
+            lys_fail(ctx, f"for-range over {lo_ty}")
+            return 0
+        }
+        lys_convert(ctx, lo_ty, "int")
+        if ctx.error != "" { return 0 }
+        ctx.loc_name.push(node.text)
+        ctx.loc_ty.push("int")
+        ctx.loc_slot.push(slot)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+        atom start_label: int = lys_new_label(ctx)
+        atom inc_label: int = lys_new_label(ctx)
+        atom end_label: int = lys_new_label(ctx)
+        lys_bind_label(ctx, start_label)
+        // The upper bound re-evaluates each iteration, as
+        // stage 0's generated loop reads it.
+        atom hi_ty: str = lys_expr(ctx, nodes, range.b)
+        if ctx.error != "" { return 0 }
+        if hi_ty == "float" || hi_ty == "str" {
+            lys_fail(ctx, f"for-range over {hi_ty}")
+            return 0
+        }
+        lys_convert(ctx, hi_ty, "int")
+        if ctx.error != "" { return 0 }
+        lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+        lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+        lys_jcc(ctx, 13, end_label)
+        ctx.loop_break.push(end_label)
+        ctx.loop_cont.push(inc_label)
+        lys_emit_block(ctx, nodes, node.b)
+        ctx.loop_break.pop()
+        ctx.loop_cont.pop()
+        if ctx.error != "" { return 0 }
+        lys_bind_label(ctx, inc_label)
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+        // add rax, 1
+        lys_e(ctx, 72)
+        lys_e(ctx, 131)
+        lys_modrm(ctx, 3, 0, LYS_RAX)
+        lys_e(ctx, 1)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+        lys_jmp(ctx, start_label)
+        lys_bind_label(ctx, end_label)
+        lys_scope_truncate(ctx, mark)
+        return 0
+    }
+    if node.kind == ND_EXPR_STMT {
+        if node.text == "beam" {
+            lys_emit_beam(ctx, nodes, node.a)
+            return 0
+        }
+        if node.text == "break" || node.text == "continue" {
+            if ctx.loop_break.len() == 0 {
+                lys_fail(ctx, f"{node.text} outside a loop")
+                return 0
+            }
+            if node.text == "break" {
+                lys_jmp(ctx, ctx.loop_break.get(ctx.loop_break.len() - 1))
+            } else {
+                lys_jmp(ctx, ctx.loop_cont.get(ctx.loop_cont.len() - 1))
+            }
+            return 0
+        }
+        if node.text == "" {
+            if node.a >= 0 { lys_expr(ctx, nodes, node.a) }
+            return 0
+        }
+        lys_fail(ctx, f"statement {node.text}")
+        return 0
+    }
+    if node.kind == ND_ASSIGN {
+        lys_emit_assign(ctx, nodes, idx)
+        return 0
+    }
+    if node.kind == ND_UNSAFE {
+        lys_emit_block(ctx, nodes, node.a)
+        return 0
+    }
+    lys_fail(ctx, f"{ast_kind_name(node.kind)} statement")
+    return 0
+}
+
+// ---- pulse / init / wrapper emission -------------------------
+
+pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int {
+    atom node = nodes.get(ctx.sig_node.get(sig))
+    atom name: str = ctx.sig_name.get(sig)
+    shadow ret_ty: str = lys_norm_ty(ctx, ctx.sig_ret.get(sig))
+    if ctx.error != "" { return 0 }
+    atom params: Vec<str> = lys_split_params(ctx.sig_params.get(sig))
+    if name == "main" && params.len() > 0 {
+        lys_fail(ctx, "main with parameters")
+        return 0
+    }
+    lys_begin_fn(ctx, ctx.sig_fn.get(sig))
+    lys_prologue(ctx)
+    ctx.owner = name
+    ctx.ret_ty = ret_ty
+    ctx.ret_label = lys_new_label(ctx)
+    lys_scope_truncate(ctx, 0)
+    // Store incoming parameters to their slots: integer
+    // class from rdi/rsi/rdx/rcx/r8/r9, float class from
+    // xmm0-xmm7, stack parameters from [rbp+16+8k].
+    shadow int_regs: Vec<int> = spawn Vec<int> {}
+    int_regs.push(7)
+    int_regs.push(6)
+    int_regs.push(2)
+    int_regs.push(1)
+    int_regs.push(8)
+    int_regs.push(9)
+    shadow int_count: int = 0
+    shadow float_count: int = 0
+    shadow stack_count: int = 0
+    shadow param: int = node.a
+    shadow i: int = 0
+    while param >= 0 && i < params.len() {
+        atom pty: str = lys_norm_ty(ctx, params.get(i))
+        if ctx.error != "" { return 0 }
+        atom slot: int = ctx.next_slot
+        ctx.next_slot += 1
+        ctx.loc_name.push(nodes.get(param).text)
+        ctx.loc_ty.push(pty)
+        ctx.loc_slot.push(slot)
+        if pty == "float" {
+            if float_count < 8 {
+                lys_movsd_store_rbp(ctx, float_count, lys_slot_disp(slot))
+                float_count += 1
+            } else {
+                lys_load_rbp(ctx, LYS_RAX, 16 + stack_count * 8)
+                lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+                stack_count += 1
+            }
+        } else {
+            if int_count < 6 {
+                lys_store_rbp(ctx, int_regs.get(int_count), lys_slot_disp(slot))
+                int_count += 1
+            } else {
+                lys_load_rbp(ctx, LYS_RAX, 16 + stack_count * 8)
+                lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+                stack_count += 1
+            }
+        }
+        param = nodes.get(param).c
+        i += 1
+    }
+    lys_emit_block(ctx, nodes, node.b)
+    if ctx.error != "" { return 0 }
+    if ret_ty != "void" {
+        lys_load_default(ctx, ret_ty)
+    }
+    lys_bind_label(ctx, ctx.ret_label)
+    lys_epilogue(ctx)
+    lys_end_fn(ctx, ctx.sig_fn.get(sig))
+    return 0
+}
+
+// The init pulse: global initialisers that are not
+// constant, and beside no explicit main the top-level
+// statements in source order. Its int result is the exit
+// code when there is no explicit main.
+pulse lys_emit_init(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, top_items: ref Vec<int>) -> int {
+    lys_begin_fn(ctx, ctx.fn_init)
+    lys_prologue(ctx)
+    ctx.owner = ""
+    ctx.ret_ty = "int"
+    ctx.ret_label = lys_new_label(ctx)
+    lys_scope_truncate(ctx, 0)
+    shadow i: int = 0
+    while i < top_items.len() && ctx.error == "" {
+        atom item: int = top_items.get(i)
+        atom node = nodes.get(item)
+        if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            atom gidx: int = lys_global_index(ctx, node.text)
+            if gidx >= 0 && ctx.glob_const.get(gidx) == 0 && node.a >= 0 {
+                atom init_ty: str = lys_expr(ctx, nodes, node.a)
+                if ctx.error != "" { return 0 }
+                lys_convert(ctx, init_ty, ctx.glob_ty.get(gidx))
+                if ctx.error != "" { return 0 }
+                lys_store_var(ctx, node.text)
+            }
+        } else {
+            if ctx.has_main == 0 {
+                lys_emit_stmt(ctx, nodes, item)
+            }
+        }
+        i += 1
+    }
+    if ctx.error != "" { return 0 }
+    lys_load_default(ctx, "int")
+    lys_bind_label(ctx, ctx.ret_label)
+    lys_epilogue(ctx)
+    lys_end_fn(ctx, ctx.fn_init)
+    return 0
+}
+
+// The `main` wrapper the C runtime calls.
+pulse lys_emit_wrapper(ctx: mut_ref LysCtx, main_sig: int) -> int {
+    lys_begin_fn(ctx, ctx.fn_wrap)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    if ctx.fn_init >= 0 {
+        lys_call_fn(ctx, ctx.fn_init)
+    }
+    if main_sig >= 0 {
+        lys_call_fn(ctx, ctx.sig_fn.get(main_sig))
+    } else {
+        if ctx.fn_init < 0 {
+            lys_e(ctx, 49)
+            lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        }
+    }
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_wrap)
+    return 0
+}
+
+// ---- entry point ---------------------------------------------
+
+// Emit a whole module as an ELF64 relocatable object:
+// monomorphise generic declarations into concrete
+// specializations first (xpcompiler_monomorphize,
+// demand-driven from the roots), then emit the reachable
+// concrete AST. The caller's arena is left untouched.
+pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> LysogenResult {
+    shadow result: LysogenResult = spawn LysogenResult {}
+    shadow mono_nodes: Vec<Node> = nodes
+    atom mono: MonoResult = monomorphize_module(mono_nodes, module)
+    if mono.error != "" {
+        result.error = mono.error
+        return result
+    }
+    shadow ctx: LysCtx = spawn LysCtx {}
+    shadow top_items: Vec<int> = spawn Vec<int> {}
+    shadow main_sig: int = -1
+    // Collect signatures and top-level items. Type
+    // declarations and nexus/impl/realm/use items emit
+    // nothing themselves; using one from reachable code
+    // fails loudly at the use site.
+    shadow item: int = mono_nodes.get(mono.module).a
+    while item >= 0 {
+        atom node = mono_nodes.get(item)
+        if node.kind == ND_PULSE {
+            shadow ret: str = node.aux
+            if ret == "" { ret = "void" }
+            if node.text == "main" { ret = "int" }
+            shadow joined: str = ""
+            shadow param: int = node.a
+            while param >= 0 {
+                shadow pty: str = mono_nodes.get(param).aux
+                if pty == "" { pty = "int" }
+                if joined != "" { joined = f"{joined}\n" }
+                joined = f"{joined}{pty}"
+                param = mono_nodes.get(param).c
+            }
+            shadow is_extern: int = 0
+            if ast_is_extern_pulse(node) { is_extern = 1 }
+            if node.b < 0 && lys_is_libm(node.text) { is_extern = 1 }
+            ctx.sig_name.push(node.text)
+            ctx.sig_ret.push(ret)
+            ctx.sig_params.push(joined)
+            ctx.sig_node.push(item)
+            ctx.sig_extern.push(is_extern)
+            ctx.sig_reach.push(0)
+            ctx.sig_fn.push(-1)
+            if node.text == "main" && node.b >= 0 {
+                ctx.has_main = 1
+                main_sig = ctx.sig_name.len() - 1
+            }
+        } else { if node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS || node.kind == ND_IMPL || node.kind == ND_REALM || node.kind == ND_USE {
+            // Declaration only; see above.
+        } else { if node.kind == ND_IDENT && node.aux == "link" {
+            result.error = f"~link {node.text} (not a stdlib module)"
+            return result
+        } else {
+            top_items.push(item)
+        } } }
+        item = node.c
+    }
+    // Globals: one .data slot each, constant initialisers
+    // placed in .data/.rodata now, the rest marked for the
+    // init pulse.
+    shadow i: int = 0
+    while i < top_items.len() {
+        atom node = mono_nodes.get(top_items.get(i))
+        if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            shadow ty: str = ""
+            if node.aux != "" {
+                ty = lys_norm_ty(ctx, node.aux)
+                if ctx.error != "" {
+                    result.error = ctx.error
+                    return result
+                }
+            }
+            if ty == "" && node.a >= 0 {
+                ty = lys_expr_type(ctx, mono_nodes, node.a)
+            }
+            if ty == "" { ty = "int" }
+            ctx.glob_name.push(node.text)
+            ctx.glob_ty.push(ty)
+            ctx.glob_off.push(ctx.data.len())
+            ctx.glob_node.push(top_items.get(i))
+            ctx.glob_const.push(0)
+            shadow k: int = 0
+            while k < 8 {
+                ctx.data.push(0)
+                k += 1
+            }
+            if node.a >= 0 {
+                atom konst: LysConst = lys_const_eval(ctx, mono_nodes, node.a)
+                if ctx.error != "" {
+                    result.error = ctx.error
+                    return result
+                }
+                shadow placed: int = 0
+                if konst.ok == 1 && konst.ty == ty {
+                    placed = 1
+                    atom off: int = ctx.glob_off.get(ctx.glob_off.len() - 1)
+                    if ty == "int" || ty == "bool" {
+                        shadow bytes: Vec<int> = spawn Vec<int> {}
+                        lys_b64(bytes, konst.value)
+                        shadow b: int = 0
+                        while b < 8 {
+                            ctx.data.set(off + b, bytes.get(b))
+                            b += 1
+                        }
+                    } else { if ty == "float" {
+                        shadow bytes: Vec<int> = spawn Vec<int> {}
+                        lys_b32(bytes, konst.lo)
+                        lys_b32(bytes, konst.hi)
+                        shadow b: int = 0
+                        while b < 8 {
+                            ctx.data.set(off + b, bytes.get(b))
+                            b += 1
+                        }
+                    } else { if ty == "str" {
+                        atom pool_off: int = lys_pool_str(ctx, konst.bytes)
+                        ctx.drel_off.push(off)
+                        ctx.drel_type.push(LYS_R_64)
+                        ctx.drel_sym.push(".rodata")
+                        ctx.drel_add.push(pool_off)
+                    } } }
+                }
+                if placed == 1 {
+                    ctx.glob_const.set(ctx.glob_const.len() - 1, 1)
+                }
+            }
+        }
+        i += 1
+    }
+    // Reachability roots: explicit main, every global
+    // initialiser, and beside no explicit main the
+    // top-level statements. Then fixpoint over pulse
+    // bodies.
+    if main_sig >= 0 {
+        ctx.sig_reach.set(main_sig, 1)
+    }
+    i = 0
+    while i < top_items.len() {
+        atom node = mono_nodes.get(top_items.get(i))
+        if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+            lys_scan_expr(ctx, mono_nodes, node.a)
+        } else {
+            if ctx.has_main == 0 {
+                lys_scan_stmt(ctx, mono_nodes, top_items.get(i))
+            }
+        }
+        i += 1
+    }
+    shadow scanned: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < ctx.sig_name.len() {
+        scanned.push(0)
+        i += 1
+    }
+    shadow changed: int = 1
+    while changed == 1 {
+        changed = 0
+        i = 0
+        while i < ctx.sig_name.len() {
+            if ctx.sig_reach.get(i) == 1 && scanned.get(i) == 0 {
+                scanned.set(i, 1)
+                changed = 1
+                atom node = mono_nodes.get(ctx.sig_node.get(i))
+                if node.b >= 0 {
+                    lys_scan_block(ctx, mono_nodes, node.b)
+                }
+            }
+            i += 1
+        }
+    }
+    // Register functions for reachable pulses; a reached
+    // declared-only pulse with no extern/libm identity has
+    // nothing to link and fails loudly by name.
+    i = 0
+    while i < ctx.sig_name.len() {
+        if ctx.sig_reach.get(i) == 1 && ctx.sig_extern.get(i) == 0 {
+            atom node = mono_nodes.get(ctx.sig_node.get(i))
+            if node.generics != "" {
+                result.error = f"generic pulse {ctx.sig_name.get(i)}"
+                return result
+            }
+            if node.b < 0 {
+                result.error = f"declared-only pulse {ctx.sig_name.get(i)}"
+                return result
+            }
+            ctx.sig_fn.set(i, lys_register_fn(ctx, lys_mangle(ctx.sig_name.get(i)), 0))
+        }
+        i += 1
+    }
+    ctx.fn_strcat = lys_register_fn(ctx, "__xp_lysogen_strcat", 0)
+    ctx.fn_fmt_int = lys_register_fn(ctx, "__xp_lysogen_fmt_int", 0)
+    ctx.fn_fmt_float = lys_register_fn(ctx, "__xp_lysogen_fmt_float", 0)
+    ctx.fn_panic = lys_register_fn(ctx, "__xp_lysogen_panic_div0", 0)
+    // The init pulse exists only when there is work for it:
+    // a non-constant global initialiser, or top-level
+    // statements beside no explicit main.
+    shadow need_init: int = 0
+    i = 0
+    while i < ctx.glob_name.len() {
+        atom node = mono_nodes.get(ctx.glob_node.get(i))
+        if ctx.glob_const.get(i) == 0 && node.a >= 0 { need_init = 1 }
+        i += 1
+    }
+    if ctx.has_main == 0 {
+        i = 0
+        while i < top_items.len() {
+            atom node = mono_nodes.get(top_items.get(i))
+            if node.kind != ND_ATOM && node.kind != ND_SHADOW {
+                need_init = 1
+            }
+            i += 1
+        }
+    }
+    if need_init == 1 {
+        ctx.fn_init = lys_register_fn(ctx, "__xp_lysogen_init", 0)
+    }
+    ctx.fn_wrap = lys_register_fn(ctx, "main", 1)
+    // Emit reachable pulses, init, wrapper, then whichever
+    // helpers emission reached.
+    i = 0
+    while i < ctx.sig_name.len() && ctx.error == "" {
+        if ctx.sig_reach.get(i) == 1 && ctx.sig_extern.get(i) == 0 {
+            lys_emit_pulse(ctx, mono_nodes, i)
+        }
+        i += 1
+    }
+    if ctx.error == "" && ctx.fn_init >= 0 {
+        lys_emit_init(ctx, mono_nodes, top_items)
+    }
+    if ctx.error == "" {
+        lys_emit_wrapper(ctx, main_sig)
+    }
+    if ctx.error == "" && ctx.need_strcat == 1 {
+        lys_emit_strcat_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_fmt_int == 1 {
+        lys_emit_fmt_int_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_fmt_float == 1 {
+        lys_emit_fmt_float_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_panic == 1 {
+        lys_emit_panic_helper(ctx)
+    }
+    if ctx.error != "" {
+        result.error = ctx.error
+        return result
+    }
+    // Resolve branch and direct-call displacements.
+    i = 0
+    while i < ctx.patch_off.len() {
+        atom target: int = ctx.label_off.get(ctx.patch_label.get(i))
+        if target < 0 {
+            result.error = "internal unbound branch label"
+            return result
+        }
+        lys_set32(ctx.text, ctx.patch_off.get(i), target - (ctx.patch_off.get(i) + 4))
+        i += 1
+    }
+    i = 0
+    while i < ctx.call_patch_off.len() {
+        atom target: int = ctx.fn_off.get(ctx.call_patch_fn.get(i))
+        if target < 0 {
+            result.error = "internal call to an unemitted function"
+            return result
+        }
+        lys_set32(ctx.text, ctx.call_patch_off.get(i), target - (ctx.call_patch_off.get(i) + 4))
+        i += 1
+    }
+    result.bytes = lys_write_elf(ctx)
+    return result
+}
