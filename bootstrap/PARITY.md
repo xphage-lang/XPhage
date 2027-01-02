@@ -471,43 +471,74 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    intermediate in the Lysogen path. Both cover the scalar
    subset (int/float/bool/char/str, pulses, globals,
    if/while/for-range, calls, beam, f-strings, generic
-   monomorphisation, div-by-zero panic contract) plus
-   forge and enum values with probe/diverge: spawn with
-   named fields and defaults, field access/assignment,
+   monomorphisation, div-by-zero panic contract), forge
+   and enum values with probe/diverge (spawn with named
+   fields and defaults, field access/assignment,
    unit/payload/multi-field variant construction, probe
    arm tests with payload bindings and wildcard/literal
    arms, break/continue/return arms, nested and generic
    (monomorphised) forge/enum mixes, realm-qualified
-   types, method impls on forges, and structural
+   types, method impls on forges, structural
    equality/ordering with stage 0's derived-operator
-   semantics (NaN behaviour included). An aggregate is a
-   heap ptr (leaked, like these backends' strings; no
-   owner tracking in this subset) and every value store
-   deep-copies it, so copy semantics match stage 0
-   exactly; a ref/mut_ref parameter aliases the caller's
-   aggregate. Both backends emit only main-reachable
-   pulses, validate a declaration lazily at first
-   reachable use, and fail loudly by name on everything
-   else (Vec/Map/Set, closures, vortex/catch, `?`,
-   indexing, tuple/positional spawn, enum discriminants,
-   by-value recursive types with the cycle named, extern
-   aggregate parameters/returns, extern runtime
-   signatures in the LLVM backend). Gate: examples
-   01/02/03 and forge/enum/probe/generic/mix gate programs
-   byte-identical stdout/stderr/exit against stage 0 on
-   both backends, examples 04-10 failing loudly by name,
-   and the same gate passing under the stage-2 binary.
-   Stage-0 limits not reproduced: a default enum is the
-   first variant here (stage 0 leaves a no-initialiser
-   local enum's tag undefined), aggregate globals
-   default-construct (stage 0 segfaults on a typed global
-   with no initialiser), and field defaults evaluate at
-   construction (a default calling a user pulse leaks a
-   C++ error in stage 0). Still to port: the XIL
-   backend's wider coverage in both backends
-   (Vec/Map/Set, closures, vortex/catch, `?`, extern),
-   the Lysogen XCU format and own linker (`--emit=xcu`
-   fails loudly), AArch64, and `--target=`.
+   semantics, NaN behaviour included), and Vec/Map/Set
+   containers with the XIL backend's semantics: spawn,
+   the full method sets (Vec push/get/at/set/pop/first/
+   last/remove_at/len/size/is_empty/clear/reserve, Map
+   set/get/get_or/has/remove/len/size/is_empty/clear/
+   keys/values, Set add/has/remove/len/size/is_empty/
+   clear/to_vec), bounds-checked indexing and index
+   assignment (compound included), for-in over a Vec,
+   insertion-ordered Map/Set entries with
+   remove-then-re-add moving to the end, order-independent
+   Map/Set equality, sorted-entry Map/Set ordering and
+   lexicographic Vec ordering (NaN cases included),
+   Map.set returning the assigned value with the value
+   evaluated before receiver and key, get_or's lazy
+   default, and stage 0's exact bounds/empty/missing-key
+   panic messages with exit 101. A heap value (aggregate
+   or container) is a ptr (leaked, like these backends'
+   strings; no owner tracking in this subset) and every
+   value store deep-copies it through a per-type copy
+   helper, so copy semantics match stage 0 exactly --
+   nested containers, forge fields and enum payloads
+   holding containers, generic container specializations
+   and recursion through a container included; a
+   ref/mut_ref parameter aliases the caller's value and
+   whole-value assignment copies into it. The receiver
+   of a method or index expression evaluates exactly
+   once. Both backends emit only main-reachable pulses,
+   validate a declaration lazily at first reachable use,
+   and fail loudly by name on everything else (closures,
+   vortex/catch, `?`, indexing or for-in over a Map/Set,
+   float/container Map keys and Set elements,
+   tuple/positional spawn, enum discriminants, by-value
+   recursive types with the cycle named, extern heap
+   parameters/returns, extern runtime signatures in the
+   LLVM backend). Gate: examples 01/02/03/04 and
+   forge/enum/probe/generic/mix plus container gate
+   programs (methods, nested/forge-field/enum-payload
+   containers, for-in, index assignment, copy
+   independence, parameter/return/ref, generic and
+   recursive containers, comparison, evaluation order,
+   and every panic path) byte-identical
+   stdout/stderr/exit against stage 0 on both backends,
+   examples 05-10 failing loudly by name, and the same
+   gate passing under the stage-2 binary. Stage-0 limits
+   not reproduced: a default enum is the first variant
+   here (stage 0 leaves a no-initialiser local enum's tag
+   undefined), heap globals default-construct (stage 0
+   segfaults on a typed global with no initialiser),
+   field defaults evaluate at construction (a default
+   calling a user pulse leaks a C++ error in stage 0),
+   field assignment through an index (`ps[0].x = v`)
+   reaches the stored element as the XIL backend does
+   (stage 0 leaks a C++ rvalue-as-lvalue error), and a
+   method/index receiver evaluates once (stage 0
+   re-evaluates it for get/index). Still to port: the XIL
+   backend's wider coverage in both backends (closures,
+   vortex/catch, `?`, extern), the Lysogen XCU format
+   and own linker (`--emit=xcu` fails loudly), AArch64,
+   and `--target=`.
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
    The quadratics that blocked self-emission are fixed
    (trail-based inference snapshot/rollback, sparse
