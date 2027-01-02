@@ -734,11 +734,21 @@ pulse main() -> int {
     bad_zone_args.push("xpcompiler") bad_zone_args.push("--zone=banana") bad_zone_args.push("main.xp")
     check("driver: bad --zone is an option error", session_from_args(bad_zone_args).command == "option_error")
 
-    // Reports: stage 0 headings and line shapes.
-    atom alloc_report: str = report_allocation("forge Point {\n x: int\n y: int\n}\npulse add(a: int, b: int) -> int { return a + b }\npulse main() -> int { atom p = spawn Point { x: 1 y: 2 } beam add(p.x, p.y) return 0 }")
+    // Reports: stage 0 headings and line shapes, over the
+    // merged program.
+    shadow report_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow report_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow report_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow report_body: MirBody = spawn MirBody {}
+    shadow report_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom report_source: str = "forge Point {\n x: int\n y: int\n}\npulse add(a: int, b: int) -> int { return a + b }\npulse main() -> int { atom p = spawn Point { x: 1 y: 2 } beam add(p.x, p.y) return 0 }"
+    atom report_summary: CompileSummary = run_compiler(report_source, report_toks, report_nodes, report_hir, report_body, report_diags)
+    atom alloc_report: str = report_allocation_merged(report_nodes, report_summary.module, report_source)
     check("report: allocation shape", str_contains(alloc_report, "XPhage allocation report") && str_contains(alloc_report, "pulse add: (int, int) -> int") && str_contains(alloc_report, "main  p: Point") && str_contains(alloc_report, "summary: no-escape=1"))
-    atom layout_report: str = report_layout("forge Point {\n x: int\n y: int\n}\npulse main() -> int { atom p = spawn Point { x: 1 y: 2 } beam p.x return 0 }")
-    check("report: layout shape", str_contains(layout_report, "forge Point: 16 bytes (2 words, 1 cache line), flat scalar block") && str_contains(layout_report, "+0 x: int  accesses=1"))
+    shadow no_imports: Vec<str> = spawn Vec<str> {}
+    atom report_dumped: XpirResult = xpir_emit_module(report_nodes, report_summary.module, "main.xp", no_imports)
+    atom layout_report: str = report_layout_merged(report_nodes, report_summary.module, report_dumped)
+    check("report: layout shape", str_contains(layout_report, "forge Point: 16 bytes (2 words, 1 cache line), flat scalar block") && str_contains(layout_report, "+0 x: int  accesses=1") && str_contains(layout_report, "proof-based check elimination: 0 of 0"))
     shadow empty_libs: Vec<str> = spawn Vec<str> {}
     atom unsafe_report: str = report_unsafe("pulse main() -> int { return 0 }", "/tmp/main.xp", empty_libs, empty_libs)
     check("report: unsafe shape", str_contains(unsafe_report, "XPhage unsafe-surface report (Tri-Modular Trust Zone)") && str_contains(unsafe_report, "Total unsafe surface: 0") && str_contains(unsafe_report, "Findings: 0"))
@@ -822,7 +832,8 @@ pulse main() -> int {
     shadow ir_body: MirBody = spawn MirBody {}
     shadow ir_diags: Vec<Diag> = spawn Vec<Diag> {}
     atom ir_summary: CompileSummary = run_compiler("pulse add(a: int, b: int) -> int { return a + b } pulse main() -> int { atom x = add(1, 2) beam x return 0 }", ir_toks, ir_nodes, ir_hir, ir_body, ir_diags)
-    atom ir_dump: XpirResult = xpir_emit_module(ir_nodes, ir_summary.module, "main.xp")
+    shadow ir_linked: Vec<str> = spawn Vec<str> {}
+    atom ir_dump: XpirResult = xpir_emit_module(ir_nodes, ir_summary.module, "main.xp", ir_linked)
     check("xpir: core dump shape", ir_dump.error == "" && str_contains(ir_dump.text, "; XPhage IR Module: main.xp") && str_contains(ir_dump.text, "%r0 = add %a %b ; +") && str_contains(ir_dump.text, "%r1 = call 1 2 ; add"))
     shadow ir2_toks: Vec<Token> = spawn Vec<Token> {}
     shadow ir2_nodes: Vec<Node> = spawn Vec<Node> {}
@@ -830,7 +841,7 @@ pulse main() -> int {
     shadow ir2_body: MirBody = spawn MirBody {}
     shadow ir2_diags: Vec<Diag> = spawn Vec<Diag> {}
     atom ir2_summary: CompileSummary = run_compiler("pulse main() -> int { atom v: Vec<int> = spawn Vec<int> {} beam v.len() return 0 }", ir2_toks, ir2_nodes, ir2_hir, ir2_body, ir2_diags)
-    check("xpir: outside core surface is loud", xpir_emit_module(ir2_nodes, ir2_summary.module, "main.xp").error != "")
+    check("xpir: container surface dumps", xpir_emit_module(ir2_nodes, ir2_summary.module, "main.xp", ir_linked).error == "")
 
     if failures > 0 {
         beam f"{failures} test(s) failed"
