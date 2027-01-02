@@ -187,15 +187,39 @@ pulse mono_rewrite_fstring(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: 
             shadow depth: int = 1
             shadow j: int = i + 1
             while j < inner.len() && depth > 0 {
-                if cast(inner.byte_at(j), int) == 123 { depth += 1 }
-                if cast(inner.byte_at(j), int) == 125 { depth -= 1 }
+                atom byte: int = cast(inner.byte_at(j), int)
+                if byte == 34 || byte == 39 {
+                    // Skip a string/char literal: braces
+                    // inside it do not nest the interpolation.
+                    // Its quotes are escaped in the f-string
+                    // source (\"), so a backslash-quote pair
+                    // closes it.
+                    j += 1
+                    shadow closed: bool = false
+                    while j < inner.len() && !closed {
+                        atom inner_byte: int = cast(inner.byte_at(j), int)
+                        if inner_byte == 92 && j + 1 < inner.len() && cast(inner.byte_at(j + 1), int) == byte {
+                            j += 1
+                            closed = true
+                        } else { if inner_byte == byte {
+                            closed = true
+                        } else { if inner_byte == 92 {
+                            j += 1
+                        } } }
+                        j += 1
+                    }
+                    j -= 1
+                } else {
+                    if byte == 123 { depth += 1 }
+                    if byte == 125 { depth -= 1 }
+                }
                 j += 1
             }
             if depth != 0 {
-                mono_fail(ctx, "f-string interpolation")
+                mono_fail(ctx, f"f-string interpolation unbalanced {inner}")
                 return 0
             }
-            atom expr_src: str = inner.slice(i + 1, j - 1)
+            atom expr_src: str = str_replace(inner.slice(i + 1, j - 1), "\\\"", "\"")
             shadow toks: Vec<Token> = spawn Vec<Token> {}
             shadow diags: Vec<Diag> = spawn Vec<Diag> {}
             lex(expr_src, toks, diags)
