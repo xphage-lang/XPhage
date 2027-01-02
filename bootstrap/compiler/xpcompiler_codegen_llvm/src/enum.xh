@@ -1,0 +1,637 @@
+// xpcompiler_codegen_llvm/enum -- enum values and
+// probe/diverge for the LLVM backend, on forge.xh's
+// aggregate machinery.
+//
+// Layout: { i64 tag, i64 payload slots... }, one slot per
+// payload position of the widest variant. Every payload
+// value encodes into its slot word -- int as itself, bool
+// and char zero-extended, float bitcast, str and
+// aggregate ptr as ptrtoint -- so variants whose payload
+// types differ per position share the layout safely, and
+// decoding is the exact inverse. Slots past the active
+// variant's payload are zero; copy, assignment and
+// comparison switch on the tag and touch only the active
+// variant's payload, so an inactive slot is never read as
+// a value it does not hold.
+//
+// Construction is Enum.Variant(args) or the unit form
+// Enum.Variant (also with ::), arguments evaluated left
+// to right and deep-copied into the payload. A default
+// enum is its first variant with that variant's payload
+// defaults, as the XIL backend value-initialises it.
+//
+// probe evaluates the scrutinee once into a temp slot,
+// then tests arms in source order: enum patterns compare
+// the tag and bind payload copies, "_" always matches,
+// literal patterns (int/float/str/bool/char, a bare
+// identifier reading as a str literal, as stage 0's probe
+// lowering treats it) compare the scrutinee value. Arm
+// bodies are blocks or a single statement/expression, and
+// return/break/continue arms transfer exactly as written.
+
+pulse llvm_variant_index(ctx: ref LlvmCtx, enum_name: str, variant: str) -> int {
+    atom decl: int = llvm_decl_index(ctx, enum_name)
+    if decl < 0 { return -1 }
+    shadow index: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    while item >= 0 {
+        if ctx.module_nodes.get(item).text == variant { return index }
+        index += 1
+        item = ctx.module_nodes.get(item).c
+    }
+    return -1
+}
+
+// Canonical payload types of one variant (empty when the
+// variant is absent or unit).
+pulse llvm_variant_payload(ctx: mut_ref LlvmCtx, enum_name: str, variant: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom decl: int = llvm_decl_index(ctx, enum_name)
+    if decl < 0 { return out }
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    while item >= 0 {
+        atom vnode = ctx.module_nodes.get(item)
+        if vnode.text == variant {
+            atom raw: Vec<str> = llvm_split_types(vnode.aux)
+            shadow i: int = 0
+            while i < raw.len() {
+                atom canon: str = llvm_canon_type_ctx(ctx, raw.get(i))
+                if canon == "" {
+                    llvm_fail(ctx, f"type {raw.get(i)} (payload of {enum_name}.{variant})")
+                    return out
+                }
+                out.push(canon)
+                i += 1
+            }
+            return out
+        }
+        item = vnode.c
+    }
+    return out
+}
+
+pulse llvm_variant_count(ctx: ref LlvmCtx, enum_name: str) -> int {
+    atom decl: int = llvm_decl_index(ctx, enum_name)
+    if decl < 0 { return 0 }
+    shadow count: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    while item >= 0 {
+        count += 1
+        item = ctx.module_nodes.get(item).c
+    }
+    return count
+}
+
+pulse llvm_variant_name_at(ctx: ref LlvmCtx, enum_name: str, index: int) -> str {
+    atom decl: int = llvm_decl_index(ctx, enum_name)
+    if decl < 0 { return "" }
+    shadow i: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    while item >= 0 {
+        if i == index { return ctx.module_nodes.get(item).text }
+        i += 1
+        item = ctx.module_nodes.get(item).c
+    }
+    return ""
+}
+
+// Widest payload arity across the variants: the slot
+// count of the layout.
+pulse llvm_enum_slots(ctx: ref LlvmCtx, enum_name: str) -> int {
+    atom decl: int = llvm_decl_index(ctx, enum_name)
+    if decl < 0 { return 0 }
+    shadow slots: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    while item >= 0 {
+        atom payload: Vec<str> = llvm_split_types(ctx.module_nodes.get(item).aux)
+        if payload.len() > slots { slots = payload.len() }
+        item = ctx.module_nodes.get(item).c
+    }
+    return slots
+}
+
+// Encode one payload value into its slot word. An
+// aggregate payload deep-copies first, so the enum owns
+// its payload exactly as a forge owns a field.
+pulse llvm_payload_encode(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, value: LlvmVal) -> str {
+    if llvm_is_aggregate(ctx, ty) {
+        if value.ty != ty {
+            llvm_fail(ctx, f"conversion from {value.ty} to {ty}")
+            return "0"
+        }
+        atom copied: str = llvm_copy_value(ctx, nodes, ty, value.reg)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = ptrtoint ptr {copied} to i64")
+        return reg
+    }
+    atom coerced: LlvmVal = llvm_coerce(ctx, value, ty)
+    if ctx.error != "" { return "0" }
+    if ty == "int" { return coerced.reg }
+    atom reg: str = llvm_new_tmp(ctx)
+    if ty == "float" {
+        llvm_insn(ctx, f"{reg} = bitcast double {coerced.reg} to i64")
+    } elif ty == "bool" {
+        llvm_insn(ctx, f"{reg} = zext i1 {coerced.reg} to i64")
+    } elif ty == "char" {
+        llvm_insn(ctx, f"{reg} = zext i32 {coerced.reg} to i64")
+    } else {
+        llvm_insn(ctx, f"{reg} = ptrtoint ptr {coerced.reg} to i64")
+    }
+    return reg
+}
+
+// Decode one payload slot word back to its typed value.
+// The aggregate ptr it names is the enum's own payload;
+// binding/store paths deep-copy it from there.
+pulse llvm_payload_decode(ctx: mut_ref LlvmCtx, ty: str, word: str) -> LlvmVal {
+    if ty == "int" { return llvm_val("int", word) }
+    atom reg: str = llvm_new_tmp(ctx)
+    if ty == "float" {
+        llvm_insn(ctx, f"{reg} = bitcast i64 {word} to double")
+        return llvm_val("float", reg)
+    }
+    if ty == "bool" {
+        llvm_insn(ctx, f"{reg} = trunc i64 {word} to i1")
+        return llvm_val("bool", reg)
+    }
+    if ty == "char" {
+        llvm_insn(ctx, f"{reg} = trunc i64 {word} to i32")
+        return llvm_val("char", reg)
+    }
+    llvm_insn(ctx, f"{reg} = inttoptr i64 {word} to ptr")
+    return llvm_val(ty, reg)
+}
+
+pulse llvm_store_payload(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, enum_name: str, base: str, index: int, ty: str, value: LlvmVal) -> int {
+    atom word: str = llvm_payload_encode(ctx, nodes, ty, value)
+    if ctx.error != "" { return 0 }
+    atom slot: str = llvm_member_ptr(ctx, enum_name, base, index + 1)
+    llvm_insn(ctx, f"store i64 {word}, ptr {slot}")
+    return 0
+}
+
+pulse llvm_load_payload(ctx: mut_ref LlvmCtx, enum_name: str, base: str, index: int, ty: str) -> LlvmVal {
+    atom slot: str = llvm_member_ptr(ctx, enum_name, base, index + 1)
+    atom word: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{word} = load i64, ptr {slot}")
+    return llvm_payload_decode(ctx, ty, word)
+}
+
+pulse llvm_load_tag(ctx: mut_ref LlvmCtx, enum_name: str, base: str) -> str {
+    atom slot: str = llvm_member_ptr(ctx, enum_name, base, 0)
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = load i64, ptr {slot}")
+    return reg
+}
+
+// Initialise a fresh enum allocation to its first
+// variant: tag 0, inactive slots zero, the first
+// variant's payload at its defaults.
+pulse llvm_enum_default_init(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, enum_name: str, base: str) -> int {
+    atom tag_slot: str = llvm_member_ptr(ctx, enum_name, base, 0)
+    llvm_insn(ctx, f"store i64 0, ptr {tag_slot}")
+    shadow i: int = 0
+    while i < llvm_enum_slots(ctx, enum_name) {
+        atom slot: str = llvm_member_ptr(ctx, enum_name, base, i + 1)
+        llvm_insn(ctx, f"store i64 0, ptr {slot}")
+        i += 1
+    }
+    atom first: str = llvm_variant_name_at(ctx, enum_name, 0)
+    atom payload: Vec<str> = llvm_variant_payload(ctx, enum_name, first)
+    i = 0
+    while i < payload.len() {
+        atom value: LlvmVal = llvm_default_value(ctx, nodes, payload.get(i))
+        if ctx.error != "" { return 0 }
+        llvm_store_payload(ctx, nodes, enum_name, base, i, payload.get(i), value)
+        if ctx.error != "" { return 0 }
+        i += 1
+    }
+    return 0
+}
+
+// Construct one variant from already-collected argument
+// nodes (-1 for the unit form's absent argument list).
+pulse llvm_enum_construct(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, enum_name: str, variant: str, first_arg: int) -> LlvmVal {
+    atom index: int = llvm_variant_index(ctx, enum_name, variant)
+    if index < 0 {
+        llvm_fail(ctx, f"variant {enum_name}.{variant}")
+        return llvm_val("int", "0")
+    }
+    llvm_validate_decl(ctx, enum_name, "")
+    if ctx.error != "" { return llvm_val(enum_name, "null") }
+    atom payload: Vec<str> = llvm_variant_payload(ctx, enum_name, variant)
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = first_arg
+    while arg >= 0 {
+        arg_nodes.push(arg)
+        arg = nodes.get(arg).c
+    }
+    if arg_nodes.len() != payload.len() {
+        llvm_fail(ctx, f"variant {enum_name}.{variant} with {arg_nodes.len()} arguments")
+        return llvm_val(enum_name, "null")
+    }
+    // Arguments evaluate left to right before the
+    // allocation, so a payload expression that reads the
+    // value being replaced still sees the old one.
+    shadow values: Vec<LlvmVal> = spawn Vec<LlvmVal> {}
+    shadow i: int = 0
+    while i < arg_nodes.len() {
+        atom value: LlvmVal = llvm_expr(ctx, nodes, arg_nodes.get(i))
+        if ctx.error != "" { return llvm_val(enum_name, "null") }
+        values.push(value)
+        i += 1
+    }
+    atom base: str = llvm_alloc(ctx, enum_name)
+    atom tag_slot: str = llvm_member_ptr(ctx, enum_name, base, 0)
+    llvm_insn(ctx, f"store i64 {index}, ptr {tag_slot}")
+    i = 0
+    while i < llvm_enum_slots(ctx, enum_name) {
+        atom slot: str = llvm_member_ptr(ctx, enum_name, base, i + 1)
+        llvm_insn(ctx, f"store i64 0, ptr {slot}")
+        i += 1
+    }
+    i = 0
+    while i < payload.len() {
+        llvm_store_payload(ctx, nodes, enum_name, base, i, payload.get(i), values.get(i))
+        if ctx.error != "" { return llvm_val(enum_name, base) }
+        i += 1
+    }
+    return llvm_val(enum_name, base)
+}
+
+// Flatten a field chain (Shape.Circle, Geo::Shape.Circle,
+// Geo::Shape::Circle) to its segments; "" entries mark a
+// chain not rooted at a plain name.
+pulse llvm_field_segments(nodes: ref Vec<Node>, idx: int) -> Vec<str> {
+    shadow reversed: Vec<str> = spawn Vec<str> {}
+    shadow cur: int = idx
+    while cur >= 0 && nodes.get(cur).kind == ND_FIELD {
+        reversed.push(nodes.get(cur).text)
+        cur = nodes.get(cur).a
+    }
+    shadow out: Vec<str> = spawn Vec<str> {}
+    if cur < 0 || nodes.get(cur).kind != ND_IDENT {
+        return out
+    }
+    out.push(nodes.get(cur).text)
+    shadow i: int = reversed.len() - 1
+    while i >= 0 {
+        out.push(reversed.get(i))
+        i -= 1
+    }
+    return out
+}
+
+// The enum a field chain constructs, when it is one:
+// every segment but the last names the enum (joined by
+// :: for a realm path), the last is the variant. Returns
+// the enum name and writes the variant through `variant`
+// as a one-element Vec (XPhage has no out parameters);
+// "" when the chain is not a variant construction.
+pulse llvm_enum_chain(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int, variant: mut_ref Vec<str>) -> str {
+    atom segments: Vec<str> = llvm_field_segments(nodes, idx)
+    if segments.len() < 2 { return "" }
+    shadow joined: str = segments.get(0)
+    shadow i: int = 1
+    while i < segments.len() - 1 {
+        joined = f"{joined}::{segments.get(i)}"
+        i += 1
+    }
+    if llvm_is_enum(ctx, joined) {
+        variant.push(segments.get(segments.len() - 1))
+        return joined
+    }
+    // A plain enum reached through a realm-qualified
+    // spelling the flattening left dotted, or the reverse.
+    shadow dotted: str = segments.get(0)
+    i = 1
+    while i < segments.len() - 1 {
+        dotted = f"{dotted}.{segments.get(i)}"
+        i += 1
+    }
+    if llvm_is_enum(ctx, dotted) {
+        variant.push(segments.get(segments.len() - 1))
+        return dotted
+    }
+    return ""
+}
+
+// Copy/assign enum contents under a tag switch: tag
+// first, inactive slots zeroed, then only the active
+// variant's payload deep-copied across.
+pulse llvm_enum_assign_contents(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, enum_name: str, dst: str, src: str) -> int {
+    atom tag: str = llvm_load_tag(ctx, enum_name, src)
+    atom tag_slot: str = llvm_member_ptr(ctx, enum_name, dst, 0)
+    llvm_insn(ctx, f"store i64 {tag}, ptr {tag_slot}")
+    shadow i: int = 0
+    while i < llvm_enum_slots(ctx, enum_name) {
+        atom slot: str = llvm_member_ptr(ctx, enum_name, dst, i + 1)
+        llvm_insn(ctx, f"store i64 0, ptr {slot}")
+        i += 1
+    }
+    atom merge_label: str = llvm_new_label(ctx)
+    shadow v: int = 0
+    while v < llvm_variant_count(ctx, enum_name) {
+        atom variant: str = llvm_variant_name_at(ctx, enum_name, v)
+        atom payload: Vec<str> = llvm_variant_payload(ctx, enum_name, variant)
+        if payload.len() > 0 {
+            atom is_variant: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{is_variant} = icmp eq i64 {tag}, {v}")
+            atom copy_label: str = llvm_new_label(ctx)
+            atom next_label: str = llvm_new_label(ctx)
+            llvm_branch(ctx, f"br i1 {is_variant}, label %{copy_label}, label %{next_label}")
+            llvm_emit_label(ctx, copy_label)
+            shadow pi: int = 0
+            while pi < payload.len() {
+                atom value: LlvmVal = llvm_load_payload(ctx, enum_name, src, pi, payload.get(pi))
+                llvm_store_payload(ctx, nodes, enum_name, dst, pi, payload.get(pi), value)
+                if ctx.error != "" { return 0 }
+                pi += 1
+            }
+            llvm_branch(ctx, f"br label %{merge_label}")
+            llvm_emit_label(ctx, next_label)
+        }
+        v += 1
+    }
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, merge_label)
+    return 0
+}
+
+// Structural enum comparison: equality is same tag and
+// equal active payload; ordering is tag order, then the
+// active payload lexicographically (forge.xh's field
+// rule, so NaN payload behaviour matches stage 0).
+pulse llvm_enum_compare(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, enum_name: str, lhs: str, rhs: str) -> LlvmVal {
+    atom slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {slot} = alloca i1\n"
+    llvm_insn(ctx, f"store i1 false, ptr {slot}")
+    atom merge_label: str = llvm_new_label(ctx)
+    atom lhs_tag: str = llvm_load_tag(ctx, enum_name, lhs)
+    atom rhs_tag: str = llvm_load_tag(ctx, enum_name, rhs)
+    atom same_tag: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{same_tag} = icmp eq i64 {lhs_tag}, {rhs_tag}")
+    atom payload_label: str = llvm_new_label(ctx)
+    atom differ_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {same_tag}, label %{payload_label}, label %{differ_label}")
+    llvm_emit_label(ctx, differ_label)
+    if op == "<" {
+        atom tag_lt: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{tag_lt} = icmp slt i64 {lhs_tag}, {rhs_tag}")
+        llvm_insn(ctx, f"store i1 {tag_lt}, ptr {slot}")
+    }
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, payload_label)
+    shadow v: int = 0
+    while v < llvm_variant_count(ctx, enum_name) {
+        atom variant: str = llvm_variant_name_at(ctx, enum_name, v)
+        atom payload: Vec<str> = llvm_variant_payload(ctx, enum_name, variant)
+        atom is_variant: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{is_variant} = icmp eq i64 {lhs_tag}, {v}")
+        atom arm_label: str = llvm_new_label(ctx)
+        atom next_label: str = llvm_new_label(ctx)
+        llvm_branch(ctx, f"br i1 {is_variant}, label %{arm_label}, label %{next_label}")
+        llvm_emit_label(ctx, arm_label)
+        if payload.len() == 0 {
+            if op == "==" {
+                llvm_insn(ctx, f"store i1 true, ptr {slot}")
+            }
+        } else {
+            // Lexicographic over the payload positions:
+            // == needs every position equal, < is decided
+            // by the first position that is not ==.
+            if op == "==" {
+                llvm_insn(ctx, f"store i1 true, ptr {slot}")
+            }
+            shadow pi: int = 0
+            while pi < payload.len() {
+                atom lhs_value: LlvmVal = llvm_load_payload(ctx, enum_name, lhs, pi, payload.get(pi))
+                atom rhs_value: LlvmVal = llvm_load_payload(ctx, enum_name, rhs, pi, payload.get(pi))
+                atom eq: LlvmVal = llvm_compare_values(ctx, nodes, "==", lhs_value, rhs_value)
+                if ctx.error != "" { return llvm_val("bool", "false") }
+                atom cont_label: str = llvm_new_label(ctx)
+                atom decide_label: str = llvm_new_label(ctx)
+                llvm_branch(ctx, f"br i1 {eq.reg}, label %{cont_label}, label %{decide_label}")
+                llvm_emit_label(ctx, decide_label)
+                if op == "==" {
+                    llvm_insn(ctx, f"store i1 false, ptr {slot}")
+                } else {
+                    atom lt: LlvmVal = llvm_compare_values(ctx, nodes, "<", lhs_value, rhs_value)
+                    if ctx.error != "" { return llvm_val("bool", "false") }
+                    llvm_insn(ctx, f"store i1 {lt.reg}, ptr {slot}")
+                }
+                llvm_branch(ctx, f"br label %{merge_label}")
+                llvm_emit_label(ctx, cont_label)
+                pi += 1
+            }
+        }
+        llvm_branch(ctx, f"br label %{merge_label}")
+        llvm_emit_label(ctx, next_label)
+        v += 1
+    }
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, merge_label)
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = load i1, ptr {slot}")
+    return llvm_val("bool", reg)
+}
+
+// ---- probe / diverge ---------------------------------------
+
+// The enum a pattern head names: the longest registered
+// enum name that prefixes the head with a . or ::
+// separator, so Geo::Shape.Circle and Geo::Shape::Circle
+// both resolve. Writes the variant through `variant`.
+pulse llvm_pattern_enum(ctx: ref LlvmCtx, head: str, variant: mut_ref Vec<str>) -> str {
+    shadow best: str = ""
+    shadow best_variant: str = ""
+    shadow i: int = 0
+    while i < ctx.decl_names.len() {
+        if ctx.decl_kinds.get(i) == "enum" {
+            atom name: str = ctx.decl_names.get(i)
+            shadow rest: str = ""
+            if str_starts_with(head, f"{name}.") {
+                rest = head.slice(name.len() + 1, head.len())
+            } elif str_starts_with(head, f"{name}::") {
+                rest = head.slice(name.len() + 2, head.len())
+            }
+            if rest != "" && str_find(rest, ".") < 0 && str_find(rest, "::") < 0 {
+                if name.len() > best.len() {
+                    best = name
+                    best_variant = rest
+                }
+            }
+        }
+        i += 1
+    }
+    if best != "" { variant.push(best_variant) }
+    return best
+}
+
+// A literal pattern's value, or ty "" when the pattern is
+// not a literal this backend compares (the caller fails
+// loudly naming the pattern).
+pulse llvm_pattern_literal(ctx: mut_ref LlvmCtx, pattern: str) -> LlvmVal {
+    if pattern == "true" || pattern == "false" {
+        return llvm_val("bool", pattern)
+    }
+    if pattern.len() >= 2 && pattern.byte_at(0) == 34u8 {
+        atom inner: str = pattern.slice(1, pattern.len() - 1)
+        atom decoded: str = llvm_decode_string(ctx, inner)
+        return llvm_val("str", llvm_str_const(ctx, decoded))
+    }
+    if pattern.len() >= 3 && pattern.byte_at(0) == 39u8 {
+        atom cp: int = llvm_char_literal(ctx, pattern)
+        return llvm_val("char", f"{cp}")
+    }
+    atom first: int = cast(pattern.byte_at(0), int)
+    if (first >= 48 && first <= 57) || first == 45 {
+        shadow body: str = pattern
+        shadow negative: int = 0
+        if first == 45 {
+            negative = 1
+            body = pattern.slice(1, pattern.len())
+        }
+        if str_contains(body, ".") || str_contains(body, "e") || str_contains(body, "E") {
+            atom reg: str = llvm_float_literal(ctx, body)
+            if negative == 1 {
+                atom neg: str = llvm_new_tmp(ctx)
+                llvm_insn(ctx, f"{neg} = fneg double {reg}")
+                return llvm_val("float", neg)
+            }
+            return llvm_val("float", reg)
+        }
+        atom reg: str = llvm_int_literal(ctx, body)
+        if negative == 1 {
+            atom neg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{neg} = sub i64 0, {reg}")
+            return llvm_val("int", neg)
+        }
+        return llvm_val("int", reg)
+    }
+    // A bare identifier pattern is a str literal, as stage
+    // 0's probe lowering treats it.
+    if (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95 {
+        return llvm_val("str", llvm_str_const(ctx, pattern))
+    }
+    return llvm_val("", "0")
+}
+
+// One arm body: a block, a single statement, or a bare
+// expression evaluated for its effect.
+pulse llvm_arm_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK || node.kind == ND_RETURN || node.kind == ND_EXPR_STMT || node.kind == ND_ASSIGN || node.kind == ND_IF || node.kind == ND_WHILE || node.kind == ND_FOR || node.kind == ND_PROBE || node.kind == ND_ATOM || node.kind == ND_SHADOW || node.kind == ND_UNSAFE || node.kind == ND_CAPSULE {
+        return llvm_stmt(ctx, nodes, idx)
+    }
+    llvm_expr(ctx, nodes, idx)
+    return 0
+}
+
+// probe scrutinee { diverge Pattern(bindings) -> body ... }
+pulse llvm_probe(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom scrutinee: LlvmVal = llvm_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return 0 }
+    if scrutinee.ty == "void" {
+        llvm_fail(ctx, "probe on void")
+        return 0
+    }
+    atom slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {slot} = alloca {llvm_ir_type_ctx(ctx, scrutinee.ty)}\n"
+    llvm_store_slot_owned(ctx, slot, scrutinee.ty, scrutinee)
+    atom merge_label: str = llvm_new_label(ctx)
+    shadow arm: int = node.b
+    while arm >= 0 {
+        atom arm_node = nodes.get(arm)
+        atom pattern: str = arm_node.text
+        atom paren: int = str_find(pattern, "(")
+        shadow head: str = pattern
+        if paren >= 0 { head = pattern.slice(0, paren) }
+        shadow variant_box: Vec<str> = spawn Vec<str> {}
+        shadow pattern_enum: str = ""
+        if head != "_" {
+            pattern_enum = llvm_pattern_enum(ctx, head, variant_box)
+        }
+        // Arm test, leaving a bool register.
+        shadow test: LlvmVal = llvm_val("bool", "true")
+        if head == "_" {
+            test = llvm_val("bool", "true")
+        } elif pattern_enum != "" {
+            if scrutinee.ty != pattern_enum {
+                llvm_fail(ctx, f"probe pattern {pattern} on {scrutinee.ty}")
+                return 0
+            }
+            atom variant: str = variant_box.get(0)
+            atom variant_index: int = llvm_variant_index(ctx, pattern_enum, variant)
+            if variant_index < 0 {
+                llvm_fail(ctx, f"probe variant {pattern_enum}.{variant}")
+                return 0
+            }
+            atom base: LlvmVal = llvm_load_slot(ctx, slot, scrutinee.ty)
+            atom tag: str = llvm_load_tag(ctx, pattern_enum, base.reg)
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = icmp eq i64 {tag}, {variant_index}")
+            test = llvm_val("bool", reg)
+        } else {
+            if llvm_is_aggregate(ctx, scrutinee.ty) {
+                llvm_fail(ctx, f"probe pattern {pattern} on {scrutinee.ty}")
+                return 0
+            }
+            atom literal: LlvmVal = llvm_pattern_literal(ctx, pattern)
+            if ctx.error != "" { return 0 }
+            if literal.ty == "" {
+                llvm_fail(ctx, f"probe pattern {pattern}")
+                return 0
+            }
+            atom current: LlvmVal = llvm_load_slot(ctx, slot, scrutinee.ty)
+            test = llvm_binary_values(ctx, nodes, "==", current, literal)
+            if ctx.error != "" { return 0 }
+        }
+        atom arm_label: str = llvm_new_label(ctx)
+        atom next_label: str = llvm_new_label(ctx)
+        llvm_branch(ctx, f"br i1 {test.reg}, label %{arm_label}, label %{next_label}")
+        llvm_emit_label(ctx, arm_label)
+        atom mark: int = ctx.scope_names.len()
+        if pattern_enum != "" && arm_node.aux != "" {
+            atom variant: str = variant_box.get(0)
+            atom payload: Vec<str> = llvm_variant_payload(ctx, pattern_enum, variant)
+            atom bindings: Vec<str> = str_split(arm_node.aux, ",")
+            if bindings.len() > payload.len() {
+                llvm_fail(ctx, f"probe pattern {pattern} bindings")
+                return 0
+            }
+            atom base: LlvmVal = llvm_load_slot(ctx, slot, scrutinee.ty)
+            shadow bi: int = 0
+            while bi < bindings.len() {
+                atom binding: str = str_trim(bindings.get(bi))
+                if binding != "" && binding != "_" {
+                    atom payload_ty: str = payload.get(bi)
+                    atom value: LlvmVal = llvm_load_payload(ctx, pattern_enum, base.reg, bi, payload_ty)
+                    atom binding_slot: str = f"%v{ctx.slot}"
+                    ctx.slot += 1
+                    ctx.entry = f"{ctx.entry}  {binding_slot} = alloca {llvm_ir_type_ctx(ctx, payload_ty)}\n"
+                    ctx.scope_names.push(binding)
+                    ctx.scope_tys.push(payload_ty)
+                    ctx.scope_slots.push(binding_slot)
+                    ctx.scope_refs.push(0)
+                    llvm_store_slot(ctx, nodes, binding_slot, payload_ty, value)
+                    if ctx.error != "" { return 0 }
+                }
+                bi += 1
+            }
+        }
+        llvm_arm_body(ctx, nodes, arm_node.a)
+        llvm_scope_truncate(ctx, mark)
+        if ctx.error != "" { return 0 }
+        llvm_branch(ctx, f"br label %{merge_label}")
+        llvm_emit_label(ctx, next_label)
+        arm = arm_node.c
+    }
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, merge_label)
+    return 0
+}
