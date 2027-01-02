@@ -23,6 +23,7 @@ forge Session {
     // An explicit --emit=obj (ELF object only, no link),
     // as opposed to --backend=lysogen's build route.
     emit_obj_only: bool = false
+    emit_ir: bool = false
     incremental: bool = true
     check_only: bool = true
     quiet: bool = false
@@ -227,8 +228,11 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
                 session.link_libs.push(arg)
             }
         } else { if arg == "--emit=ir" {
-            session.backend = "ir"
-            session.command = "backend_unsupported"
+            session.emit_ir = true
+            session.emit_xil = false
+            session.emit_llvm = false
+            session.emit_obj = false
+            session.check_only = false
         } else { if str_starts_with(arg, "--zone=") {
             atom zm: str = arg.slice(7, arg.len())
             if zm == "warn" || zm == "strict" || zm == "off" {
