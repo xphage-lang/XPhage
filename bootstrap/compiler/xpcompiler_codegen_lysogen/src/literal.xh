@@ -72,7 +72,7 @@ pulse lys_parse_int_literal(text: str) -> LysIntLit {
     atom suffix: str = text.slice(i, text.len())
     if suffix != "" {
         atom canon: str = lys_norm_ty_quiet(suffix)
-        if canon == "" || canon == "float" || canon == "f32" || canon == "bool" || canon == "char" || canon == "str" || canon == "void" {
+        if canon == "" || canon == "float" || canon == "f32" || canon == "bool" || canon == "char" || canon == "str" || canon == "void" || canon == "decimal" || canon == "bigint" || lys_is_simd(canon) {
             return result
         }
         result.ty = canon
