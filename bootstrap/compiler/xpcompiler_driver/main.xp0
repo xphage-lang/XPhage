@@ -397,7 +397,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     // Incremental check: replay a recorded result when source,
     // path, linked module bodies and compiler version all
     // match. Dumps and emission always run the real pipeline.
-    atom use_cache: bool = session.incremental && !session.dump_tokens && !session.dump_ast && !session.dump_mir && !session.emit_xil && !session.emit_llvm && !session.emit_obj && session.report == "" && session.pgo_generate == "" && session.pgo_use == ""
+    atom use_cache: bool = session.incremental && !session.dump_tokens && !session.dump_ast && !session.dump_mir && !session.emit_xil && !session.emit_llvm && !session.emit_obj && !session.emit_ir && session.report == "" && session.pgo_generate == "" && session.pgo_use == ""
     shadow key: str = ""
     if use_cache {
         shadow key_material: Vec<str> = spawn Vec<str> {}
@@ -498,6 +498,20 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     if target_error != "" {
         eprint(f"{target_error}\n")
         return 1
+    }
+    if session.emit_ir {
+        shadow module_name: str = path
+        atom slash: int = str_find_last(path, "/")
+        if slash >= 0 { module_name = path.slice(slash + 1, path.len()) }
+        atom dumped: XpirResult = xpir_emit_module(nodes, summary.module, module_name)
+        if dumped.error != "" {
+            eprint(f"xpcompiler: --emit=ir does not support {dumped.error} yet\n")
+            return 1
+        }
+        atom ir_path: str = f"{session.output}.xpir"
+        io_write(ir_path, dumped.text)
+        beam f"\x1b[1;32m[ok]\x1b[0m {ir_path}"
+        return 0
     }
     if session.emit_llvm {
         atom emitted_llvm: LlvmResult = llvm_emit_module(nodes, summary.module, body)
@@ -982,6 +996,7 @@ pulse driver_help() -> int {
     beam "  xpcompiler --dump-tokens <files...>    Dump lexer tokens"
     beam "  xpcompiler --dump-ast <files...>       Dump AST"
     beam "  xpcompiler --dump-mir <files...>       Dump MIR"
+    beam "  xpcompiler --emit=ir <files...>        Emit XPIR text (<out>.xpir)"
     beam "  xpcompiler --no-incremental <files...> Bypass the incremental check cache"
     beam "  xpcompiler --explain XP3001            Explain a diagnostic code"
     beam "  xpcompiler --libs                      List stdlib modules"
@@ -1216,7 +1231,7 @@ pulse main() -> int {
     }
     if session.command == "backend_unsupported" {
         if session.backend == "ir" {
-            eprint("xpcompiler: --emit=ir is not ported yet (the XPIR text dump is a later chunk; --dump-mir dumps the MIR CFG)\n")
+            eprint("xpcompiler: --backend=ir is not a backend (use --emit=ir for the XPIR text dump)\n")
         } else {
             eprint(f"xpcompiler: --backend={session.backend} is not ported yet (xil, lysogen and llvm are the bootstrap backends)\n")
         }
