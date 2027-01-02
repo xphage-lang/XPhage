@@ -1,0 +1,280 @@
+// xpcompiler_codegen_lysogen/arm64 -- AArch64 instruction
+// encoding for the Lysogen backend, written from the
+// AArch64 instruction set architecture (AAPCS64 calling
+// convention, ELF AArch64 relocation numbering) for the
+// instruction subset the shared emitter needs. Stage 0's
+// AArch64 emitter (compiler/xphage_codegen_lysogen/src/
+// lysogen_arm*.cpp) is the semantic reference -- same
+// argument classes (x0-x7 / v0-v7, then the stack), same
+// adrp+lo12 section addressing, CALL26 external calls and
+// GOT_PAGE/GOT_LO12 libc globals -- implemented here in
+// xpcompiler's own modular shape, not copied.
+//
+// The shared emitter (emit/expr/forge/container/closure/
+// enum/numeric/vortex/extern) speaks in x86_64-shaped
+// virtual registers and stack slots; this module maps
+// them onto AArch64 once, so every construct the x86_64
+// emitter covers emits here with the same semantics:
+//
+//   rax -> x0   (result; rdi, the first argument, is x0
+//                too -- call sites store arguments to
+//                stack slots before loading registers,
+//                exactly as the x86_64 emitter does)
+//   rcx -> x3   (second operand; also argument 4)
+//   rdx -> x2   (scratch / division remainder; argument 3)
+//   rbx -> x19, r12-r15 -> x20-x23 (callee-saved)
+//   rsi -> x1, rdi -> x0, r8 -> x4, r9 -> x5 (arguments)
+//   vreg 16/17 -> x6/x7 (arguments 7 and 8, which SysV
+//                does not have; the argument classifier
+//                asks lys_int_arg_regs for the list)
+//   vreg 18 -> x8 (the AAPCS64 indirect-result register
+//                for a forge return over 16 bytes)
+//   r10 -> x10, r11 -> x11 (scratch, indirect call target)
+//   rbp -> x29  (frame pointer; stack parameters sit at
+//                [x29+16+8k], the x86_64 [rbp+16+8k] shape,
+//                because the prologue saves x29/x30 as a
+//                pair where x86_64 pushes rbp + return)
+//   rsp -> x28  (the expression stack pointer)
+//
+// x28 as the stack pointer is the load-bearing choice.
+// AAPCS64 requires sp to stay 16-byte aligned, so the
+// emitter's 8-byte expression pushes cannot ride sp.
+// Instead the frame bottom is the expression stack top
+// in callee-saved x28: pushes/pops and the argument area
+// move x28 by the same byte counts the x86_64 emitter
+// moves rsp, so every [rsp+disp] slot offset, the depth
+// accounting and the call-alignment arithmetic carry
+// over unchanged. At a call boundary sp is set to x28
+// (16-byte aligned there by the same depth arithmetic),
+// so stack arguments sit at sp exactly as AAPCS64 wants
+// and the callee's frame grows below them. The prologue
+// saves the caller's x28 under the frame and the
+// epilogue restores it; a vortex throw restores it from
+// the handler frame like any callee-saved register.
+//
+// Float values ride d0 (xmm0) / d1 (xmm1), an f32 in the
+// low half (s0/s1), argument floats in v0-v7 -- the same
+// slots and stack words as x86_64.
+//
+// Relocations recorded for the ELF/XCU writers use the
+// ELF AArch64 numbering (257 ABS64, 275 ADR_PG_HI21,
+// 277 ADD_LO12, 283 CALL26, 286 LDST64_LO12, 311
+// GOT_PAGE, 312 GOT_LO12); xcu.xh maps them to the
+// architecture-neutral XCU types and elf.xh stamps
+// EM_AARCH64. Branch/call/lea patches are resolved in
+// emit.xh by patch kind, since an AArch64 branch field
+// is not a rel32.
+
+// Virtual register -> AArch64 register.
+pulse arm_reg(vreg: int) -> int {
+    if vreg == 0 { return 0 }
+    if vreg == 1 { return 3 }
+    if vreg == 2 { return 2 }
+    if vreg == 3 { return 19 }
+    if vreg == 4 { return 28 }
+    if vreg == 5 { return 29 }
+    if vreg == 6 { return 1 }
+    if vreg == 7 { return 0 }
+    if vreg == 8 { return 4 }
+    if vreg == 9 { return 5 }
+    if vreg == 10 { return 10 }
+    if vreg == 11 { return 11 }
+    if vreg == 12 { return 20 }
+    if vreg == 13 { return 21 }
+    if vreg == 14 { return 22 }
+    if vreg == 15 { return 23 }
+    if vreg == 16 { return 6 }
+    if vreg == 17 { return 7 }
+    if vreg == 18 { return 8 }
+    return 9
+}
+
+// One instruction word, little-endian.
+pulse arm_w(ctx: mut_ref LysCtx, word: int) -> int {
+    lys_b32(ctx.text, word)
+    return ctx.text.len()
+}
+
+// mov xd, xm.
+pulse arm_mov_reg(ctx: mut_ref LysCtx, dst: int, src: int) -> int {
+    if dst == src { return ctx.text.len() }
+    return arm_w(ctx, 0xAA0003E0 | (src << 16) | dst)
+}
+
+// mov xd, imm64: movz/movk over the nonzero 16-bit
+// chunks (movn for the all-ones patterns near -1).
+pulse arm_mov_imm64(ctx: mut_ref LysCtx, dst: int, value: int) -> int {
+    if value >= 0 && value < 65536 {
+        return arm_w(ctx, 0xD2800000 | (value << 5) | dst)
+    }
+    if value < 0 && value >= -65536 {
+        return arm_w(ctx, 0x92800000 | (((0 - value - 1) & 65535) << 5) | dst)
+    }
+    shadow first: int = 1
+    shadow hw: int = 0
+    while hw < 4 {
+        atom chunk: int = (value >> (hw * 16)) & 65535
+        if first == 1 || chunk != 0 {
+            shadow base: int = 0xF2800000
+            if first == 1 { base = 0xD2800000 }
+            arm_w(ctx, base | (hw << 21) | (chunk << 5) | dst)
+            first = 0
+        }
+        hw += 1
+    }
+    return ctx.text.len()
+}
+
+// add/sub xd, xn, imm (any i64 immediate, via x16 past
+// the imm12 forms). x16 is the intra-procedure scratch
+// and never carries a value across a helper here.
+pulse arm_add_imm(ctx: mut_ref LysCtx, dst: int, src: int, imm: int) -> int {
+    if imm >= 0 && imm < 4096 {
+        return arm_w(ctx, 0x91000000 | (imm << 10) | (src << 5) | dst)
+    }
+    if imm < 0 && imm > -4096 {
+        return arm_w(ctx, 0xD1000000 | ((0 - imm) << 10) | (src << 5) | dst)
+    }
+    if imm >= 4096 && imm % 4096 == 0 && imm / 4096 < 4096 {
+        return arm_w(ctx, 0x91400000 | ((imm / 4096) << 10) | (src << 5) | dst)
+    }
+    if imm <= -4096 && imm % 4096 == 0 && (0 - imm) / 4096 < 4096 {
+        return arm_w(ctx, 0xD1400000 | (((0 - imm) / 4096) << 10) | (src << 5) | dst)
+    }
+    arm_mov_imm64(ctx, 16, imm)
+    return arm_w(ctx, 0x8B000000 | (16 << 16) | (src << 5) | dst)
+}
+
+// Address [base+disp] into x16 for the load/store forms
+// whose displacement does not fit.
+pulse arm_addr_x16(ctx: mut_ref LysCtx, base: int, disp: int) -> int {
+    return arm_add_imm(ctx, 16, base, disp)
+}
+
+// ldr/str xt, [xn+disp], 64-bit.
+pulse arm_load64(ctx: mut_ref LysCtx, dst: int, base: int, disp: int) -> int {
+    if disp >= 0 && disp % 8 == 0 && disp / 8 < 4096 {
+        return arm_w(ctx, 0xF9400000 | ((disp / 8) << 10) | (base << 5) | dst)
+    }
+    if disp >= -256 && disp <= 255 {
+        return arm_w(ctx, 0xF8400000 | ((disp & 511) << 12) | (base << 5) | dst)
+    }
+    arm_addr_x16(ctx, base, disp)
+    return arm_w(ctx, 0xF9400000 | (16 << 5) | dst)
+}
+
+pulse arm_store64(ctx: mut_ref LysCtx, src: int, base: int, disp: int) -> int {
+    if disp >= 0 && disp % 8 == 0 && disp / 8 < 4096 {
+        return arm_w(ctx, 0xF9000000 | ((disp / 8) << 10) | (base << 5) | src)
+    }
+    if disp >= -256 && disp <= 255 {
+        return arm_w(ctx, 0xF8000000 | ((disp & 511) << 12) | (base << 5) | src)
+    }
+    arm_addr_x16(ctx, base, disp)
+    return arm_w(ctx, 0xF9000000 | (16 << 5) | src)
+}
+
+// ldr/str dt, [xn+disp].
+pulse arm_load_f64(ctx: mut_ref LysCtx, dst: int, base: int, disp: int) -> int {
+    if disp >= 0 && disp % 8 == 0 && disp / 8 < 4096 {
+        return arm_w(ctx, 0xFD400000 | ((disp / 8) << 10) | (base << 5) | dst)
+    }
+    if disp >= -256 && disp <= 255 {
+        return arm_w(ctx, 0xFC400000 | ((disp & 511) << 12) | (base << 5) | dst)
+    }
+    arm_addr_x16(ctx, base, disp)
+    return arm_w(ctx, 0xFD400000 | (16 << 5) | dst)
+}
+
+pulse arm_store_f64(ctx: mut_ref LysCtx, src: int, base: int, disp: int) -> int {
+    if disp >= 0 && disp % 8 == 0 && disp / 8 < 4096 {
+        return arm_w(ctx, 0xFD000000 | ((disp / 8) << 10) | (base << 5) | src)
+    }
+    if disp >= -256 && disp <= 255 {
+        return arm_w(ctx, 0xFC000000 | ((disp & 511) << 12) | (base << 5) | src)
+    }
+    arm_addr_x16(ctx, base, disp)
+    return arm_w(ctx, 0xFD000000 | (16 << 5) | src)
+}
+
+// ldr/str st, [xn+disp] (an f32 leaf at its C width).
+pulse arm_load_f32(ctx: mut_ref LysCtx, dst: int, base: int, disp: int) -> int {
+    if disp >= 0 && disp % 4 == 0 && disp / 4 < 4096 {
+        return arm_w(ctx, 0xBD400000 | ((disp / 4) << 10) | (base << 5) | dst)
+    }
+    if disp >= -256 && disp <= 255 {
+        return arm_w(ctx, 0xBC400000 | ((disp & 511) << 12) | (base << 5) | dst)
+    }
+    arm_addr_x16(ctx, base, disp)
+    return arm_w(ctx, 0xBD400000 | (16 << 5) | dst)
+}
+
+pulse arm_store_f32(ctx: mut_ref LysCtx, src: int, base: int, disp: int) -> int {
+    if disp >= 0 && disp % 4 == 0 && disp / 4 < 4096 {
+        return arm_w(ctx, 0xBD000000 | ((disp / 4) << 10) | (base << 5) | src)
+    }
+    if disp >= -256 && disp <= 255 {
+        return arm_w(ctx, 0xBC000000 | ((disp & 511) << 12) | (base << 5) | src)
+    }
+    arm_addr_x16(ctx, base, disp)
+    return arm_w(ctx, 0xBD000000 | (16 << 5) | src)
+}
+
+// str wt, [xn+disp] at width 1/2/4 (the low bytes of
+// the value register, an FFI leaf store).
+pulse arm_store_width(ctx: mut_ref LysCtx, src: int, base: int, disp: int, width: int) -> int {
+    shadow scaled: int = 0x39000000
+    shadow unscaled: int = 0x38000000
+    if width == 2 {
+        scaled = 0x79000000
+        unscaled = 0x78000000
+    } elif width == 4 {
+        scaled = 0xB9000000
+        unscaled = 0xB8000000
+    }
+    if disp >= 0 && disp % width == 0 && disp / width < 4096 {
+        return arm_w(ctx, scaled | ((disp / width) << 10) | (base << 5) | src)
+    }
+    if disp >= -256 && disp <= 255 {
+        return arm_w(ctx, unscaled | ((disp & 511) << 12) | (base << 5) | src)
+    }
+    arm_addr_x16(ctx, base, disp)
+    return arm_w(ctx, scaled | (16 << 5) | src)
+}
+
+// The AArch64 condition for an x86_64 cc nibble (the
+// emitter's lys_jcc/lys_setcc_rax vocabulary). Parity
+// (jp/jnp, the float unordered test) is VS/VC: fcmp sets
+// V exactly when the comparison is unordered.
+pulse arm_cond(cond: int) -> int {
+    if cond == 4 { return 0 }
+    if cond == 5 { return 1 }
+    if cond == 2 { return 3 }
+    if cond == 6 { return 9 }
+    if cond == 7 { return 8 }
+    if cond == 3 { return 2 }
+    if cond == 12 { return 11 }
+    if cond == 14 { return 13 }
+    if cond == 15 { return 12 }
+    if cond == 13 { return 10 }
+    if cond == 8 { return 4 }
+    if cond == 9 { return 5 }
+    if cond == 10 { return 6 }
+    if cond == 11 { return 7 }
+    if cond == 0 { return 6 }
+    if cond == 1 { return 7 }
+    return 14
+}
+
+// cset xd, cond (x86 cc vocabulary).
+pulse arm_cset(ctx: mut_ref LysCtx, dst: int, cond: int) -> int {
+    atom arm_cc: int = arm_cond(cond)
+    return arm_w(ctx, 0x9A9F07E0 | ((arm_cc ^ 1) << 12) | dst)
+}
+
+// Set sp to the expression stack top before a call, so
+// stack arguments and the callee frame sit where
+// AAPCS64 expects them.
+pulse arm_sync_sp(ctx: mut_ref LysCtx) -> int {
+    return arm_w(ctx, 0x9100039F)
+}
