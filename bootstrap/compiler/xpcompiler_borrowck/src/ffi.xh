@@ -22,13 +22,26 @@ pulse bc_ffi_is_callback(type_text: str) -> bool {
     return str_starts_with(type_text, "pulse(") || str_starts_with(type_text, "pulse (")
 }
 
+// Only the C callback shape crosses: a closure parameter
+// of any other shape is already XP2076 and must not be
+// masked by a contract warning (stage 0).
+pulse bc_ffi_is_c_callback(type_text: str) -> bool {
+    shadow compact: str = ""
+    shadow i: int = 0
+    while i < type_text.len() {
+        if type_text.byte_at(i) != 32u8 { compact = f"{compact}{type_text.slice(i, i + 1)}" }
+        i += 1
+    }
+    return compact == "pulse()->int"
+}
+
 pulse bc_ffi_risky(nodes: ref Vec<Node>, idx: int) -> bool {
     atom node = nodes.get(idx)
     if bc_ffi_is_pointer(node.aux) { return true }
     shadow param: int = node.a
     while param >= 0 {
         atom aux: str = nodes.get(param).aux
-        if bc_ffi_is_pointer(aux) || bc_ffi_is_callback(aux) { return true }
+        if bc_ffi_is_pointer(aux) || bc_ffi_is_c_callback(aux) { return true }
         param = nodes.get(param).c
     }
     return false
@@ -71,7 +84,7 @@ pulse bc_ffi_is_int_type(type_text: str) -> bool {
 
 pulse bc_ffi_error(nodes: ref Vec<Node>, idx: int, what: str, diags: mut_ref Vec<Diag>) -> int {
     atom node = nodes.get(idx)
-    diag_emit(diags, "XP3017", f"FFI contract of extern pulse `{node.text}`: {what}", node.lo, node.hi)
+    diag_emit_col(diags, "XP3017", f"FFI contract of extern pulse `{node.text}`: {what}", node.lo, node.hi, node.text.len(), "clauses are nonnull(p), nullable(p), length(p, n), owner(caller|callee|shared), free(caller|callee|none), thread(safe|unsafe|main), callback(scoped|stored|none), encoding(utf8|bytes|ascii)", 0)
     return 1
 }
 
@@ -198,7 +211,7 @@ pulse bc_ffi_check_calls(nodes: ref Vec<Node>, externs: ref Vec<int>, diags: mut
                                 if seen == nth {
                                     atom anode = nodes.get(arg)
                                     if (anode.kind == ND_IDENT && anode.text == "null") || (anode.kind == ND_INT && anode.text == "0") {
-                                        diag_emit(diags, "XP3017", f"call to extern `{callee}` passes null for `{args.get(0)}`, which its FFI contract declares nonnull", anode.lo, anode.hi)
+                                        diag_emit_help(diags, "XP3017", f"call to extern `{callee}` passes null for `{args.get(0)}`, which its FFI contract declares nonnull", anode.lo, anode.hi, 1, f"pass a live buffer, or change the contract to nullable({args.get(0)}) if the C side accepts null")
                                     }
                                 }
                                 arg = nodes.get(arg).c
@@ -215,7 +228,7 @@ pulse bc_ffi_check_calls(nodes: ref Vec<Node>, externs: ref Vec<int>, diags: mut
                                     if anode.kind == ND_UNARY && anode.text == "-" && anode.a >= 0 {
                                         atom inner = nodes.get(anode.a)
                                         if inner.kind == ND_INT && inner.text != "0" {
-                                            diag_emit(diags, "XP3017", f"call to extern `{callee}` passes a negative length for `{args.get(1)}`, violating its FFI contract length({args.get(0)}, {args.get(1)})", anode.lo, anode.hi)
+                                            diag_emit_help(diags, "XP3017", f"call to extern `{callee}` passes a negative length for `{args.get(1)}`, violating its FFI contract length({args.get(0)}, {args.get(1)})", anode.lo, anode.hi, 1, "lengths crossing FFI must be >= 0 and within the buffer")
                                         }
                                     }
                                 }
@@ -245,7 +258,7 @@ pulse borrowck_ffi_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<
             // Linked (stdlib) externs carry the merge mark
             // (value >= 2): counted, not warned about.
             if node.contract == "" && node.value < 2 && bc_ffi_risky(nodes, item) {
-                diag_emit_warn(diags, "XP3018", f"extern pulse `{node.text}` crosses a pointer or callback with no FFI contract", node.lo, node.hi)
+                diag_emit_warn_col(diags, "XP3018", f"extern pulse `{node.text}` crosses a pointer or callback with no FFI contract", node.lo, node.hi, node.text.len(), "declare the boundary, e.g. `contract { nonnull(p) length(p, n) owner(caller) free(none) thread(safe) callback(scoped) }` after the signature", 0)
             }
         }
         item = node.c
