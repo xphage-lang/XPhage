@@ -427,14 +427,28 @@ move, XP3005 return `ref` to a local, XP3006 move borrowed
 into `own`, XP3007 stored borrow, XP3008 invalidated borrow
 or container iteration. Linked stdlib signatures are merged,
 so an `own` parameter of a `~link`-ed pulse is a move sink.
-Capsule (XP3009), zone (XP3010-XP3014), task (XP3015-XP3019)
-and loan-liveness (XP3020/XP3021) checks are not ported yet.
+Capsule (XP3009), zone (XP3010-XP3014, warning by default,
+`--zone=strict|off`), task Send/Sync (XP3015/XP3016/XP3019),
+FFI contracts (XP3017/XP3018, warnings never fail the build)
+and loan liveness / placeholder origins (XP3020/XP3021) are
+ported as their own borrowck modules (capsule/zone/task/ffi/
+loans). The parser also gained `capsule [name] {}` blocks,
+`unsafe {}` blocks, ambient `bypass`/`proc`/`env`/`glob`/
+`ether` expressions and unary `&`. Remaining known limits,
+stated plainly: capsule region summaries through closure
+fields/containers and storing methods are partial, loan
+join-kills cover all-branch/exhaustive-probe/returning-arm/
+guaranteed-loop shapes but not const-condition joins, and
+task checking does not yet judge generic-spawn captures.
+MIR expressions lower to operands/temporaries
+(`xpcompiler_mir` operand module, `xpcompiler_mir_build`
+expr lowering) and a forward move-path dataflow runs over
+the CFG (`xpcompiler_mir_dataflow` move-paths module).
 
 ## Next phases, in order
 
-1. **MIR operand lowering + transforms**: expressions to
-   operands/temporaries, move-path dataflow for borrowck
-   XP3009-XP3021.
+1. **MIR transforms**: optimisation passes over the lowered
+   operands; deepen capsule/loan summary shapes above.
 2. **Driver parity** (partly done): `build` (with `-o`,
    `$CXX`, xprt runtime linking), `--emit=xil`, `--explain`
    (79 codes, byte-identical to stage 0), `--libs`,
