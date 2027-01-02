@@ -515,7 +515,62 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    operand evaluates once, failure returns at once from
    the enclosing pulse or closure rebuilt in its return
    enum with the error payload unchanged, short-circuit
-   preserved). A heap value (aggregate, container or
+   preserved), and vortex/catch/finally with the XIL
+   backend's semantics: the finally block runs on every
+   exit path -- fallthrough, catch, return (value
+   computed first, so mutating the returned variable
+   inside finally does not change a scalar result; a
+   bare heap/str name aliases as stage 0's transpiler
+   return does, so its mutation/reassignment in finally
+   is visible), break, continue and `?` propagation --
+   after the catch block, in the enclosing scope, and
+   `panic` exits 101 without running it or being
+   caught, as do the division/container/empty-closure
+   panics; `?` is never intercepted by catch. The
+   mechanism is a handler stack plus compile-time
+   finally inlining: entering a vortex pushes a frame
+   (LLVM: a setjmp frame in an entry-block alloca;
+   Lysogen: an own frame saving rbx/rbp/r12-r15/rsp/
+   resume address in the function's slots, no libc
+   setjmp), a throw pops the innermost frame, records
+   the message and resumes at its landing -- the catch
+   block (catch variable a str holding the message,
+   visible only there), or a cleanup landing that runs
+   finally and rethrows; a catch body is itself guarded
+   by a cleanup frame when a finally clause follows.
+   Normal exits pop the frames they cross and inline
+   the finally blocks they cross, innermost first,
+   before branching, so a throw inside finally reaches
+   the outer handler. No operation in either backend's
+   subset throws yet -- panic paths exit, `?` returns,
+   and extern (the next chunk) is the first possible
+   throwing source -- so catch has no source to catch
+   today; the handler mechanism is complete and was
+   proven by throwing through the generated runtime
+   helpers directly on both backends, not stubbed.
+   Realm pulse calls (Geo::area(...), nested realms,
+   through `use`) also emit on both backends, and the
+   driver's name collection no longer leaks block
+   locals into module scope, so a try-local used in
+   finally is XP2001 as stage 0. Gate: the golden
+   vortex_finally program plus catch/finally, bare
+   vortex, loop break/continue (while/for-range/for-in,
+   nested loops, crossing two vortexes), nested vortex,
+   closure (in try, in finally, fall-off panic),
+   structured finally (loops, for, probe, nested
+   vortex, stdlib calls), probe-arm, top-level,
+   generic, impl-method (mutating self in finally),
+   realm, container, `?`-in-try/catch, panic/division/
+   container-panic skipping finally and catch (exit
+   101), dead code, recursion, shadow scope and
+   return-value-mutation (scalar/Vec/forge/str/float/
+   bool/char) programs byte-identical stdout/stderr/
+   exit against stage 0 on both backends, examples
+   01-04 re-gated, 05-10 failing loudly by name, and
+   XP2079 (return/break/continue/`?`), XP1000 and
+   XP2001 diagnostics matching stage 0 code for code
+   (a catch after finally is one XP1000 here where
+   stage 0 cascades, as in the XIL backend). A heap value (aggregate, container or
    closure box) is a ptr (leaked, like these backends'
    strings; no owner tracking in this subset) and every
    value store copies it through a per-type copy helper
@@ -531,7 +586,7 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    once. Both backends emit only main-reachable pulses,
    validate a declaration lazily at first reachable use,
    and fail loudly by name on everything else
-   (vortex/catch/finally, extern pulses and heap values,
+   (extern pulses and heap values,
    closure comparison, indexing or for-in over a
    Map/Set, float/container/closure Map keys and Set
    elements, tuple/positional spawn, enum discriminants,
@@ -568,7 +623,7 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    `?` in a spawn field propagates (stage 0's C++
    emission breaks there). Still to port: the XIL
    backend's wider coverage in both backends
-   (vortex/catch/finally, extern), the Lysogen XCU
+   (extern), the Lysogen XCU
    format and own linker (`--emit=xcu` fails loudly),
    AArch64, and `--target=`.
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
