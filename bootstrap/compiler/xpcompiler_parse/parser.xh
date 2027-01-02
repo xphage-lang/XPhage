@@ -35,10 +35,19 @@ pulse p_eat(p: mut_ref Parser, toks: ref Vec<Token>, text: str) -> bool {
     return false
 }
 
+// Stage 0's parser diagnostic: one plain XP1000 line at the
+// peeked token, whose column a punctuation token records
+// after itself (col_delta carries the token length there).
+pulse p_error(diags: mut_ref Vec<Diag>, message: str, tok: Token) -> int {
+    shadow delta: int = 0
+    if tok.kind == TK_PUNCT { delta = tok.text.len() }
+    return diag_push(diags, spawn Diag { code: "XP1000" message: message lo: tok.lo hi: tok.hi style: "plain" col_delta: delta })
+}
+
 pulse p_expect(p: mut_ref Parser, toks: ref Vec<Token>, diags: mut_ref Vec<Diag>, text: str) -> bool {
     if p_eat(p, toks, text) { return true }
     atom tok = p_peek(p, toks)
-    diag_emit(diags, "XP1002", f"expected `{text}`, found `{tok.text}`", tok.lo, tok.hi)
+    p_error(diags, f"Expected '{text}' (got '{tok.text}')", tok)
     return false
 }
 
@@ -417,10 +426,10 @@ pulse p_parse_primary(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
         ast_set_a(nodes, node, first)
         return node
     }
-    if tok.kind == TK_IDENT || tok.kind == TK_KEYWORD {
+    if tok.kind == TK_IDENT || tok.text == "cast" {
         return ast_new(nodes, ND_IDENT, tok.text, tok.lo, tok.hi)
     }
-    diag_emit(diags, "XP1003", f"expected expression, found `{tok.text}`", tok.lo, tok.hi)
+    p_error(diags, f"Unexpected token: '{tok.text}'", tok)
     return ast_new(nodes, ND_IDENT, "", tok.lo, tok.hi)
 }
 
@@ -520,7 +529,7 @@ pulse p_parse_vortex(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec
         ast_set_a(nodes, node, p_parse_block(p, toks, nodes, diags))
     } else {
         atom tok = p_peek(p, toks)
-        diag_emit(diags, "XP1002", "expected `{`, found `" + tok.text + "`", tok.lo, tok.hi)
+        p_error(diags, "Expected '{' (got '" + tok.text + "')", tok)
     }
     shadow first: int = -1
     shadow last: int = -1
@@ -554,7 +563,7 @@ pulse p_parse_vortex(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec
         last = fin
         if p_peek(p, toks).kind == TK_IDENT && p_at(p, toks, "catch") {
             atom ctok = p_peek(p, toks)
-            diag_emit(diags, "XP1000", "`catch` must come before `finally` in a vortex statement", ctok.lo, ctok.hi)
+            p_error(diags, "`catch` must come before `finally` in a vortex statement", ctok)
             // Consume the misplaced clause so parsing resyncs
             // at the next statement instead of cascading.
             p_bump(p, toks)
@@ -731,7 +740,7 @@ pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
     }
     if tok.text == "finally" {
         p_bump(p, toks)
-        diag_emit(diags, "XP1000", "`finally` without a preceding `vortex` block", tok.lo, tok.hi)
+        p_error(diags, "`finally` without a preceding `vortex` block", tok)
         if p_at(p, toks, "{") { p_parse_block(p, toks, nodes, diags) }
         return ast_new(nodes, ND_EXPR_STMT, "", tok.lo, tok.hi)
     }
@@ -777,7 +786,7 @@ pulse p_parse_stmt(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<N
 pulse p_parse_diverge(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<Node>, diags: mut_ref Vec<Diag>) -> int {
     atom kw = p_peek(p, toks)
     if kw.text != "diverge" {
-        diag_emit(diags, "XP1006", f"expected `diverge`, found `{kw.text}`", kw.lo, kw.hi)
+        p_error(diags, f"expected `diverge` to start a probe arm (got '{kw.text}')", kw)
         p_bump(p, toks)
         return -1
     }
@@ -788,7 +797,14 @@ pulse p_parse_diverge(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Ve
     while true {
         atom tok = p_peek(p, toks)
         if tok.kind == TK_EOF { break }
-        if depth == 0 && (tok.text == "->" || tok.text == "=>") { break }
+        if depth == 0 && tok.text == "=>" {
+            // `diverge Pattern => ...`: hard error, never a
+            // silent no-op arm (stage 0); the arm body still
+            // parses so this stays one diagnostic.
+            p_error(diags, "probe arms use `->`, not `=>` (write `diverge Pattern -> ...`)", tok)
+            break
+        }
+        if depth == 0 && tok.text == "->" { break }
         if tok.text == "(" { depth += 1 }
         if tok.text == ")" { depth -= 1 }
         if depth >= 1 && tok.kind == TK_IDENT {
@@ -1139,7 +1155,7 @@ pulse p_parse_realm(p: mut_ref Parser, toks: ref Vec<Token>, nodes: mut_ref Vec<
     }
     atom node: int = ast_new(nodes, ND_REALM, path, kw.lo, first_name.hi)
     if !p_at(p, toks, "{") {
-        diag_emit(diags, "XP1000", "file-scope realm declaration (`realm " + first_name.text + "::...` without a block) must be the first declaration in the file; use `realm Name { ... }` for a block realm here", kw.lo, kw.hi)
+        p_error(diags, "file-scope realm declaration (`realm " + first_name.text + "::...` without a block) must be the first declaration in the file; use `realm Name { ... }` for a block realm here", kw)
         p_eat(p, toks, ";")
         return node
     }
