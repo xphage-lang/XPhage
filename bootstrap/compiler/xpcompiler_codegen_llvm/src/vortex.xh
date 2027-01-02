@@ -1,0 +1,315 @@
+// xpcompiler_codegen_llvm/vortex -- vortex/catch/finally
+// for the LLVM backend, with stage 0's semantics exact
+// (the XIL backend's vortex.xh is the reference): the
+// finally block runs on every exit path -- fallthrough,
+// catch, return (value computed first, so mutating the
+// returned variable inside finally does not change it),
+// break, continue and `?` propagation -- after the catch
+// block, in the enclosing scope (try/catch locals are not
+// visible in it, XP2001 in the front end), and `panic`
+// exits the process without running it. A transfer
+// escaping finally is XP2079 in the front end; this
+// emitter also fails loudly on one rather than emitting
+// a silently wrong exit.
+//
+// Mechanism: a handler stack of setjmp frames plus
+// compile-time finally inlining. Entering a vortex with
+// a catch or finally clause pushes a frame (alloca'd in
+// the entry block, so a loop re-entering the vortex
+// reuses it and recursion gets one per call) and setjmps;
+// a throw pops the innermost frame, records the message
+// and longjmps to its landing block -- the catch block,
+// or, for a finally-only vortex, a cleanup landing that
+// runs the finally block and rethrows to the next frame.
+// Normal exits never longjmp: return/break/continue/`?`
+// and fallthrough pop the frames they cross and inline
+// the finally blocks they cross, innermost first, before
+// branching -- so a throw inside a finally block reaches
+// the outer handler, exactly as stage 0's RAII guard
+// unwinds. Catch therefore catches what the runtime
+// throws through xp_llvm_throw; today no operation in
+// this backend's subset throws (panic and the container/
+// division/empty-closure failures exit 101, `?` returns),
+// so a catch block is reached only once a throwing
+// source lands (extern is the next chunk) -- the handler
+// mechanism itself is complete, not a stub.
+
+// The finally block of a vortex node, or -1.
+pulse llvm_vortex_finally(nodes: ref Vec<Node>, idx: int) -> int {
+    shadow part: int = nodes.get(idx).b
+    while part >= 0 {
+        if nodes.get(part).kind == ND_FINALLY {
+            return nodes.get(part).a
+        }
+        part = nodes.get(part).c
+    }
+    return -1
+}
+
+// The catch block of a vortex node, or -1.
+pulse llvm_vortex_catch(nodes: ref Vec<Node>, idx: int) -> int {
+    shadow part: int = nodes.get(idx).b
+    while part >= 0 {
+        if nodes.get(part).kind != ND_FINALLY {
+            return part
+        }
+        part = nodes.get(part).c
+    }
+    return -1
+}
+
+// Handler-stack runtime, defined in IR: the frame chain
+// head and the in-flight exception message, push/pop,
+// and throw (pop the innermost frame, record the
+// message, longjmp to its landing; no frame is an
+// uncaught exception, reported and aborted as stage 0's
+// std::terminate does). A frame is 528 bytes: a 512-byte
+// jmp_buf (glibc x86_64 needs 200, aarch64 168) plus the
+// previous-frame pointer at offset 512.
+pulse llvm_vortex_preamble() -> str {
+    shadow out: str = ""
+    out = out + "@xp_llvm_handler_top = private global ptr null\n"
+    out = out + "@xp_llvm_ex_msg = private global ptr @xp_llvm_empty\n"
+    out = out + "@xp_llvm_uncaught_prefix = private unnamed_addr constant [21 x i8] c\"uncaught exception: \\00\"\n\n"
+    out = out + "declare i32 @setjmp(ptr) returns_twice\n"
+    out = out + "declare void @longjmp(ptr, i32) noreturn\n"
+    out = out + "declare void @abort() noreturn\n\n"
+    out = out + "define private void @xp_llvm_handler_push(ptr %frame) {\n"
+    out = out + "entry:\n"
+    out = out + "  %prev_slot = getelementptr i8, ptr %frame, i64 512\n"
+    out = out + "  %old = load ptr, ptr @xp_llvm_handler_top\n"
+    out = out + "  store ptr %old, ptr %prev_slot\n"
+    out = out + "  store ptr %frame, ptr @xp_llvm_handler_top\n"
+    out = out + "  ret void\n"
+    out = out + "}\n\n"
+    out = out + "define private void @xp_llvm_handler_pop(ptr %frame) {\n"
+    out = out + "entry:\n"
+    out = out + "  %prev_slot = getelementptr i8, ptr %frame, i64 512\n"
+    out = out + "  %prev = load ptr, ptr %prev_slot\n"
+    out = out + "  store ptr %prev, ptr @xp_llvm_handler_top\n"
+    out = out + "  ret void\n"
+    out = out + "}\n\n"
+    out = out + "define private void @xp_llvm_throw(ptr %msg) noreturn {\n"
+    out = out + "entry:\n"
+    out = out + "  %frame = load ptr, ptr @xp_llvm_handler_top\n"
+    out = out + "  %none = icmp eq ptr %frame, null\n"
+    out = out + "  br i1 %none, label %uncaught, label %deliver\n"
+    out = out + "deliver:\n"
+    out = out + "  store ptr %msg, ptr @xp_llvm_ex_msg\n"
+    out = out + "  %prev_slot = getelementptr i8, ptr %frame, i64 512\n"
+    out = out + "  %prev = load ptr, ptr %prev_slot\n"
+    out = out + "  store ptr %prev, ptr @xp_llvm_handler_top\n"
+    out = out + "  call void @longjmp(ptr %frame, i32 1)\n"
+    out = out + "  unreachable\n"
+    out = out + "uncaught:\n"
+    out = out + "  %len = call i64 @strlen(ptr %msg)\n"
+    out = out + "  call i64 @write(i32 2, ptr @xp_llvm_uncaught_prefix, i64 20)\n"
+    out = out + "  call i64 @write(i32 2, ptr %msg, i64 %len)\n"
+    out = out + "  call i64 @write(i32 2, ptr @xp_llvm_newline, i64 1)\n"
+    out = out + "  call void @abort()\n"
+    out = out + "  unreachable\n"
+    out = out + "}\n\n"
+    return out
+}
+
+pulse llvm_handler_push(ctx: mut_ref LlvmCtx, frame: str) -> int {
+    llvm_insn(ctx, f"call void @xp_llvm_handler_push(ptr {frame})")
+    return 0
+}
+
+pulse llvm_handler_pop(ctx: mut_ref LlvmCtx, frame: str) -> int {
+    llvm_insn(ctx, f"call void @xp_llvm_handler_pop(ptr {frame})")
+    return 0
+}
+
+// Emit the finally block of the vortex entry at stack
+// index `entry`, in the enclosing scope: names resolve
+// as they did where the vortex statement stands, never
+// to a try/catch-local shadow, and the loop/vortex
+// stacks restart empty inside it (a loop or closure in
+// finally is a transfer boundary; escaping transfers
+// are XP2079 and fail loudly here). The caller owns
+// popping the runtime frame and the stack entry.
+pulse llvm_emit_finally(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, entry: int) -> int {
+    atom finally_block: int = ctx.vor_finally.get(entry)
+    if finally_block < 0 { return 0 }
+    atom scope_mark: int = ctx.vor_scope.get(entry)
+    // Save the scope tail above the vortex entry scope,
+    // the loop stacks and the vortex stack; restore all
+    // three afterwards so the exit point's own context
+    // continues unchanged.
+    shadow tail_names: Vec<str> = spawn Vec<str> {}
+    shadow tail_tys: Vec<str> = spawn Vec<str> {}
+    shadow tail_slots: Vec<str> = spawn Vec<str> {}
+    shadow tail_refs: Vec<int> = spawn Vec<int> {}
+    shadow i: int = scope_mark
+    while i < ctx.scope_names.len() {
+        tail_names.push(ctx.scope_names.get(i))
+        tail_tys.push(ctx.scope_tys.get(i))
+        tail_slots.push(ctx.scope_slots.get(i))
+        tail_refs.push(ctx.scope_refs.get(i))
+        i += 1
+    }
+    shadow saved_break: Vec<str> = ctx.loop_break
+    shadow saved_cont: Vec<str> = ctx.loop_cont
+    shadow saved_finally: Vec<int> = ctx.vor_finally
+    shadow saved_scope: Vec<int> = ctx.vor_scope
+    shadow saved_loop: Vec<int> = ctx.vor_loop
+    shadow saved_frame: Vec<str> = ctx.vor_frame
+    llvm_scope_truncate(ctx, scope_mark)
+    ctx.loop_break.clear()
+    ctx.loop_cont.clear()
+    ctx.vor_finally.clear()
+    ctx.vor_scope.clear()
+    ctx.vor_loop.clear()
+    ctx.vor_frame.clear()
+    ctx.in_finally += 1
+    llvm_block(ctx, nodes, finally_block)
+    ctx.in_finally -= 1
+    ctx.loop_break = saved_break
+    ctx.loop_cont = saved_cont
+    ctx.vor_finally = saved_finally
+    ctx.vor_scope = saved_scope
+    ctx.vor_loop = saved_loop
+    ctx.vor_frame = saved_frame
+    llvm_scope_truncate(ctx, scope_mark)
+    i = 0
+    while i < tail_names.len() {
+        ctx.scope_names.push(tail_names.get(i))
+        ctx.scope_tys.push(tail_tys.get(i))
+        ctx.scope_slots.push(tail_slots.get(i))
+        ctx.scope_refs.push(tail_refs.get(i))
+        i += 1
+    }
+    return 0
+}
+
+// Pop and inline the finally blocks an exit crosses,
+// innermost first. `all` (return, `?`) crosses every
+// enclosing vortex; otherwise (break/continue) only the
+// vortexes entered inside the innermost loop, which are
+// the stack suffix at the current loop depth.
+pulse llvm_exit_finallys(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, all: int) -> int {
+    // Emission only: the compile-time stack stays whole,
+    // because statements after the transfer (the merge
+    // after an if, dead code) are still inside the
+    // vortex. The runtime pops are in the emitted code,
+    // on this exit path only.
+    shadow entry: int = ctx.vor_finally.len() - 1
+    while entry >= 0 {
+        if all == 0 && ctx.vor_loop.get(entry) != ctx.loop_break.len() {
+            return 0
+        }
+        llvm_handler_pop(ctx, ctx.vor_frame.get(entry))
+        llvm_emit_finally(ctx, nodes, entry)
+        if ctx.error != "" { return 0 }
+        entry -= 1
+    }
+    return 0
+}
+
+// One vortex statement. A bare vortex is just its block.
+// Otherwise: push the handler frame and setjmp, the
+// landing block (catch, with a cleanup frame guarding
+// the catch body when a finally clause follows; or the
+// cleanup landing alone), the try block, and the join.
+// Fallthrough and catch completion pop the frame, run
+// finally and join; transfers out of try/catch are
+// handled at the transfer site by llvm_exit_finallys.
+pulse llvm_vortex_stmt(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom catch_block: int = llvm_vortex_catch(nodes, idx)
+    atom finally_block: int = llvm_vortex_finally(nodes, idx)
+    if catch_block < 0 && finally_block < 0 {
+        return llvm_block(ctx, nodes, node.a)
+    }
+    atom frame: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {frame} = alloca [528 x i8], align 16\n"
+    atom entry: int = ctx.vor_finally.len()
+    ctx.vor_finally.push(finally_block)
+    ctx.vor_scope.push(ctx.scope_names.len())
+    ctx.vor_loop.push(ctx.loop_break.len())
+    ctx.vor_frame.push(frame)
+    atom landing_label: str = llvm_new_label(ctx)
+    atom try_label: str = llvm_new_label(ctx)
+    atom join_label: str = llvm_new_label(ctx)
+    llvm_handler_push(ctx, frame)
+    atom sj: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{sj} = call i32 @setjmp(ptr {frame})")
+    atom threw: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{threw} = icmp ne i32 {sj}, 0")
+    llvm_branch(ctx, f"br i1 {threw}, label %{landing_label}, label %{try_label}")
+    // Landing: the throw already popped this frame.
+    llvm_emit_label(ctx, landing_label)
+    if catch_block >= 0 {
+        atom scope_mark: int = ctx.scope_names.len()
+        if node.text != "" {
+            atom slot: str = f"%v{ctx.slot}"
+            ctx.slot += 1
+            ctx.entry = f"{ctx.entry}  {slot} = alloca ptr\n"
+            ctx.scope_names.push(node.text)
+            ctx.scope_tys.push("str")
+            ctx.scope_slots.push(slot)
+            ctx.scope_refs.push(0)
+            atom msg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{msg} = load ptr, ptr @xp_llvm_ex_msg")
+            llvm_insn(ctx, f"store ptr {msg}, ptr {slot}")
+        }
+        if finally_block >= 0 {
+            // Guard the catch body with a cleanup frame:
+            // a throw inside catch runs finally, then
+            // rethrows; completion pops it below.
+            atom cleanup_label: str = llvm_new_label(ctx)
+            atom catch_label: str = llvm_new_label(ctx)
+            llvm_handler_push(ctx, frame)
+            atom sj2: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{sj2} = call i32 @setjmp(ptr {frame})")
+            atom threw2: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{threw2} = icmp ne i32 {sj2}, 0")
+            llvm_branch(ctx, f"br i1 {threw2}, label %{cleanup_label}, label %{catch_label}")
+            llvm_emit_label(ctx, cleanup_label)
+            llvm_emit_finally(ctx, nodes, entry)
+            if ctx.error != "" { return 0 }
+            atom msg2: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{msg2} = load ptr, ptr @xp_llvm_ex_msg")
+            llvm_insn(ctx, f"call void @xp_llvm_throw(ptr {msg2})")
+            llvm_branch(ctx, "unreachable")
+            llvm_emit_label(ctx, catch_label)
+        }
+        llvm_block(ctx, nodes, catch_block)
+        if ctx.error != "" { return 0 }
+        llvm_scope_truncate(ctx, scope_mark)
+        if finally_block >= 0 {
+            llvm_handler_pop(ctx, frame)
+            llvm_emit_finally(ctx, nodes, entry)
+            if ctx.error != "" { return 0 }
+        }
+        llvm_branch(ctx, f"br label %{join_label}")
+    } else {
+        // Finally-only cleanup landing: run finally,
+        // then rethrow to the next handler.
+        llvm_emit_finally(ctx, nodes, entry)
+        if ctx.error != "" { return 0 }
+        atom msg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{msg} = load ptr, ptr @xp_llvm_ex_msg")
+        llvm_insn(ctx, f"call void @xp_llvm_throw(ptr {msg})")
+        llvm_branch(ctx, "unreachable")
+    }
+    // Try body, then fallthrough: pop, finally, join.
+    llvm_emit_label(ctx, try_label)
+    llvm_block(ctx, nodes, node.a)
+    if ctx.error != "" { return 0 }
+    llvm_handler_pop(ctx, frame)
+    if finally_block >= 0 {
+        llvm_emit_finally(ctx, nodes, entry)
+        if ctx.error != "" { return 0 }
+    }
+    llvm_branch(ctx, f"br label %{join_label}")
+    llvm_emit_label(ctx, join_label)
+    ctx.vor_finally.pop()
+    ctx.vor_scope.pop()
+    ctx.vor_loop.pop()
+    ctx.vor_frame.pop()
+    return 0
+}
