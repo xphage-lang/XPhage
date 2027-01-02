@@ -105,6 +105,10 @@ pulse llvm_try_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> Llv
         llvm_fail(ctx, "try operator (?) in f-string interpolation")
         return llvm_val("int", "0")
     }
+    if ctx.in_finally > 0 {
+        llvm_fail(ctx, "try operator (?) escaping a finally block (XP2079)")
+        return llvm_val("int", "0")
+    }
     atom operand_ty: str = llvm_expr_type(ctx, nodes, node.a)
     atom ret_ty: str = ctx.ret_ty
     atom op_kind: int = llvm_try_kind(ctx, operand_ty)
@@ -165,6 +169,10 @@ pulse llvm_try_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> Llv
         llvm_store_payload(ctx, nodes, llvm_bare_type(ret_ty), base, 0, err_ty, payload)
         if ctx.error != "" { return operand }
     }
+    // Propagation is a return: finally blocks it crosses
+    // run first, the failure value already rebuilt.
+    llvm_exit_finallys(ctx, nodes, 1)
+    if ctx.error != "" { return operand }
     llvm_branch(ctx, f"ret ptr {base}")
     llvm_emit_label(ctx, ok_label)
     return llvm_load_payload(ctx, llvm_bare_type(operand_ty), operand.reg, 0, ok_ty)
