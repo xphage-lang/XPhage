@@ -1,0 +1,754 @@
+// xpcompiler_tools/reports_capsule -- automatic capsule
+// placement lines for the allocation report, mirroring
+// stage 0 interface_pgo.cpp ac_loop_qualifies/ac_walk over
+// the merged program (own items only: stdlib loops are not
+// the user's placements, and their spans are not in the
+// program source). The placement transformation itself is
+// a code-generation concern; this file only reports where
+// stage 0 places a capsule.
+
+forge RepAutoCtx {
+    pulse_name: str = ""
+    placements: Vec<str> = spawn Vec<str> {}
+    pulse_agg: Vec<str> = spawn Vec<str> {}
+    type_names: Vec<str> = spawn Vec<str> {}
+    type_vals: Vec<str> = spawn Vec<str> {}
+}
+
+pulse rep_ac_type_get(names: ref Vec<str>, vals: ref Vec<str>, name: str) -> str {
+    shadow i: int = names.len() - 1
+    while i >= 0 {
+        if names.get(i) == name { return vals.get(i) }
+        i -= 1
+    }
+    return ""
+}
+
+pulse rep_ac_type_set(names: mut_ref Vec<str>, vals: mut_ref Vec<str>, name: str, ty: str) -> int {
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == name {
+            vals.set(i, ty)
+            return i
+        }
+        i += 1
+    }
+    names.push(name)
+    vals.push(ty)
+    return names.len() - 1
+}
+
+pulse rep_ac_add(list: mut_ref Vec<str>, name: str) -> int {
+    if name != "" && !bce_contains(list, name) { list.push(name) }
+    return list.len()
+}
+
+pulse rep_ac_region_safe(ctx: ref RepCtx, summary_idx: int) -> bool {
+    if summary_idx < 0 { return false }
+    atom summary = ctx.summaries.get(summary_idx)
+    return summary.known && !summary.calls_unknown && summary.stores_params.len() == 0 && summary.via_keys.len() == 0 && !summary.stores_self && summary.thread_share < 2
+}
+
+pulse rep_ac_unique_bare(ctx: ref RepCtx, bare: str) -> int {
+    shadow found: int = -1
+    shadow i: int = 0
+    while i < ctx.summaries.len() {
+        atom name: str = ctx.summaries.get(i).name
+        atom cc: int = str_find_last(name, "::")
+        if cc >= 0 && name.slice(cc + 2, name.len()) == bare {
+            if found >= 0 && ctx.summaries.get(found).name != name {
+                return -1
+            }
+            found = i
+        }
+        i += 1
+    }
+    return found
+}
+
+pulse rep_ac_lookup(ctx: ref RepCtx, nodes: ref Vec<Node>, callee_idx: int, type_names: ref Vec<str>, type_vals: ref Vec<str>) -> int {
+    if callee_idx < 0 { return -1 }
+    atom callee = nodes.get(callee_idx)
+    if callee.kind == ND_IDENT {
+        return rep_summary_index(ctx, callee.text)
+    }
+    if callee.kind == ND_FIELD && callee.assoc == 1 {
+        atom recv = nodes.get(callee.a)
+        if recv.kind == ND_IDENT {
+            shadow found: int = rep_summary_index(ctx, f"{recv.text}::{callee.text}")
+            if found >= 0 { return found }
+        }
+        return rep_ac_unique_bare(ctx, callee.text)
+    }
+    if callee.kind == ND_FIELD {
+        shadow root: str = rep_root_name(nodes, callee.a)
+        shadow ty: str = rep_ac_type_get(type_names, type_vals, root)
+        if ty != "" {
+            atom bare: str = rep_strip_qualifiers(ty)
+            shadow args: Vec<str> = spawn Vec<str> {}
+            atom head: str = xpir_type_args(bare, args)
+            shadow found: int = rep_summary_index(ctx, f"{head}::{callee.text}")
+            if found >= 0 { return found }
+            atom cc: int = str_find_last(head, "::")
+            if cc >= 0 {
+                found = rep_summary_index(ctx, f"{head.slice(cc + 2, head.len())}::{callee.text}")
+                if found >= 0 { return found }
+            }
+        }
+        return rep_ac_unique_bare(ctx, callee.text)
+    }
+    return -1
+}
+
+pulse rep_ac_contains_spawn(nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 { return false }
+    atom node = nodes.get(idx)
+    if node.kind == ND_SPAWN { return true }
+    if node.kind == ND_CLOSURE {
+        return rep_ac_contains_spawn(nodes, node.b)
+    }
+    if node.kind == ND_CALL {
+        if rep_ac_contains_spawn(nodes, node.a) { return true }
+        shadow arg: int = node.b
+        while arg >= 0 {
+            if rep_ac_contains_spawn(nodes, arg) { return true }
+            arg = nodes.get(arg).c
+        }
+        return false
+    }
+    if node.kind == ND_SPAWN {
+        return true
+    }
+    if rep_ac_contains_spawn(nodes, node.a) { return true }
+    return rep_ac_contains_spawn(nodes, node.b)
+}
+
+pulse rep_ac_first_spawn_ty(nodes: ref Vec<Node>, idx: int, out: mut_ref Vec<str>) -> int {
+    if idx < 0 || out.len() > 0 { return out.len() }
+    atom node = nodes.get(idx)
+    if node.kind == ND_SPAWN {
+        out.push(node.text)
+        return out.len()
+    }
+    if node.kind == ND_CALL {
+        rep_ac_first_spawn_ty(nodes, node.a, out)
+        shadow arg: int = node.b
+        while arg >= 0 && out.len() == 0 {
+            rep_ac_first_spawn_ty(nodes, arg, out)
+            arg = nodes.get(arg).c
+        }
+        return out.len()
+    }
+    rep_ac_first_spawn_ty(nodes, node.a, out)
+    rep_ac_first_spawn_ty(nodes, node.b, out)
+    return out.len()
+}
+
+pulse rep_ac_is_builtin_method(name: str) -> bool {
+    return name == "push" || name == "pop" || name == "set" || name == "clear" || name == "remove" || name == "remove_at" || name == "reserve" || name == "add" || name == "insert" || name == "sort" || name == "reverse" || name == "len" || name == "size" || name == "is_empty" || name == "has" || name == "contains" || name == "contains_key" || name == "get" || name == "at" || name == "get_or" || name == "keys" || name == "values" || name == "to_vec" || name == "upper" || name == "lower" || name == "trim" || name == "split" || name == "starts_with" || name == "ends_with" || name == "replace" || name == "clone" || name == "first" || name == "last"
+}
+
+pulse rep_ac_is_readonly_method(name: str) -> bool {
+    return name == "len" || name == "size" || name == "is_empty" || name == "has" || name == "contains" || name == "contains_key" || name == "get" || name == "at" || name == "get_or" || name == "keys" || name == "values" || name == "to_vec" || name == "upper" || name == "lower" || name == "trim" || name == "split" || name == "starts_with" || name == "ends_with" || name == "replace" || name == "clone" || name == "first" || name == "last"
+}
+
+pulse rep_ac_escapes(ctx: ref RepCtx, nodes: ref Vec<Node>, idx: int, agg_inside: ref Vec<str>, agg_all: ref Vec<str>, type_names: ref Vec<str>, type_vals: ref Vec<str>, scalar_ctx: bool) -> bool {
+    if idx < 0 { return false }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BINARY {
+        if rep_ac_escapes(ctx, nodes, node.a, agg_inside, agg_all, type_names, type_vals, true) { return true }
+        return rep_ac_escapes(ctx, nodes, node.b, agg_inside, agg_all, type_names, type_vals, true)
+    }
+    if scalar_ctx && node.kind == ND_INDEX {
+        return rep_ac_escapes(ctx, nodes, node.b, agg_inside, agg_all, type_names, type_vals, false)
+    }
+    if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_FIELD {
+        atom method: str = nodes.get(node.a).text
+        atom scalar_method: bool = method == "len" || method == "size" || method == "is_empty" || method == "has" || method == "contains" || method == "contains_key"
+        if scalar_method || (scalar_ctx && (method == "get" || method == "at")) {
+            shadow arg: int = node.b
+            while arg >= 0 {
+                if rep_ac_escapes(ctx, nodes, arg, agg_inside, agg_all, type_names, type_vals, false) {
+                    return true
+                }
+                arg = nodes.get(arg).c
+            }
+            return false
+        }
+    }
+    if node.kind == ND_IDENT {
+        return bce_contains(agg_inside, node.text) || bce_contains(agg_all, node.text)
+    }
+    if node.kind == ND_SPAWN {
+        return true
+    }
+    if node.kind == ND_INDEX || node.kind == ND_FIELD {
+        shadow root: str = rep_root_name(nodes, idx)
+        if bce_contains(agg_inside, root) || bce_contains(agg_all, root) {
+            return true
+        }
+    }
+    if node.kind == ND_CALL {
+        shadow found: int = rep_ac_lookup(ctx, nodes, node.a, type_names, type_vals)
+        if rep_ac_region_safe(ctx, found) && rep_is_scalar(ctx.summaries.get(found).ret_ty) {
+            return false
+        }
+        return true
+    }
+    if node.kind == ND_CLOSURE {
+        return rep_ac_escapes(ctx, nodes, node.b, agg_inside, agg_all, type_names, type_vals, false)
+    }
+    if node.kind == ND_BLOCK {
+        shadow stmt: int = node.a
+        while stmt >= 0 {
+            if rep_ac_escapes(ctx, nodes, stmt, agg_inside, agg_all, type_names, type_vals, false) {
+                return true
+            }
+            stmt = nodes.get(stmt).c
+        }
+        return false
+    }
+    if rep_ac_escapes(ctx, nodes, node.a, agg_inside, agg_all, type_names, type_vals, false) {
+        return true
+    }
+    return rep_ac_escapes(ctx, nodes, node.b, agg_inside, agg_all, type_names, type_vals, false)
+}
+
+forge RepAutoLoop {
+    declared: Vec<str> = spawn Vec<str> {}
+    agg_inside: Vec<str> = spawn Vec<str> {}
+    bindings: Vec<str> = spawn Vec<str> {}
+    type_names: Vec<str> = spawn Vec<str> {}
+    type_vals: Vec<str> = spawn Vec<str> {}
+    profitable: bool = false
+    ok: bool = true
+}
+
+pulse rep_ac_collect(ctx: ref RepCtx, nodes: ref Vec<Node>, idx: int, nested_loops: int, pulse_agg: ref Vec<str>, loop: mut_ref RepAutoLoop) -> int {
+    if idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE || node.kind == ND_CLOSURE {
+        return 0
+    }
+    if (node.kind == ND_ATOM || node.kind == ND_SHADOW) && node.text != "" {
+        rep_ac_add(loop.declared, node.text)
+        if node.aux != "" {
+            rep_ac_type_set(loop.type_names, loop.type_vals, node.text, node.aux)
+        }
+        atom spawn_found: bool = node.a >= 0 && rep_ac_contains_spawn(nodes, node.a)
+        if spawn_found && rep_ac_type_get(loop.type_names, loop.type_vals, node.text) == "" {
+            shadow found_ty: Vec<str> = spawn Vec<str> {}
+            rep_ac_first_spawn_ty(nodes, node.a, found_ty)
+            if found_ty.len() > 0 {
+                rep_ac_type_set(loop.type_names, loop.type_vals, node.text, found_ty.get(0))
+            }
+        }
+        shadow call_agg: bool = false
+        if node.a >= 0 && nodes.get(node.a).kind == ND_CALL {
+            shadow found: int = rep_ac_lookup(ctx, nodes, nodes.get(node.a).a, loop.type_names, loop.type_vals)
+            if rep_ac_region_safe(ctx, found) && !rep_is_scalar(ctx.summaries.get(found).ret_ty) {
+                call_agg = true
+                if rep_ac_type_get(loop.type_names, loop.type_vals, node.text) == "" {
+                    rep_ac_type_set(loop.type_names, loop.type_vals, node.text, ctx.summaries.get(found).ret_ty)
+                }
+            }
+        }
+        atom agg_type: bool = str_starts_with(node.aux, "Vec<") || str_starts_with(node.aux, "Map<") || str_starts_with(node.aux, "Set<")
+        shadow agg_decl: bool = spawn_found || agg_type || call_agg
+        if node.aux != "" && !rep_is_scalar(node.aux) { agg_decl = true }
+        if node.a >= 0 {
+            shadow root: str = rep_root_name(nodes, node.a)
+            if bce_contains(loop.agg_inside, root) || bce_contains(pulse_agg, root) {
+                agg_decl = true
+            }
+        }
+        if agg_decl { rep_ac_add(loop.agg_inside, node.text) }
+        if spawn_found || agg_type || call_agg {
+            rep_ac_add(loop.agg_inside, node.text)
+            loop.bindings.push(node.text)
+            shadow ty: str = rep_ac_type_get(loop.type_names, loop.type_vals, node.text)
+            if ty == "" && spawn_found {
+                shadow found_ty: Vec<str> = spawn Vec<str> {}
+                rep_ac_first_spawn_ty(nodes, node.a, found_ty)
+                if found_ty.len() > 0 { ty = found_ty.get(0) }
+            }
+            shadow scalar_vec: bool = false
+            if str_starts_with(ty, "Vec<") && !str_contains(ty, "str") {
+                atom second_lt: int = str_find(ty.slice(4, ty.len()), "<")
+                scalar_vec = second_lt < 0
+            }
+            if !scalar_vec || nested_loops > 0 {
+                loop.profitable = true
+            }
+        }
+    }
+    if node.kind == ND_FOR && node.text != "" {
+        rep_ac_add(loop.declared, node.text)
+        if node.a >= 0 {
+            shadow root: str = rep_root_name(nodes, node.a)
+            if bce_contains(loop.agg_inside, root) || bce_contains(pulse_agg, root) {
+                rep_ac_add(loop.agg_inside, node.text)
+            }
+        }
+    }
+    if node.kind == ND_PROBE && node.a >= 0 {
+        shadow root: str = rep_root_name(nodes, node.a)
+        atom subject_agg: bool = bce_contains(loop.agg_inside, root) || bce_contains(pulse_agg, root) || nodes.get(node.a).kind == ND_CALL
+        if subject_agg {
+            shadow arm: int = node.b
+            while arm >= 0 {
+                if nodes.get(arm).aux != "" {
+                    shadow names: Vec<str> = str_split(nodes.get(arm).aux, ",")
+                    shadow i: int = 0
+                    while i < names.len() {
+                        atom name: str = str_trim(names.get(i))
+                        if name != "" {
+                            rep_ac_add(loop.declared, name)
+                            rep_ac_add(loop.agg_inside, name)
+                        }
+                        i += 1
+                    }
+                }
+                arm = nodes.get(arm).c
+            }
+        }
+    }
+    shadow inner: int = nested_loops
+    if node.kind == ND_WHILE || node.kind == ND_FOR { inner += 1 }
+    rep_ac_collect_children(ctx, nodes, idx, inner, pulse_agg, loop)
+    return 0
+}
+
+pulse rep_ac_collect_children(ctx: ref RepCtx, nodes: ref Vec<Node>, idx: int, nested_loops: int, pulse_agg: ref Vec<str>, loop: mut_ref RepAutoLoop) -> int {
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK || node.kind == ND_IMPL || node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS {
+        shadow child: int = node.a
+        while child >= 0 {
+            rep_ac_collect(ctx, nodes, child, nested_loops, pulse_agg, loop)
+            child = nodes.get(child).c
+        }
+        return 0
+    }
+    if node.kind == ND_IF {
+        rep_ac_collect(ctx, nodes, node.a, nested_loops, pulse_agg, loop)
+        rep_ac_collect(ctx, nodes, node.b, nested_loops, pulse_agg, loop)
+        if node.aux == "else" && node.b >= 0 && nodes.get(node.b).c >= 0 {
+            rep_ac_collect(ctx, nodes, nodes.get(node.b).c, nested_loops, pulse_agg, loop)
+        }
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        rep_ac_collect(ctx, nodes, node.a, nested_loops, pulse_agg, loop)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            rep_ac_collect(ctx, nodes, nodes.get(arm).a, nested_loops, pulse_agg, loop)
+            arm = nodes.get(arm).c
+        }
+        return 0
+    }
+    if node.kind == ND_VORTEX {
+        rep_ac_collect(ctx, nodes, node.a, nested_loops, pulse_agg, loop)
+        shadow part: int = node.b
+        while part >= 0 {
+            rep_ac_collect(ctx, nodes, part, nested_loops, pulse_agg, loop)
+            part = nodes.get(part).c
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        rep_ac_collect(ctx, nodes, node.a, nested_loops, pulse_agg, loop)
+        shadow arg: int = node.b
+        while arg >= 0 {
+            rep_ac_collect(ctx, nodes, arg, nested_loops, pulse_agg, loop)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 {
+            rep_ac_collect(ctx, nodes, nodes.get(field).a, nested_loops, pulse_agg, loop)
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    rep_ac_collect(ctx, nodes, node.a, nested_loops, pulse_agg, loop)
+    rep_ac_collect(ctx, nodes, node.b, nested_loops, pulse_agg, loop)
+    return 0
+}
+
+pulse rep_ac_scan(ctx: ref RepCtx, nodes: ref Vec<Node>, idx: int, pulse_agg: ref Vec<str>, loop: mut_ref RepAutoLoop) -> int {
+    if idx < 0 || !loop.ok { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_CAPSULE || node.kind == ND_CLOSURE || node.kind == ND_PULSE || node.kind == ND_VORTEX || node.kind == ND_UNSAFE {
+        loop.ok = false
+        return 0
+    }
+    if node.kind == ND_AMBIENT {
+        loop.ok = false
+        return 0
+    }
+    if node.kind == ND_UNARY && (node.text == "?" || node.text == "await" || node.text == "yield") {
+        loop.ok = false
+        return 0
+    }
+    if node.kind == ND_RETURN {
+        if node.a >= 0 && rep_ac_escapes(ctx, nodes, node.a, loop.agg_inside, pulse_agg, loop.type_names, loop.type_vals, false) {
+            loop.ok = false
+        }
+    }
+    if node.kind == ND_ASSIGN {
+        if node.a < 0 || node.b < 0 {
+            loop.ok = false
+            return 0
+        }
+        atom target = nodes.get(node.a)
+        atom compound: bool = node.text != "" && node.text != "="
+        shadow root: str = rep_root_name(nodes, node.a)
+        atom target_inside: bool = bce_contains(loop.declared, root)
+        if target.kind == ND_IDENT {
+            if !target_inside && rep_ac_escapes(ctx, nodes, node.b, loop.agg_inside, pulse_agg, loop.type_names, loop.type_vals, false) {
+                loop.ok = false
+            }
+            if !target_inside && !compound {
+                shadow ty: str = rep_ac_type_get(loop.type_names, loop.type_vals, root)
+                if ty != "" && !rep_is_scalar(ty) {
+                    loop.ok = false
+                }
+            }
+            if !target_inside && compound {
+                atom rhs = nodes.get(node.b)
+                if rep_ac_contains_spawn(nodes, node.b) || rhs.kind == ND_STR {
+                    loop.ok = false
+                }
+            }
+        } else {
+            if !target_inside { loop.ok = false }
+        }
+    }
+    if node.kind == ND_CALL {
+        if node.a < 0 {
+            loop.ok = false
+            return 0
+        }
+        atom callee = nodes.get(node.a)
+        shadow found: int = rep_ac_lookup(ctx, nodes, node.a, loop.type_names, loop.type_vals)
+        if callee.kind == ND_FIELD && callee.assoc == 0 && rep_ac_is_builtin_method(callee.text) && found < 0 {
+            shadow root: str = rep_root_name(nodes, callee.a)
+            if !bce_contains(loop.declared, root) && !rep_ac_is_readonly_method(callee.text) {
+                loop.ok = false
+            }
+        } else {
+            if !rep_ac_region_safe(ctx, found) {
+                loop.ok = false
+                return 0
+            }
+            atom summary = ctx.summaries.get(found)
+            if callee.kind == ND_FIELD && summary.mutates_self {
+                shadow root: str = rep_root_name(nodes, callee.a)
+                if !bce_contains(loop.declared, root) { loop.ok = false }
+            }
+            shadow ii: int = 0
+            while ii < summary.into_keys.len() {
+                atom tj: int = summary.into_targets.get(ii)
+                shadow root: str = ""
+                if tj == -1 && callee.kind == ND_FIELD {
+                    root = rep_root_name(nodes, callee.a)
+                } else { if tj >= 0 {
+                    atom target_arg: int = rep_arg_at(nodes, idx, tj)
+                    if target_arg >= 0 { root = rep_root_name(nodes, target_arg) }
+                } }
+                if !bce_contains(loop.declared, root) { loop.ok = false }
+                ii += 1
+            }
+            shadow arg: int = node.b
+            shadow pi: int = 0
+            while arg >= 0 {
+                if pi < summary.param_tys.len() {
+                    atom pt: str = summary.param_tys.get(pi)
+                    atom own_flag: bool = str_starts_with(pt, "own ")
+                    atom mut: bool = str_starts_with(pt, "mut_ref ") && rep_int_contains(summary.mutates_params, pi)
+                    if (own_flag || mut) && !rep_is_scalar(pt) {
+                        shadow root: str = rep_root_name(nodes, arg)
+                        if !bce_contains(loop.declared, root) { loop.ok = false }
+                    }
+                }
+                arg = nodes.get(arg).c
+                pi += 1
+            }
+        }
+    }
+    rep_ac_scan_children(ctx, nodes, idx, pulse_agg, loop)
+    return 0
+}
+
+pulse rep_ac_scan_children(ctx: ref RepCtx, nodes: ref Vec<Node>, idx: int, pulse_agg: ref Vec<str>, loop: mut_ref RepAutoLoop) -> int {
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK || node.kind == ND_IMPL {
+        shadow child: int = node.a
+        while child >= 0 && loop.ok {
+            rep_ac_scan(ctx, nodes, child, pulse_agg, loop)
+            child = nodes.get(child).c
+        }
+        return 0
+    }
+    if node.kind == ND_IF {
+        rep_ac_scan(ctx, nodes, node.a, pulse_agg, loop)
+        rep_ac_scan(ctx, nodes, node.b, pulse_agg, loop)
+        if node.aux == "else" && node.b >= 0 && nodes.get(node.b).c >= 0 {
+            rep_ac_scan(ctx, nodes, nodes.get(node.b).c, pulse_agg, loop)
+        }
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        rep_ac_scan(ctx, nodes, node.a, pulse_agg, loop)
+        shadow arm: int = node.b
+        while arm >= 0 && loop.ok {
+            rep_ac_scan(ctx, nodes, nodes.get(arm).a, pulse_agg, loop)
+            arm = nodes.get(arm).c
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        rep_ac_scan(ctx, nodes, node.a, pulse_agg, loop)
+        shadow arg: int = node.b
+        while arg >= 0 && loop.ok {
+            rep_ac_scan(ctx, nodes, arg, pulse_agg, loop)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 && loop.ok {
+            rep_ac_scan(ctx, nodes, nodes.get(field).a, pulse_agg, loop)
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    rep_ac_scan(ctx, nodes, node.a, pulse_agg, loop)
+    rep_ac_scan(ctx, nodes, node.b, pulse_agg, loop)
+    return 0
+}
+
+pulse rep_ac_loop_qualifies(ctx: ref RepCtx, nodes: ref Vec<Node>, loop_idx: int, auto_ctx: ref RepAutoCtx, bindings: mut_ref Vec<str>) -> bool {
+    atom node = nodes.get(loop_idx)
+    if node.b < 0 || nodes.get(node.b).kind != ND_BLOCK {
+        return false
+    }
+    atom body = nodes.get(node.b)
+    if body.a >= 0 && nodes.get(body.a).c < 0 && nodes.get(body.a).kind == ND_CAPSULE {
+        return false
+    }
+    shadow loop: RepAutoLoop = spawn RepAutoLoop {}
+    loop.type_names = auto_ctx.type_names
+    loop.type_vals = auto_ctx.type_vals
+    if node.kind == ND_FOR && node.text != "" {
+        rep_ac_add(loop.declared, node.text)
+    }
+    rep_ac_collect(ctx, nodes, node.b, 0, auto_ctx.pulse_agg, loop)
+    if loop.agg_inside.len() == 0 { return false }
+    if !loop.profitable && loop.agg_inside.len() < 2 { return false }
+    rep_ac_scan(ctx, nodes, node.b, auto_ctx.pulse_agg, loop)
+    if !loop.ok { return false }
+    shadow i: int = 0
+    while i < loop.bindings.len() {
+        bindings.push(loop.bindings.get(i))
+        i += 1
+    }
+    return true
+}
+
+pulse rep_ac_collect_pulse_agg(nodes: ref Vec<Node>, idx: int, auto_ctx: mut_ref RepAutoCtx) -> int {
+    if idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    if (node.kind == ND_ATOM || node.kind == ND_SHADOW) && node.text != "" {
+        if node.aux != "" {
+            rep_ac_type_set(auto_ctx.type_names, auto_ctx.type_vals, node.text, node.aux)
+        }
+        if node.a >= 0 && rep_ac_contains_spawn(nodes, node.a) {
+            rep_ac_add(auto_ctx.pulse_agg, node.text)
+            if rep_ac_type_get(auto_ctx.type_names, auto_ctx.type_vals, node.text) == "" && nodes.get(node.a).kind == ND_SPAWN {
+                rep_ac_type_set(auto_ctx.type_names, auto_ctx.type_vals, node.text, nodes.get(node.a).text)
+            }
+        }
+        if node.aux != "" && !rep_is_scalar(node.aux) {
+            rep_ac_add(auto_ctx.pulse_agg, node.text)
+        }
+    }
+    if node.kind == ND_BLOCK || node.kind == ND_IMPL || node.kind == ND_FORGE || node.kind == ND_ENUM || node.kind == ND_NEXUS {
+        shadow child: int = node.a
+        while child >= 0 {
+            rep_ac_collect_pulse_agg(nodes, child, auto_ctx)
+            child = nodes.get(child).c
+        }
+        return 0
+    }
+    if node.kind == ND_IF {
+        rep_ac_collect_pulse_agg(nodes, node.a, auto_ctx)
+        rep_ac_collect_pulse_agg(nodes, node.b, auto_ctx)
+        if node.aux == "else" && node.b >= 0 && nodes.get(node.b).c >= 0 {
+            rep_ac_collect_pulse_agg(nodes, nodes.get(node.b).c, auto_ctx)
+        }
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        rep_ac_collect_pulse_agg(nodes, node.a, auto_ctx)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            rep_ac_collect_pulse_agg(nodes, nodes.get(arm).a, auto_ctx)
+            arm = nodes.get(arm).c
+        }
+        return 0
+    }
+    if node.kind == ND_VORTEX {
+        rep_ac_collect_pulse_agg(nodes, node.a, auto_ctx)
+        shadow part: int = node.b
+        while part >= 0 {
+            rep_ac_collect_pulse_agg(nodes, part, auto_ctx)
+            part = nodes.get(part).c
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        rep_ac_collect_pulse_agg(nodes, node.a, auto_ctx)
+        shadow arg: int = node.b
+        while arg >= 0 {
+            rep_ac_collect_pulse_agg(nodes, arg, auto_ctx)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 {
+            rep_ac_collect_pulse_agg(nodes, nodes.get(field).a, auto_ctx)
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    if node.kind == ND_CLOSURE {
+        rep_ac_collect_pulse_agg(nodes, node.b, auto_ctx)
+        return 0
+    }
+    rep_ac_collect_pulse_agg(nodes, node.a, auto_ctx)
+    rep_ac_collect_pulse_agg(nodes, node.b, auto_ctx)
+    return 0
+}
+
+pulse rep_ac_walk(ctx: ref RepCtx, nodes: ref Vec<Node>, idx: int, source: str, auto_ctx: mut_ref RepAutoCtx) -> int {
+    if idx < 0 { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE {
+        shadow inner: RepAutoCtx = spawn RepAutoCtx {}
+        inner.pulse_name = node.text
+        shadow param: int = node.a
+        while param >= 0 {
+            atom pnode = nodes.get(param)
+            if pnode.text != "" && pnode.aux != "" {
+                rep_ac_type_set(inner.type_names, inner.type_vals, pnode.text, pnode.aux)
+            }
+            param = pnode.c
+        }
+        rep_ac_collect_pulse_agg(nodes, idx, inner)
+        rep_ac_walk(ctx, nodes, node.b, source, inner)
+        shadow i: int = 0
+        while i < inner.placements.len() {
+            auto_ctx.placements.push(inner.placements.get(i))
+            i += 1
+        }
+        return 0
+    }
+    if node.kind == ND_WHILE || node.kind == ND_FOR {
+        shadow bindings: Vec<str> = spawn Vec<str> {}
+        if rep_ac_loop_qualifies(ctx, nodes, idx, auto_ctx, bindings) {
+            shadow pulse_name: str = auto_ctx.pulse_name
+            if pulse_name == "" { pulse_name = "<top-level>" }
+            atom lc = span_line_col(source, node.lo)
+            auto_ctx.placements.push("  auto-capsule: " + pulse_name + " loop at line " + f"{lc.line}" + " (" + str_join(bindings, ", ") + ") -> arena, bulk release per iteration\n")
+            return 0
+        }
+    }
+    if node.kind == ND_BLOCK || node.kind == ND_IMPL {
+        shadow child: int = node.a
+        while child >= 0 {
+            rep_ac_walk(ctx, nodes, child, source, auto_ctx)
+            child = nodes.get(child).c
+        }
+        return 0
+    }
+    if node.kind == ND_IF {
+        rep_ac_walk(ctx, nodes, node.a, source, auto_ctx)
+        rep_ac_walk(ctx, nodes, node.b, source, auto_ctx)
+        if node.aux == "else" && node.b >= 0 && nodes.get(node.b).c >= 0 {
+            rep_ac_walk(ctx, nodes, nodes.get(node.b).c, source, auto_ctx)
+        }
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        rep_ac_walk(ctx, nodes, node.a, source, auto_ctx)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            rep_ac_walk(ctx, nodes, nodes.get(arm).a, source, auto_ctx)
+            arm = nodes.get(arm).c
+        }
+        return 0
+    }
+    if node.kind == ND_VORTEX {
+        rep_ac_walk(ctx, nodes, node.a, source, auto_ctx)
+        shadow part: int = node.b
+        while part >= 0 {
+            rep_ac_walk(ctx, nodes, part, source, auto_ctx)
+            part = nodes.get(part).c
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        rep_ac_walk(ctx, nodes, node.a, source, auto_ctx)
+        shadow arg: int = node.b
+        while arg >= 0 {
+            rep_ac_walk(ctx, nodes, arg, source, auto_ctx)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 {
+            rep_ac_walk(ctx, nodes, nodes.get(field).a, source, auto_ctx)
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    rep_ac_walk(ctx, nodes, node.a, source, auto_ctx)
+    rep_ac_walk(ctx, nodes, node.b, source, auto_ctx)
+    return 0
+}
+
+pulse rep_auto_capsule_report(ctx: ref RepCtx, nodes: ref Vec<Node>, module: int, source: str) -> str {
+    shadow auto_ctx: RepAutoCtx = spawn RepAutoCtx {}
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.value < 2 {
+            if node.kind == ND_IMPL {
+                shadow child: int = node.a
+                while child >= 0 {
+                    rep_ac_walk(ctx, nodes, child, source, auto_ctx)
+                    child = nodes.get(child).c
+                }
+            } else {
+                rep_ac_walk(ctx, nodes, item, source, auto_ctx)
+            }
+        }
+        item = node.c
+    }
+    if auto_ctx.placements.len() == 0 { return "" }
+    shadow out: str = "  automatic capsule placement (region inference):\n"
+    shadow i: int = 0
+    while i < auto_ctx.placements.len() {
+        out = f"{out}{auto_ctx.placements.get(i)}"
+        i += 1
+    }
+    return out
+}
