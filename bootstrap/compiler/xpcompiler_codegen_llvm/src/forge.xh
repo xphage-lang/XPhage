@@ -29,13 +29,18 @@
 // A by-value cycle (forge Node { next: Node }, an enum
 // wrapping itself) has no finite layout and fails loudly
 // with the cycle named, as the XIL backend does; recursion
-// through Vec/Map/Set or a closure type names that
-// unsupported field/payload type instead.
+// through Vec/Map/Set needs no complete type and
+// validates (container.xh), while a closure field/payload
+// names that unsupported type instead.
 
 forge LlvmPlace {
     slot: str = ""
     ty: str = ""
     is_ref: int = 0
+    // 1 when slot addresses a container element word
+    // (an index place) rather than a typed slot: loads
+    // decode the word, stores encode into it.
+    is_elem: int = 0
 }
 
 // Collect the concrete module's forge/enum declarations.
@@ -115,25 +120,20 @@ pulse llvm_split_types(text: str) -> Vec<str> {
 }
 
 // The canonical type a declared type text names in this
-// backend: a scalar, a forge/enum declaration name, or ""
-// when unsupported (the caller fails loudly with the
-// original text). Using an aggregate validates its
-// declaration, so an unsupported field/payload type or a
-// by-value cycle fails at the first reachable use site.
+// backend: a scalar, a forge/enum declaration name, a
+// Vec/Map/Set container type (container.xh), or "" when
+// unsupported (the caller fails loudly with the original
+// text). Using an aggregate validates its declaration, so
+// an unsupported field/payload/element type or a by-value
+// cycle fails at the first reachable use site; recursion
+// through a container validates, as it needs no complete
+// type.
 pulse llvm_canon_type_ctx(ctx: mut_ref LlvmCtx, ty: str) -> str {
-    atom scalar: str = llvm_canon_type(ty)
-    if scalar != "" { return scalar }
-    atom bare: str = llvm_bare_type(ty)
-    if llvm_is_aggregate(ctx, bare) {
-        llvm_validate_decl(ctx, bare, "")
-        if ctx.error != "" { return "" }
-        return bare
-    }
-    return ""
+    return llvm_validate_type(ctx, ty, "", 0)
 }
 
 pulse llvm_ir_type_ctx(ctx: ref LlvmCtx, canon: str) -> str {
-    if llvm_is_aggregate(ctx, canon) { return "ptr" }
+    if llvm_is_heap(ctx, canon) { return "ptr" }
     return llvm_ir_type(canon)
 }
 
@@ -219,16 +219,12 @@ pulse llvm_validate_decl(ctx: mut_ref LlvmCtx, name: str, path: str) -> int {
                 llvm_fail(ctx, f"forge field {name}.{fnode.text} without a type")
                 return 0
             }
-            atom canon: str = llvm_canon_type(raw)
+            atom canon: str = llvm_validate_type(ctx, raw, next_path, 0)
             if canon == "" || canon == "void" {
-                atom bare: str = llvm_bare_type(raw)
-                if llvm_is_aggregate(ctx, bare) {
-                    llvm_validate_decl(ctx, bare, next_path)
-                    if ctx.error != "" { return 0 }
-                } else {
+                if ctx.error == "" {
                     llvm_fail(ctx, f"type {raw} (field {name}.{fnode.text})")
-                    return 0
                 }
+                return 0
             }
             field = fnode.c
         }
@@ -248,16 +244,12 @@ pulse llvm_validate_decl(ctx: mut_ref LlvmCtx, name: str, path: str) -> int {
             shadow pi: int = 0
             while pi < payload.len() {
                 atom raw: str = payload.get(pi)
-                atom canon: str = llvm_canon_type(raw)
+                atom canon: str = llvm_validate_type(ctx, raw, next_path, 0)
                 if canon == "" || canon == "void" {
-                    atom bare: str = llvm_bare_type(raw)
-                    if llvm_is_aggregate(ctx, bare) {
-                        llvm_validate_decl(ctx, bare, next_path)
-                        if ctx.error != "" { return 0 }
-                    } else {
+                    if ctx.error == "" {
                         llvm_fail(ctx, f"type {raw} (payload of {name}.{vnode.text})")
-                        return 0
                     }
+                    return 0
                 }
                 pi += 1
             }
@@ -276,7 +268,7 @@ pulse llvm_validate_decl(ctx: mut_ref LlvmCtx, name: str, path: str) -> int {
 // payload position of its widest variant (enum.xh encodes
 // every payload value into that word).
 pulse llvm_struct_defs(ctx: mut_ref LlvmCtx) -> str {
-    shadow out: str = ""
+    shadow out: str = "%xp.container = type { i64, i64, ptr }\n"
     shadow i: int = 0
     while i < ctx.decl_names.len() {
         if ctx.decl_valid.get(i) == 1 {
@@ -349,7 +341,7 @@ pulse llvm_load_slot(ctx: mut_ref LlvmCtx, slot: str, ty: str) -> LlvmVal {
 // aggregate so the slot owns its value (copy semantics).
 pulse llvm_store_slot(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, slot: str, ty: str, value: LlvmVal) -> int {
     if ctx.error != "" { return 0 }
-    if llvm_is_aggregate(ctx, ty) {
+    if llvm_is_heap(ctx, ty) {
         if value.ty != ty {
             llvm_fail(ctx, f"conversion from {value.ty} to {ty}")
             return 0
@@ -370,7 +362,7 @@ pulse llvm_store_slot(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, slot: str, ty:
 // of the value as it stands.
 pulse llvm_store_slot_owned(ctx: mut_ref LlvmCtx, slot: str, ty: str, value: LlvmVal) -> int {
     if ctx.error != "" { return 0 }
-    if llvm_is_aggregate(ctx, ty) {
+    if llvm_is_heap(ctx, ty) {
         if value.ty != ty {
             llvm_fail(ctx, f"conversion from {value.ty} to {ty}")
             return 0
@@ -390,6 +382,11 @@ pulse llvm_store_slot_owned(ctx: mut_ref LlvmCtx, slot: str, ty: str, value: Llv
 // defaults), an enum at its first variant with that
 // variant's payload defaults (enum.xh).
 pulse llvm_default_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str) -> LlvmVal {
+    if llvm_is_container(ty) {
+        atom canon: str = llvm_validate_type(ctx, ty, "", 0)
+        if canon == "" { return llvm_val(ty, "null") }
+        return llvm_val(canon, llvm_cont_new(ctx))
+    }
     if !llvm_is_aggregate(ctx, ty) {
         return llvm_val(ty, llvm_default_reg(ty))
     }
@@ -430,12 +427,60 @@ pulse llvm_default_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str) ->
 // Deep-copy an aggregate value (a scalar copies as
 // itself). Enum payloads copy only the active variant's
 // slots, under a tag switch (enum.xh).
+// The IR name of a type's copy/assign/compare helper:
+// the type text escaped injectively (underscore doubles,
+// angle brackets and commas become letter codes), so
+// Vec<int> and a forge named Vec_int_ cannot collide.
+pulse llvm_helper_name(kind: str, ty: str) -> str {
+    shadow out: str = f"@xp.{kind}."
+    shadow i: int = 0
+    while i < ty.len() {
+        atom ch: str = ty.slice(i, i + 1)
+        if ch == "_" { out = f"{out}__" }
+        elif ch == "<" { out = f"{out}_L" }
+        elif ch == ">" { out = f"{out}_G" }
+        elif ch == "," { out = f"{out}_C" }
+        else { out = f"{out}{ch}" }
+        i += 1
+    }
+    return out
+}
+
+pulse llvm_request_helper(ctx: mut_ref LlvmCtx, key: str) -> int {
+    shadow i: int = 0
+    while i < ctx.helper_queue.len() {
+        if ctx.helper_queue.get(i) == key { return 0 }
+        i += 1
+    }
+    i = 0
+    while i < ctx.helper_done.len() {
+        if ctx.helper_done.get(i) == key { return 0 }
+        i += 1
+    }
+    ctx.helper_queue.push(key)
+    return 0
+}
+
 pulse llvm_copy_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, reg: str) -> str {
-    if !llvm_is_aggregate(ctx, ty) { return reg }
+    if !llvm_is_heap(ctx, ty) { return reg }
+    llvm_request_helper(ctx, f"copy|{ty}")
+    atom copied: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{copied} = call ptr {llvm_helper_name(\"copy\", ty)}(ptr {reg})")
+    return copied
+}
+
+// The body of a type's copy helper (emit.xh generates
+// it): a fresh container/aggregate with every element/
+// field/payload deep-copied through the nested types'
+// own helpers.
+pulse llvm_copy_value_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, reg: str) -> str {
+    if llvm_is_container(ty) {
+        return llvm_cont_copy(ctx, nodes, ty, reg)
+    }
     llvm_validate_decl(ctx, ty, "")
     if ctx.error != "" { return reg }
     atom copied: str = llvm_alloc(ctx, ty)
-    llvm_assign_contents(ctx, nodes, ty, copied, reg)
+    llvm_assign_contents_body(ctx, nodes, ty, copied, reg)
     return copied
 }
 
@@ -446,6 +491,16 @@ pulse llvm_copy_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, reg: 
 // second half of llvm_copy_value.
 pulse llvm_assign_contents(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, dst: str, src: str) -> int {
     if ctx.error != "" { return 0 }
+    llvm_request_helper(ctx, f"assign|{ty}")
+    llvm_insn(ctx, f"call void {llvm_helper_name(\"assign\", ty)}(ptr {dst}, ptr {src})")
+    return 0
+}
+
+pulse llvm_assign_contents_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, dst: str, src: str) -> int {
+    if ctx.error != "" { return 0 }
+    if llvm_is_container(ty) {
+        return llvm_cont_assign_contents(ctx, nodes, ty, dst, src)
+    }
     if llvm_is_enum(ctx, ty) {
         return llvm_enum_assign_contents(ctx, nodes, ty, dst, src)
     }
@@ -523,18 +578,65 @@ pulse llvm_agg_compare(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, ty: 
     return llvm_val("bool", reg)
 }
 
-// Compare two already-emitted values of one type with
-// "==" or "<": scalars through the binary emitter (str by
-// strcmp, float unordered-aware), aggregates structural.
+// Compare two already-emitted values of one type with a
+// comparison operator: scalars through the binary emitter
+// (str by strcmp, float unordered-aware), heap values
+// through their type's compare helper for that operator.
 pulse llvm_compare_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lhs: LlvmVal, rhs: LlvmVal) -> LlvmVal {
-    if llvm_is_aggregate(ctx, lhs.ty) {
+    if llvm_is_heap(ctx, lhs.ty) {
         if lhs.ty != rhs.ty {
             llvm_fail(ctx, f"operator {op} on {lhs.ty} and {rhs.ty}")
             return llvm_val("bool", "false")
         }
-        return llvm_agg_compare(ctx, nodes, op, lhs.ty, lhs.reg, rhs.reg)
+        shadow helper_op: str = op
+        shadow negate: int = 0
+        if op == "!=" {
+            helper_op = "=="
+            negate = 1
+        }
+        shadow kind: str = "cmpeq"
+        if helper_op == "<" { kind = "cmplt" }
+        elif helper_op == ">" { kind = "cmpgt" }
+        elif helper_op == "<=" { kind = "cmple" }
+        elif helper_op == ">=" { kind = "cmpge" }
+        llvm_request_helper(ctx, f"cmp|{helper_op}|{lhs.ty}")
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = call i1 {llvm_helper_name(kind, lhs.ty)}(ptr {lhs.reg}, ptr {rhs.reg})")
+        if negate == 1 {
+            atom negated: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{negated} = xor i1 {reg}, true")
+            return llvm_val("bool", negated)
+        }
+        return llvm_val("bool", reg)
     }
     return llvm_binary_values(ctx, nodes, op, lhs, rhs)
+}
+
+// The body of a type's compare helper for one operator:
+// containers compare in container.xh (every operator
+// directly, Map/Set ordering is a three-way compare);
+// aggregates derive !=, >, <=, >= from == and < exactly
+// as stage 0's operators do.
+pulse llvm_heap_compare_body(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, ty: str, lhs: str, rhs: str) -> LlvmVal {
+    if llvm_is_container(ty) {
+        return llvm_container_compare(ctx, nodes, op, ty, lhs, rhs)
+    }
+    if op == "==" || op == "<" {
+        return llvm_agg_compare(ctx, nodes, op, ty, lhs, rhs)
+    }
+    if op == ">" {
+        return llvm_agg_compare(ctx, nodes, "<", ty, rhs, lhs)
+    }
+    if op == "<=" {
+        atom lt: LlvmVal = llvm_agg_compare(ctx, nodes, "<", ty, rhs, lhs)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = xor i1 {lt.reg}, true")
+        return llvm_val("bool", reg)
+    }
+    atom lt: LlvmVal = llvm_agg_compare(ctx, nodes, "<", ty, lhs, rhs)
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = xor i1 {lt.reg}, true")
+    return llvm_val("bool", reg)
 }
 
 // spawn Forge { field: value, ... }: default-construct,
@@ -550,6 +652,9 @@ pulse llvm_spawn(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVa
     if node.text == "[]" {
         llvm_fail(ctx, "list literal spawn")
         return llvm_val("int", "0")
+    }
+    if llvm_is_container(node.text) {
+        return llvm_cont_spawn(ctx, nodes, idx)
     }
     if !llvm_is_forge(ctx, node.text) {
         llvm_fail(ctx, f"spawn {node.text}")
@@ -602,10 +707,50 @@ pulse llvm_field_access(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) ->
     return llvm_load_slot(ctx, slot, field_ty)
 }
 
+// The heap ptr an assignment place's base names, when the
+// base is itself a place: a binding, a forge field, or a
+// Vec element (bounds-checked with Vec.set's panic, the
+// index-assignment contract). Anything else evaluates as
+// a value -- a call result's aggregate is a temporary, as
+// stage 0 treats it. This is what makes ps[0].x = v and
+// f.items[i] = v reach the stored element/field instead
+// of the copy an index/field read returns.
+pulse llvm_place_base(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal {
+    atom node = nodes.get(idx)
+    if node.kind == ND_INDEX {
+        atom recv_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        if llvm_container_kind(recv_ty) == "Vec" {
+            atom recv: LlvmVal = llvm_expr(ctx, nodes, node.a)
+            if ctx.error != "" { return recv }
+            atom index: LlvmVal = llvm_cont_arg(ctx, nodes, node.b, "int")
+            if ctx.error != "" { return index }
+            llvm_cont_check_index(ctx, recv.reg, index.reg, "Vec.set: index out of range")
+            atom elem_ty: str = llvm_container_elems(recv_ty).get(0)
+            return llvm_cont_load_elem(ctx, recv_ty, recv.reg, index.reg, 0, elem_ty)
+        }
+    }
+    if node.kind == ND_FIELD {
+        atom base_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        if llvm_is_forge(ctx, base_ty) {
+            atom index: int = llvm_forge_field_index(ctx, base_ty, node.text)
+            if index >= 0 {
+                atom base: LlvmVal = llvm_place_base(ctx, nodes, node.a)
+                if ctx.error != "" { return base }
+                atom field_ty: str = llvm_forge_field_type(ctx, base_ty, node.text)
+                atom slot: str = llvm_member_ptr(ctx, base_ty, base.reg, index)
+                return llvm_load_slot(ctx, slot, field_ty)
+            }
+        }
+    }
+    return llvm_expr(ctx, nodes, idx)
+}
+
 // The place an assignment targets: a binding slot (with
-// its ref flag) or a forge field slot reached through
-// the evaluated base aggregate. Anything else fails
-// loudly by name.
+// its ref flag), a forge field slot reached through the
+// evaluated base aggregate, or a Vec element word
+// (bounds-checked, Vec.set's panic contract -- an index
+// assignment is a set). Anything else fails loudly by
+// name.
 pulse llvm_place(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmPlace {
     shadow place: LlvmPlace = spawn LlvmPlace {}
     if idx < 0 {
@@ -638,16 +783,64 @@ pulse llvm_place(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmPl
             llvm_fail(ctx, f"field {base_ty}.{node.text}")
             return place
         }
-        atom base: LlvmVal = llvm_expr(ctx, nodes, node.a)
+        atom base: LlvmVal = llvm_place_base(ctx, nodes, node.a)
         if ctx.error != "" { return place }
         place.slot = llvm_member_ptr(ctx, base_ty, base.reg, index)
         place.ty = llvm_forge_field_type(ctx, base_ty, node.text)
         return place
     }
     if node.kind == ND_INDEX {
-        llvm_fail(ctx, "assignment to indexing")
+        atom recv_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        if llvm_container_kind(recv_ty) != "Vec" {
+            llvm_fail(ctx, f"assignment to indexing {recv_ty}")
+            return place
+        }
+        // The receiver evaluates as a value, as stage 0's
+        // index lvalue binds it: nested[0][0] = v writes
+        // into the copy nested[0] returns and is lost,
+        // while f.items[0] = v reaches f's field container
+        // through the field ptr the read loads.
+        atom recv: LlvmVal = llvm_expr(ctx, nodes, node.a)
+        if ctx.error != "" { return place }
+        atom index: LlvmVal = llvm_cont_arg(ctx, nodes, node.b, "int")
+        if ctx.error != "" { return place }
+        llvm_cont_check_index(ctx, recv.reg, index.reg, "Vec.set: index out of range")
+        place.slot = llvm_cont_word_ptr(ctx, recv_ty, recv.reg, index.reg, 0)
+        place.ty = llvm_container_elems(recv_ty).get(0)
+        place.is_elem = 1
         return place
     }
     llvm_fail(ctx, f"assignment to {ast_kind_name(node.kind)}")
     return place
+}
+
+// Read an assignment place's current value (compound
+// assignment): an element word decodes, a typed slot
+// loads. A heap result aliases the stored value; the
+// compound store copies back over it.
+pulse llvm_place_load(ctx: mut_ref LlvmCtx, place: LlvmPlace) -> LlvmVal {
+    if place.is_elem == 1 {
+        atom word: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{word} = load i64, ptr {place.slot}")
+        return llvm_word_value(ctx, place.ty, word)
+    }
+    return llvm_load_slot(ctx, place.slot, place.ty)
+}
+
+// Store into an assignment place, deep-copying a heap
+// value so the place owns it (copy semantics). An
+// element word encodes the value first, so v[i] = v[j]
+// and v[i] = v copy before anything is overwritten.
+pulse llvm_place_store(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, place: LlvmPlace, value: LlvmVal) -> int {
+    if place.is_elem == 1 {
+        if llvm_is_heap(ctx, place.ty) && value.ty != place.ty {
+            llvm_fail(ctx, f"conversion from {value.ty} to {place.ty}")
+            return 0
+        }
+        atom word: str = llvm_value_word(ctx, nodes, place.ty, value)
+        if ctx.error != "" { return 0 }
+        llvm_insn(ctx, f"store i64 {word}, ptr {place.slot}")
+        return 0
+    }
+    return llvm_store_slot(ctx, nodes, place.slot, place.ty, value)
 }
