@@ -1011,15 +1011,48 @@ of the release notes, not an afterthought.
   programs pass byte-identical against the main compiler
   on every backend.
 - xpcompiler `--emit=ir` writes the XPIR text dump to
-  `<out>.xpir` for the core language surface (pulses over
-  int/float/bool/char/str, locals, assignment, operators,
-  named calls, beam, if/elif/else, while, return,
-  top-level scalar globals), byte-identical to the main
-  compiler's dump; constructs outside that surface fail
+  `<out>.xpir` for the full surface the main compiler
+  emits -- forge/enum/nexus/impl declarations, generic
+  specialisations in the main compiler's sorted
+  dependency order, closures with captures, containers,
+  spawn/field/index, probe/diverge, for, pipeline,
+  tuples, casts, f-strings, sized/decimal/bigint/SIMD
+  literals, `?` propagation, finally/capsule exits,
+  realm-qualified names, `~link` imports and
+  bounds-check elimination -- byte-identical to the main
+  compiler's dump on the gate probes and examples 01-10;
+  the remaining shapes (a pending flux aggregate global
+  initialiser, a lifted-closure environment name
+  collision, async/quantum/emit/absorb/yield) fail
   loudly by name instead of dumping an approximation.
+- xpcompiler `--allocation-report`, `--layout-report`
+  and `--unsafe-report` now match the main compiler byte
+  for byte on the gate probes and examples 01-10: the
+  allocation report runs the region-summary fixpoint
+  over the merged program (region signatures,
+  stores/returns-closure/calls-unknown annotations,
+  every escape class, automatic-capsule placement
+  lines), the layout report lists the stdlib and
+  demanded generic forge/enum specialisations with
+  member-access counts, hot/cold and SoA candidates,
+  FFI layout contracts and bounds-check proof counts,
+  and the unsafe report counts f-string interpolation
+  calls with the main compiler's stdlib path spelling.
 
 ### Fixed
 
+- xpcompiler closure diagnostics now match the main
+  compiler code and message for code: XP2063 (closure in
+  a `flux`/`const`), XP2061 (top-level closure beside an
+  explicit `pulse main`), XP2068 (generic pulse as a
+  closure value, followed by XP2003 when called), XP2066
+  (closure capturing itself), XP2065 (closure signature
+  shape and parameter type), XP2064 (closure as a Map
+  key or Set element), XP2003 (calling a literal-typed
+  binding) and XP2004 (closure arity wording); the
+  closure compile-fail goldens agree with the main
+  compiler. The unused-binding lint (XP4001) is no
+  longer emitted, as the main compiler never emits it.
 - xpcompiler's XIL backend no longer rejects a method
   call on an inferred binding inside an f-string
   interpolation (example 10's SIMD `dot`): binding and
