@@ -102,7 +102,7 @@ pulse llvm_vortex_preamble() -> str {
     out = out + "  call void @longjmp(ptr %frame, i32 1)\n"
     out = out + "  unreachable\n"
     out = out + "uncaught:\n"
-    out = out + "  %len = call i64 @strlen(ptr %msg)\n"
+    out = out + "  %len = call i64 @xp_llvm_str_len(ptr %msg)\n"
     out = out + "  call i64 @write(i32 2, ptr @xp_llvm_uncaught_prefix, i64 20)\n"
     out = out + "  call i64 @write(i32 2, ptr %msg, i64 %len)\n"
     out = out + "  call i64 @write(i32 2, ptr @xp_llvm_newline, i64 1)\n"
