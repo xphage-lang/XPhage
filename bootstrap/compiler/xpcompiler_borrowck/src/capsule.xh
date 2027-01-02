@@ -1,0 +1,469 @@
+// xpcompiler_borrowck/capsule -- capsule region escape
+// checking (XP3009), the stage-0 capsule family. An
+// aggregate allocated inside a `capsule [name] {}` block
+// is released in bulk when the capsule ends, so it must
+// not escape: assigned to an outer binding, returned,
+// pushed into an outer container, stored through a
+// callee that keeps its parameter, or handed to an
+// extern, a task spawn or an unknown callee. Scalars
+// cross freely, and appending to an outer `str` with
+// `+=` copies into the owner's region, so it is legal.
+//
+// Bindings record the capsule depth they were declared
+// at and whether they hold an aggregate; an escape is
+// an aggregate value whose allocation depth is deeper
+// than the depth of the place it flows into. Closure
+// captures are scanned, so a closure that captures a
+// capsule aggregate and is itself stored outside is an
+// escape. Region summaries through helper pulses are
+// the storing-parameter summary shared with the loan
+// placeholder check.
+
+forge CapsuleCtx {
+    bind_names: Vec<str> = spawn Vec<str> {}
+    bind_depth: Vec<int> = spawn Vec<int> {}
+    bind_agg: Vec<bool> = spawn Vec<bool> {}
+    depth: int = 0
+    closure_depth: int = 0
+    capture_scan: bool = false
+    cap_name: str = ""
+    pulse_names: Vec<str> = spawn Vec<str> {}
+    pulse_extern: Vec<bool> = spawn Vec<bool> {}
+    store_callee: Vec<str> = spawn Vec<str> {}
+    store_param: Vec<int> = spawn Vec<int> {}
+}
+
+pulse cap_is_scalar_type(ty: str) -> bool {
+    atom t: str = task_trim(ty)
+    if t == "int" || t == "float" || t == "bool" || t == "char" { return true }
+    if str_starts_with(t, "i") && t.len() <= 4 { return true }
+    if str_starts_with(t, "u") && t.len() <= 4 { return true }
+    if str_starts_with(t, "f") && t.len() <= 4 { return true }
+    return false
+}
+
+pulse cap_lookup(ctx: ref CapsuleCtx, name: str) -> int {
+    shadow i: int = ctx.bind_names.len() - 1
+    while i >= 0 {
+        if ctx.bind_names.get(i) == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+pulse cap_expr_agg(ctx: ref CapsuleCtx, nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 { return false }
+    atom node = nodes.get(idx)
+    if node.kind == ND_SPAWN || node.kind == ND_CLOSURE { return true }
+    if node.kind == ND_STR { return true }
+    if node.kind == ND_IDENT {
+        atom bi: int = cap_lookup(ctx, node.text)
+        if bi >= 0 { return ctx.bind_agg.get(bi) }
+        return false
+    }
+    if node.kind == ND_FIELD || node.kind == ND_INDEX {
+        atom place: str = own_place_of(nodes, idx)
+        if place != "" {
+            atom bi: int = cap_lookup(ctx, own_place_root(place))
+            if bi >= 0 { return ctx.bind_agg.get(bi) }
+        }
+        return false
+    }
+    if node.kind == ND_BINARY {
+        return cap_expr_agg(ctx, nodes, node.a) || cap_expr_agg(ctx, nodes, node.b)
+    }
+    return false
+}
+
+pulse cap_escape_name(ctx: mut_ref CapsuleCtx, nodes: ref Vec<Node>, idx: int, escape_depth: int) -> str {
+    if idx < 0 { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        atom bi: int = cap_lookup(ctx, node.text)
+        if bi >= 0 && ctx.bind_agg.get(bi) && ctx.bind_depth.get(bi) > escape_depth {
+            return node.text
+        }
+        return ""
+    }
+    if node.kind == ND_SPAWN {
+        shadow elem: int = node.a
+        while elem >= 0 {
+            atom enode = nodes.get(elem)
+            shadow found: str = ""
+            if enode.kind == ND_FIELD_DECL {
+                found = cap_escape_name(ctx, nodes, enode.a, escape_depth)
+            } else {
+                found = cap_escape_name(ctx, nodes, elem, escape_depth)
+            }
+            if found != "" { return found }
+            elem = enode.c
+        }
+        if ctx.depth > escape_depth { return "aggregate" }
+        return ""
+    }
+    if node.kind == ND_STR {
+        // A string literal stored into outer storage
+        // copies into the owner's region; only a bound
+        // capsule aggregate escaping is XP3009.
+        return ""
+    }
+    if node.kind == ND_CLOSURE {
+        shadow saved_scan: bool = ctx.capture_scan
+        ctx.capture_scan = true
+        shadow found: str = cap_escape_name(ctx, nodes, node.b, escape_depth)
+        ctx.capture_scan = saved_scan
+        if found != "" { return found }
+        return ""
+    }
+    if node.kind == ND_FIELD || node.kind == ND_INDEX {
+        atom place: str = own_place_of(nodes, idx)
+        if place != "" {
+            atom root: str = own_place_root(place)
+            atom bi: int = cap_lookup(ctx, root)
+            if bi >= 0 && ctx.bind_agg.get(bi) && ctx.bind_depth.get(bi) > escape_depth {
+                return root
+            }
+            return ""
+        }
+        return cap_escape_name(ctx, nodes, node.a, escape_depth)
+    }
+    if node.kind == ND_BINARY {
+        shadow found: str = cap_escape_name(ctx, nodes, node.a, escape_depth)
+        if found != "" { return found }
+        return cap_escape_name(ctx, nodes, node.b, escape_depth)
+    }
+    if node.kind == ND_UNARY {
+        return cap_escape_name(ctx, nodes, node.a, escape_depth)
+    }
+    if node.kind == ND_CALL {
+        if ctx.capture_scan {
+            shadow callee_found: str = cap_escape_name(ctx, nodes, node.a, escape_depth)
+            if callee_found != "" { return callee_found }
+        }
+        shadow arg: int = node.b
+        while arg >= 0 {
+            atom found: str = cap_escape_name(ctx, nodes, arg, escape_depth)
+            if found != "" { return found }
+            arg = nodes.get(arg).c
+        }
+        return ""
+    }
+    if node.kind == ND_BLOCK {
+        return cap_escape_name(ctx, nodes, node.a, escape_depth)
+    }
+    return cap_escape_name(ctx, nodes, node.a, escape_depth)
+}
+
+pulse cap_report(ctx: ref CapsuleCtx, nodes: ref Vec<Node>, span: int, what: str, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(span)
+    shadow label: str = "capsule"
+    if ctx.cap_name != "" { label = f"capsule `{ctx.cap_name}`" }
+    diag_emit(diags, "XP3009", f"{what} escapes {label}: aggregates allocated inside a capsule are released in bulk when the capsule ends", node.lo, node.hi)
+    return 1
+}
+
+pulse cap_check_flow(ctx: mut_ref CapsuleCtx, nodes: ref Vec<Node>, expr: int, escape_depth: int, what: str, span: int, diags: mut_ref Vec<Diag>) -> int {
+    if ctx.depth == 0 && escape_depth >= 0 { return 0 }
+    atom found: str = cap_escape_name(ctx, nodes, expr, escape_depth)
+    if found == "" { return 0 }
+    return cap_report(ctx, nodes, span, f"`{found}` {what}", diags)
+}
+
+pulse cap_walk_call(ctx: mut_ref CapsuleCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    shadow callee_name: str = ""
+    if callee.kind == ND_IDENT || callee.kind == ND_FIELD {
+        callee_name = callee.text
+    }
+    if callee.kind == ND_FIELD {
+        atom receiver: str = own_place_of(nodes, callee.a)
+        if receiver != "" && (callee_name == "push" || callee_name == "insert" || callee_name == "set") {
+            atom bi: int = cap_lookup(ctx, own_place_root(receiver))
+            shadow receiver_depth: int = -1
+            if bi >= 0 { receiver_depth = ctx.bind_depth.get(bi) }
+            shadow arg: int = node.b
+            while arg >= 0 {
+                if ctx.depth > 0 && ctx.depth > receiver_depth {
+                    cap_check_flow(ctx, nodes, arg, receiver_depth, f"stored into outer container `{receiver}`", arg, diags)
+                }
+                arg = nodes.get(arg).c
+            }
+        }
+        cap_walk_expr(ctx, nodes, callee.a, diags)
+    }
+    shadow known: bool = false
+    shadow is_extern: bool = false
+    shadow pi: int = 0
+    while pi < ctx.pulse_names.len() {
+        if ctx.pulse_names.get(pi) == callee_name {
+            known = true
+            is_extern = ctx.pulse_extern.get(pi)
+        }
+        pi += 1
+    }
+    atom spawn_arg: int = task_spawn_arg(callee_name)
+    shadow arg: int = node.b
+    shadow nth: int = 0
+    while arg >= 0 {
+        if ctx.depth > 0 {
+            shadow si: int = 0
+            while si < ctx.store_callee.len() {
+                if ctx.store_callee.get(si) == callee_name && ctx.store_param.get(si) == nth {
+                    cap_check_flow(ctx, nodes, arg, -1, f"stored by callee `{callee_name}`", arg, diags)
+                }
+                si += 1
+            }
+            if is_extern {
+                cap_check_flow(ctx, nodes, arg, -1, f"passed to extern `{callee_name}`", arg, diags)
+            } else { if spawn_arg == nth {
+                cap_check_flow(ctx, nodes, arg, -1, "captured by a task child", arg, diags)
+            } else { if !known && callee.kind == ND_IDENT && callee_name != "beam" {
+                cap_check_flow(ctx, nodes, arg, -1, f"passed to unknown callee `{callee_name}`", arg, diags)
+            } } }
+        }
+        cap_walk_expr(ctx, nodes, arg, diags)
+        arg = nodes.get(arg).c
+        nth += 1
+    }
+    return 1
+}
+
+pulse cap_walk_expr(ctx: mut_ref CapsuleCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_CALL { return cap_walk_call(ctx, nodes, idx, diags) }
+    if node.kind == ND_CLOSURE {
+        ctx.closure_depth += 1
+        shadow mark: int = ctx.bind_names.len()
+        shadow param: int = node.a
+        while param >= 0 {
+            atom pnode = nodes.get(param)
+            ctx.bind_names.push(pnode.text)
+            ctx.bind_depth.push(ctx.depth)
+            ctx.bind_agg.push(!cap_is_scalar_type(pnode.aux) && pnode.aux != "")
+            param = pnode.c
+        }
+        if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+            cap_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags)
+        } else { if node.b >= 0 {
+            cap_walk_expr(ctx, nodes, node.b, diags)
+        } }
+        while ctx.bind_names.len() > mark {
+            ctx.bind_names.pop()
+            ctx.bind_depth.pop()
+            ctx.bind_agg.pop()
+        }
+        ctx.closure_depth -= 1
+        return 1
+    }
+    if node.kind == ND_SPAWN {
+        shadow elem: int = node.a
+        while elem >= 0 {
+            atom enode = nodes.get(elem)
+            if enode.kind == ND_FIELD_DECL {
+                cap_walk_expr(ctx, nodes, enode.a, diags)
+            } else {
+                cap_walk_expr(ctx, nodes, elem, diags)
+            }
+            elem = enode.c
+        }
+        return 1
+    }
+    if node.kind == ND_BINARY {
+        cap_walk_expr(ctx, nodes, node.a, diags)
+        cap_walk_expr(ctx, nodes, node.b, diags)
+        return 1
+    }
+    if node.kind == ND_UNARY {
+        cap_walk_expr(ctx, nodes, node.a, diags)
+        return 1
+    }
+    if node.kind == ND_INDEX {
+        cap_walk_expr(ctx, nodes, node.b, diags)
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        cap_walk_expr(ctx, nodes, node.a, diags)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom anode = nodes.get(arm)
+            if anode.a >= 0 {
+                if nodes.get(anode.a).kind == ND_BLOCK {
+                    cap_walk_stmt(ctx, nodes, nodes.get(anode.a).a, diags)
+                } else {
+                    cap_walk_stmt(ctx, nodes, anode.a, diags)
+                }
+            }
+            arm = anode.c
+        }
+        return 1
+    }
+    return 0
+}
+
+pulse cap_walk_stmt(ctx: mut_ref CapsuleCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_BLOCK {
+        cap_walk_stmt(ctx, nodes, node.a, diags)
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_CAPSULE {
+        shadow saved_name: str = ctx.cap_name
+        if node.text != "" { ctx.cap_name = node.text }
+        ctx.depth += 1
+        if node.a >= 0 { cap_walk_stmt(ctx, nodes, nodes.get(node.a).a, diags) }
+        ctx.depth -= 1
+        ctx.cap_name = saved_name
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        shadow agg: bool = false
+        if node.aux != "" && !cap_is_scalar_type(node.aux) { agg = true }
+        if node.a >= 0 && cap_expr_agg(ctx, nodes, node.a) { agg = true }
+        ctx.bind_names.push(node.text)
+        ctx.bind_depth.push(ctx.depth)
+        ctx.bind_agg.push(agg)
+        if node.a >= 0 { cap_walk_expr(ctx, nodes, node.a, diags) }
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_ASSIGN {
+        atom place: str = own_place_of(nodes, node.a)
+        if node.b >= 0 { cap_walk_expr(ctx, nodes, node.b, diags) }
+        if place != "" && node.text == "=" && ctx.depth > 0 {
+            atom bi: int = cap_lookup(ctx, own_place_root(place))
+            shadow target_depth: int = -1
+            if bi >= 0 { target_depth = ctx.bind_depth.get(bi) }
+            cap_check_flow(ctx, nodes, node.b, target_depth, f"assigned to outer binding `{place}`", node.b, diags)
+        }
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_RETURN {
+        if node.a >= 0 {
+            cap_walk_expr(ctx, nodes, node.a, diags)
+            if ctx.depth > 0 && ctx.closure_depth == 0 {
+                cap_check_flow(ctx, nodes, node.a, -1, "returned", node.a, diags)
+            }
+        }
+        return 1
+    }
+    if node.kind == ND_IF || node.kind == ND_WHILE {
+        if node.a >= 0 { cap_walk_expr(ctx, nodes, node.a, diags) }
+        if node.b >= 0 { cap_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags) }
+        if node.kind == ND_IF && node.aux == "else" && node.b >= 0 {
+            atom else_block: int = nodes.get(node.b).c
+            if else_block >= 0 { cap_walk_stmt(ctx, nodes, nodes.get(else_block).a, diags) }
+        }
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_FOR {
+        if node.a >= 0 { cap_walk_expr(ctx, nodes, node.a, diags) }
+        ctx.bind_names.push(node.text)
+        ctx.bind_depth.push(ctx.depth)
+        ctx.bind_agg.push(false)
+        if node.b >= 0 { cap_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags) }
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_VORTEX {
+        if node.a >= 0 { cap_walk_stmt(ctx, nodes, nodes.get(node.a).a, diags) }
+        shadow part: int = node.b
+        while part >= 0 {
+            atom pnode = nodes.get(part)
+            if pnode.a >= 0 { cap_walk_stmt(ctx, nodes, nodes.get(pnode.a).a, diags) }
+            part = pnode.c
+        }
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_EXPR_STMT {
+        if node.a >= 0 { cap_walk_expr(ctx, nodes, node.a, diags) }
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_PROBE {
+        cap_walk_expr(ctx, nodes, idx, diags)
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    if node.kind == ND_PULSE {
+        cap_walk_stmt(ctx, nodes, node.c, diags)
+        return 1
+    }
+    cap_walk_stmt(ctx, nodes, node.a, diags)
+    cap_walk_stmt(ctx, nodes, node.b, diags)
+    cap_walk_stmt(ctx, nodes, node.c, diags)
+    return 1
+}
+
+pulse borrowck_capsule_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    if module < 0 { return 0 }
+    shadow ctx: CapsuleCtx = spawn CapsuleCtx {}
+    shadow loan_ctx: LoanCtx = spawn LoanCtx {}
+    loan_collect_stores(loan_ctx, nodes, module)
+    ctx.store_callee = loan_ctx.store_callee
+    ctx.store_param = loan_ctx.store_param
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE {
+            ctx.pulse_names.push(node.text)
+            ctx.pulse_extern.push(ast_is_extern_pulse(node))
+        }
+        item = node.c
+    }
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && node.b >= 0 {
+            shadow mark: int = ctx.bind_names.len()
+            shadow param: int = node.a
+            while param >= 0 {
+                atom pnode = nodes.get(param)
+                ctx.bind_names.push(pnode.text)
+                ctx.bind_depth.push(-1)
+                ctx.bind_agg.push(!cap_is_scalar_type(pnode.aux) && pnode.aux != "")
+                param = pnode.c
+            }
+            ctx.depth = 0
+            cap_walk_stmt(ctx, nodes, nodes.get(node.b).a, diags)
+            while ctx.bind_names.len() > mark {
+                ctx.bind_names.pop()
+                ctx.bind_depth.pop()
+                ctx.bind_agg.pop()
+            }
+        }
+        if node.kind == ND_IMPL || node.kind == ND_NEXUS {
+            shadow method: int = node.a
+            while method >= 0 {
+                if nodes.get(method).b >= 0 {
+                    shadow mark: int = ctx.bind_names.len()
+                    shadow param: int = nodes.get(method).a
+                    while param >= 0 {
+                        atom pnode = nodes.get(param)
+                        ctx.bind_names.push(pnode.text)
+                        ctx.bind_depth.push(-1)
+                        ctx.bind_agg.push(!cap_is_scalar_type(pnode.aux) && pnode.aux != "")
+                        param = pnode.c
+                    }
+                    ctx.depth = 0
+                    cap_walk_stmt(ctx, nodes, nodes.get(nodes.get(method).b).a, diags)
+                    while ctx.bind_names.len() > mark {
+                        ctx.bind_names.pop()
+                        ctx.bind_depth.pop()
+                        ctx.bind_agg.pop()
+                    }
+                }
+                method = nodes.get(method).c
+            }
+        }
+        item = node.c
+    }
+    return 1
+}
