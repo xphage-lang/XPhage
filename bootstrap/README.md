@@ -119,6 +119,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/container_method.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/closure.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/try.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/vortex.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/expr.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/bytes.xh \
@@ -131,6 +132,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/container_method.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/closure.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/try.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/vortex.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/expr.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
