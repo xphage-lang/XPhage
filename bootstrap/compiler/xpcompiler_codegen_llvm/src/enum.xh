@@ -584,6 +584,37 @@ pulse llvm_probe(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
             atom reg: str = llvm_new_tmp(ctx)
             llvm_insn(ctx, f"{reg} = icmp eq i64 {tag}, {variant_index}")
             test = llvm_val("bool", reg)
+        } elif llvm_is_extended(scrutinee.ty) && !llvm_is_simd(scrutinee.ty) {
+            shadow body: str = pattern
+            shadow negative: int = 0
+            if body.len() > 0 && body.byte_at(0) == 45u8 {
+                negative = 1
+                body = body.slice(1, body.len())
+            }
+            shadow literal: LlvmVal = llvm_val(scrutinee.ty, "null")
+            if str_ends_with(body, scrutinee.ty) {
+                if str_contains(body, ".") || str_contains(body, "e") || str_contains(body, "E") {
+                    literal = llvm_numeric_literal(ctx, body, 1)
+                } else {
+                    literal = llvm_numeric_literal(ctx, body, 0)
+                }
+            } elif body.len() > 0 && cast(body.byte_at(0), int) >= 48 && cast(body.byte_at(0), int) <= 57 {
+                if str_contains(body, ".") || str_contains(body, "e") || str_contains(body, "E") {
+                    literal = llvm_numeric_parse(ctx, scrutinee.ty, llvm_literal_body(body))
+                } else {
+                    literal = llvm_numeric_parse(ctx, scrutinee.ty, llvm_literal_decimal_value(body))
+                }
+            } else {
+                llvm_fail(ctx, f"probe pattern {pattern} on {scrutinee.ty}")
+                return 0
+            }
+            if ctx.error != "" { return 0 }
+            if negative == 1 {
+                literal = llvm_numeric_unary(ctx, "-", literal)
+            }
+            atom current: LlvmVal = llvm_load_slot(ctx, slot, scrutinee.ty)
+            test = llvm_compare_values(ctx, nodes, "==", current, literal)
+            if ctx.error != "" { return 0 }
         } else {
             if llvm_is_heap(ctx, scrutinee.ty) {
                 llvm_fail(ctx, f"probe pattern {pattern} on {scrutinee.ty}")
