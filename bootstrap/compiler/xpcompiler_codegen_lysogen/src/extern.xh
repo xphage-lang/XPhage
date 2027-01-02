@@ -169,7 +169,7 @@ pulse lys_extern_canon(ctx: mut_ref LysCtx, raw: str, pulse_name: str, is_param:
     if lys_has_prefix(lys_trim(raw), "mut_ref ") { prefix = "mut_ref " }
     elif lys_has_prefix(lys_trim(raw), "ref ") { prefix = "ref " }
     atom canon: str = lys_norm_ty_quiet(bare)
-    if canon != "" && canon != "void" {
+    if canon != "" && canon != "void" && !lys_is_extended(canon) {
         return f"{prefix}{canon}"
     }
     if lys_is_forge(ctx, bare) {
