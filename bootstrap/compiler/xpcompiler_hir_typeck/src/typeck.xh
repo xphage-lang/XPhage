@@ -37,6 +37,11 @@ forge TypeCtx {
     // XP2040 (propagate.xh). Field defaults and top-level
     // statements check at depth 0.
     fn_depth: int = 0
+    // Binding whose initializer is being checked, for the
+    // XP2060 help naming it (stage 0's current_decl_name_).
+    binding_name: str = ""
+    // Enclosing pulse name for XP2041/XP2044.
+    fn_name: str = ""
 }
 
 pulse tc_lookup(ctx: ref TypeCtx, name: str) -> int {
@@ -125,9 +130,68 @@ pulse tc_expect(ctx: mut_ref TypeCtx, expected: int, actual: int, node: ref Node
     if ty_is_numeric_name(expected_head) && ty_is_numeric_name(actual_head) {
         if expected_head != actual_head { code = "XP2050" }
     }
+    if (expected_head == "char" && ty_is_numeric_name(actual_head)) || (actual_head == "char" && ty_is_numeric_name(expected_head)) {
+        code = "XP2050"
+    }
     if generic { code = "XP2013" }
-    diag_emit(diags, code, f"mismatched types in {what}: expected `{expected_text}`, found `{actual_text}`", node.lo, node.hi)
+    // Stage 0's helps (check_assignable / numeric compat /
+    // generic argument check), single-caret underline at the
+    // value node's span.
+    shadow help: str = f"check the value's type against the declared type `{expected_text}`"
+    if actual_kind == TY_FN || expected_kind == TY_FN {
+        help = "a closure's signature must match exactly — parameter types, parameter count, and return type"
+    }
+    if code == "XP2050" {
+        help = f"there is no implicit conversion between sized numeric types; use `cast(x, {expected_text})`"
+    }
+    if code == "XP2013" {
+        help = "the type parameter was already fixed by an earlier argument; every argument using it must agree on the concrete type"
+    }
+    if node.kind == ND_CLOSURE {
+        // A closure's stage-0 span is line-only.
+        diag_emit_col(diags, code, f"mismatched types in {what}: expected `{expected_text}`, found `{actual_text}`", node.lo, node.hi, 1, help, 0)
+    } else {
+        diag_emit_help(diags, code, f"mismatched types in {what}: expected `{expected_text}`, found `{actual_text}`", node.lo, node.hi, 1, help)
+    }
     return false
+}
+
+// Available field (and, for a method call, impl method)
+// names of a forge, for the XP2019 help line. Stage 0
+// lists them from hash maps, so with several fields its
+// order is its own; declaration order is used here.
+pulse tc_available_names(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, head: str, methods: bool) -> str {
+    shadow out: str = ""
+    atom forge_node: int = defs_forge(ctx.db, head)
+    if forge_node >= 0 {
+        shadow child: int = nodes.get(forge_node).a
+        while child >= 0 {
+            atom cnode = nodes.get(child)
+            if cnode.text != "" {
+                if out != "" { out = f"{out}, " }
+                out = f"{out}{cnode.text}"
+            }
+            child = cnode.c
+        }
+    }
+    if methods {
+        shadow i: int = 0
+        while i < ctx.db.impl_nodes.len() {
+            if tc_type_head(ctx.db.impl_target.get(i)) == head {
+                shadow method: int = nodes.get(ctx.db.impl_nodes.get(i)).a
+                while method >= 0 {
+                    atom mnode = nodes.get(method)
+                    if mnode.kind == ND_PULSE && mnode.text != "" && !trait_method_is_assoc(nodes, method) {
+                        if out != "" { out = f"{out}, " }
+                        out = f"{out}{mnode.text}"
+                    }
+                    method = mnode.c
+                }
+            }
+            i += 1
+        }
+    }
+    return out
 }
 
 pulse tc_arg_nodes(nodes: ref Vec<Node>, first: int, out: mut_ref Vec<int>) -> int {
@@ -287,11 +351,11 @@ pulse tc_validate_type_text(text: str, node: ref Node, diags: mut_ref Vec<Diag>)
         shadow args: Vec<str> = spawn Vec<str> {}
         tc_split_payload(t.slice(lt + 1, t.len() - 1), args)
         if head == "Map" && args.len() == 2 && tc_type_contains_fn(args.get(0)) {
-            diag_emit(diags, "XP2064", "a closure cannot be a Map key: closures have no equality or ordering", node.lo, node.hi)
+            diag_emit_help(diags, "XP2064", "a closure cannot be a Map key: closures have no equality or ordering", node.lo, node.hi, 3, "key the map by an int/str and store the closure as the value: `Map<str, pulse(int) -> int>`")
             emitted += 1
         }
         if head == "Set" && args.len() == 1 && tc_type_contains_fn(args.get(0)) {
-            diag_emit(diags, "XP2064", "a closure cannot be a Set element: closures have no equality or ordering", node.lo, node.hi)
+            diag_emit_help(diags, "XP2064", "a closure cannot be a Set element: closures have no equality or ordering", node.lo, node.hi, 3, "store closures in a Vec instead: `Vec<pulse(int) -> int>`")
             emitted += 1
         }
         shadow ai: int = 0
@@ -310,9 +374,12 @@ pulse tc_binding(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mu
     if node.aux != "" { declared = tc_type_text(ctx, node.aux) }
     shadow ty: int = declared
     if node.a >= 0 {
+        atom saved_binding: str = ctx.binding_name
+        ctx.binding_name = node.text
         atom init_ty: int = tc_expr(ctx, nodes, node.a, declared, diags)
+        ctx.binding_name = saved_binding
         if declared >= 0 {
-            tc_expect(ctx, declared, init_ty, node, "initializer", false, diags)
+            tc_expect(ctx, declared, init_ty, nodes.get(node.a), "initializer", false, diags)
         } else {
             ty = init_ty
         }
@@ -368,7 +435,7 @@ pulse tc_stmt(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_r
             if ctx.return_ty >= 0 {
                 atom head: str = infer_head(ctx.infer, ctx.return_ty)
                 if head != "void" {
-                    tc_expect(ctx, ctx.return_ty, actual, node, "return value", false, diags)
+                    tc_expect(ctx, ctx.return_ty, actual, nodes.get(node.a), "return value", false, diags)
                 }
             }
         }
@@ -408,8 +475,16 @@ pulse tc_stmt(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_r
                     elem_ty = infer_unknown(ctx.infer)
                 }
             } else {
-                if head != "" && !infer_is_var(ctx.infer, resolved) {
-                    diag_emit(diags, "XP2078", f"cannot iterate a value of type `{infer_render(ctx.infer, resolved)}`: `for` iterates a Vec or a range (`0..n`)", node.lo, node.hi)
+                // Stage 0 names only the shapes it knows
+                // cannot iterate; an abstract or forge type
+                // is left to the other checks.
+                if head == "Map" || head == "Set" || head == "str" || head == "bool" || head == "char" || ty_is_numeric_name(head) {
+                    atom iter_text: str = infer_render(ctx.infer, resolved)
+                    shadow help: str = "iterate a range instead: `for i in 0..n { ... }`"
+                    if head == "Map" { help = "iterate a snapshot of the keys or values: `for k in m.keys() { ... }` or `for v in m.values() { ... }`" }
+                    if head == "Set" { help = "iterate a snapshot vector: `for x in s.to_vec() { ... }`" }
+                    if head == "str" { help = "iterate byte/char positions instead: `for i in 0..s.len() { ... s.char_at(i) ... }`" }
+                    diag_emit_help(diags, "XP2078", f"cannot iterate a value of type `{iter_text}`: `for` iterates a Vec or a range (`0..n`)", iter_node.lo, iter_node.hi, iter_text.len(), help)
                 }
                 elem_ty = infer_unknown(ctx.infer)
             }
@@ -449,19 +524,19 @@ pulse tc_stmt(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_r
         atom target = nodes.get(node.a)
         if target.kind == ND_IDENT {
             if tc_lookup(ctx, target.text) >= 0 && !tc_lookup_mutable(ctx, target.text) {
-                diag_emit(diags, "XP2030", f"cannot assign to `{target.text}`", target.lo, target.hi)
+                diag_emit_help(diags, "XP2030", f"cannot assign to `{target.text}`, as it is declared with `atom`", target.lo, target.hi, target.text.len(), "consider using `shadow` instead of `atom` if this value needs to change")
             }
         }
         atom target_ty: int = tc_place_ty(ctx, nodes, node.a, diags)
         atom value_ty: int = tc_expr(ctx, nodes, node.b, target_ty, diags)
         if node.text == "=" {
-            tc_expect(ctx, target_ty, value_ty, node, "assignment", false, diags)
+            tc_expect(ctx, target_ty, value_ty, nodes.get(node.b), "assignment", false, diags)
         } else {
             // Compound assignment: the operation must type
             // check and its result must fit the target.
             atom op: str = node.text.slice(0, node.text.len() - 1)
             atom result_ty: int = tc_binary_result(ctx, op, target_ty, value_ty, node, diags)
-            tc_expect(ctx, target_ty, result_ty, node, "assignment", false, diags)
+            tc_expect(ctx, target_ty, result_ty, nodes.get(node.b), "assignment", false, diags)
         }
         return 1
     }
@@ -475,10 +550,12 @@ pulse tc_stmt(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_r
                 atom resolved: int = infer_resolve(ctx.infer, arg_ty)
                 atom arg_kind: int = ctx.infer.tys.get(resolved).kind
                 atom head: str = infer_head(ctx.infer, resolved)
+                // Stage 0's beam span is the statement's
+                // line-only span: col 0, underline 4 (`beam`).
                 if arg_kind == TY_FN {
-                    diag_emit(diags, "XP2067", "a closure cannot be beamed: it has no printable value", node.lo, node.hi)
+                    diag_emit_col(diags, "XP2067", "a closure cannot be beamed: it has no printable value", node.lo, node.hi, 4, "call it and beam the result, e.g. `beam f(21)`", 0)
                 } else { if arg_kind == TY_TUPLE || (head != "" && head != "str" && head != "bool" && head != "char" && !ty_is_numeric_name(head) && !str_starts_with(head, "*")) {
-                    diag_emit(diags, "XP2073", f"a value of type `{infer_render(ctx.infer, resolved)}` cannot be beamed: only numbers, bool, char and str print directly", node.lo, node.hi)
+                    diag_emit_col(diags, "XP2073", f"a value of type `{infer_render(ctx.infer, resolved)}` cannot be beamed: only numbers, bool, char and str print directly", node.lo, node.hi, 4, "beam a field or element, e.g. `beam v.len()` or `beam p.x`, or build a str with an f-string", 0)
                 } }
             }
         }
@@ -498,6 +575,8 @@ pulse tc_pulse(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int, self
     shadow saved_bounds: Vec<str> = ctx.param_bounds
     atom saved_return: int = ctx.return_ty
     atom saved_self: int = ctx.self_ty
+    atom saved_fn_name: str = ctx.fn_name
+    ctx.fn_name = node.text
     shadow names: Vec<str> = spawn Vec<str> {}
     shadow bounds: Vec<str> = spawn Vec<str> {}
     shadow i: int = 0
@@ -533,7 +612,7 @@ pulse tc_pulse(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int, self
         }
         if param_node.a >= 0 {
             atom default_ty: int = tc_expr(ctx, nodes, param_node.a, param_ty, diags)
-            tc_expect(ctx, param_ty, default_ty, param_node, "default value", false, diags)
+            tc_expect(ctx, param_ty, default_ty, nodes.get(param_node.a), "default value", false, diags)
         }
         tc_push(ctx, param_node.text, param_ty, str_starts_with(param_node.aux, "mut_ref"))
         param = param_node.c
@@ -544,6 +623,7 @@ pulse tc_pulse(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, pulse_node: int, self
     ctx.param_bounds = saved_bounds
     ctx.return_ty = saved_return
     ctx.self_ty = saved_self
+    ctx.fn_name = saved_fn_name
     ctx.fn_depth -= 1
     return 1
 }
@@ -570,7 +650,7 @@ pulse tc_decl_defaults(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, decl_node: in
             }
             atom actual: int = tc_expr(ctx, nodes, child_node.a, expected, diags)
             if expected >= 0 {
-                tc_expect(ctx, expected, actual, child_node, "field initializer", false, diags)
+                tc_expect(ctx, expected, actual, nodes.get(child_node.a), "field default", false, diags)
             }
         }
         child = child_node.c
@@ -625,11 +705,11 @@ pulse typeck_module_with_libs(nodes: ref Vec<Node>, module: int, lib_names: ref 
             shadow is_flux: bool = node.kind == ND_SHADOW && node.value % 2 == 1
             shadow is_const: bool = node.kind == ND_ATOM && node.assoc == 1
             if closure_valued && is_flux {
-                diag_emit(diags, "XP2063", "a closure cannot be stored in a `flux` yet", node.lo, node.hi)
+                diag_emit_col(diags, "XP2063", "a closure cannot be stored in a `flux` yet", node.lo, node.hi, node.text.len(), "bind it with `atom`/`shadow` inside a pulse, store it in a forge field or a Vec, or use a named pulse", 0)
             } else { if closure_valued && is_const {
-                diag_emit(diags, "XP2063", "a closure cannot be stored in a `const` yet", node.lo, node.hi)
+                diag_emit_col(diags, "XP2063", "a closure cannot be stored in a `const` yet", node.lo, node.hi, node.text.len(), "bind it with `atom`/`shadow` inside a pulse, store it in a forge field or a Vec, or use a named pulse", 0)
             } else { if has_main && node.value < 2 && (closure_valued || (node.a >= 0 && nodes.get(node.a).kind == ND_IDENT && defs_pulse(ctx.db, nodes.get(node.a).text) >= 0)) {
-                diag_emit(diags, "XP2061", f"top-level closure `{node.text}` cannot be used with an explicit `pulse main`", node.lo, node.hi)
+                diag_emit_col(diags, "XP2061", f"top-level closure `{node.text}` cannot be used with an explicit `pulse main`", node.lo, node.hi, node.text.len(), "top-level statements do not run when `pulse main` exists; move the closure inside `main`, or make it a named pulse", 0)
             } } }
             tc_binding(ctx, nodes, item, diags)
         }
