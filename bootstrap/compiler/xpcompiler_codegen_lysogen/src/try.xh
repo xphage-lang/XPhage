@@ -94,6 +94,10 @@ pulse lys_try_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         lys_fail(ctx, "try operator (?) in f-string interpolation")
         return ""
     }
+    if ctx.in_finally > 0 {
+        lys_fail(ctx, "try operator (?) escaping a finally block (XP2079)")
+        return ""
+    }
     atom operand_ty: str = lys_expr_type(ctx, nodes, node.a)
     atom ret_ty: str = ctx.ret_ty
     atom op_kind: int = lys_try_kind(ctx, operand_ty)
@@ -159,6 +163,16 @@ pulse lys_try_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
         if ctx.error != "" { return "" }
     }
     lys_pop_into(ctx, LYS_RAX)
+    if ctx.vor_finally.len() > 0 {
+        // Propagation is a return: finally blocks it
+        // crosses run first, the failure value already
+        // rebuilt and parked in a slot across them.
+        atom save_slot: int = lys_new_slot(ctx)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(save_slot))
+        lys_exit_finallys(ctx, nodes, 1)
+        if ctx.error != "" { return "" }
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(save_slot))
+    }
     lys_jmp(ctx, ctx.ret_label)
     lys_bind_label(ctx, ok_label)
     lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(operand_slot))
