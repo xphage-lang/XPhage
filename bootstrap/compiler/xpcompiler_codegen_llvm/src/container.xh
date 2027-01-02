@@ -42,8 +42,10 @@
 // (XP2059/XP2078, already diagnosed by the front end);
 // a float or container Map key / Set element (stage 0
 // XP2074, not yet a front-end diagnostic) fails loudly
-// by name here, as does a closure/tuple/sized element
-// type this backend does not cover yet.
+// by name here, as does a tuple/sized element type this
+// backend does not cover yet. A closure element/value
+// (closure.xh) copies as a fresh box over the shared
+// environment, so mutated captures stay shared.
 
 // ---- type shape --------------------------------------------
 
@@ -61,10 +63,11 @@ pulse llvm_is_container(ty: str) -> bool {
     return llvm_container_kind(ty) != ""
 }
 
-// A heap value: a forge/enum aggregate or a container.
-// Both ride as a ptr and deep-copy on every value store.
+// A heap value: a forge/enum aggregate, a container or
+// a closure box. All ride as a ptr and copy on every
+// value store (a closure copy shares its environment).
 pulse llvm_is_heap(ctx: ref LlvmCtx, ty: str) -> bool {
-    return llvm_is_aggregate(ctx, ty) || llvm_is_container(ty)
+    return llvm_is_aggregate(ctx, ty) || llvm_is_container(ty) || llvm_is_closure_type(ty)
 }
 
 // Raw argument type texts of a container type (one for
@@ -94,6 +97,7 @@ pulse llvm_container_args(ty: str) -> Vec<str> {
 pulse llvm_normalize_type(ty: str) -> str {
     atom scalar: str = llvm_canon_type(ty)
     if scalar != "" { return scalar }
+    if llvm_is_closure_type(ty) { return llvm_normalize_closure(ty) }
     atom kind: str = llvm_container_kind(ty)
     if kind != "" {
         atom args: Vec<str> = llvm_container_args(ty)
@@ -205,6 +209,9 @@ pulse llvm_validate_type(ctx: mut_ref LlvmCtx, ty: str, path: str, in_container:
             return f"{kind}<{canon_args.get(0)}>"
         }
         return f"Map<{canon_args.get(0)},{canon_args.get(1)}>"
+    }
+    if llvm_is_closure_type(ty) {
+        return llvm_closure_canon(ctx, ty, path)
     }
     atom bare: str = llvm_bare_type(ty)
     if llvm_is_aggregate(ctx, bare) {
