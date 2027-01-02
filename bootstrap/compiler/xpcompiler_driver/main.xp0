@@ -515,12 +515,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         return 0
     }
     if session.emit_obj {
-        atom emitted_obj: LysogenResult = lysogen_emit_module(nodes, summary.module, body)
-        if emitted_obj.error != "" {
-            eprint(f"xpcompiler: --backend=lysogen does not support {emitted_obj.error} yet\n")
-            return 1
-        }
-        return driver_finish_lysogen(emitted_obj.bytes, session)
+        return driver_emit_lysogen(nodes, summary.module, body, session)
     }
     if session.emit_xil {
         if session.emit_llvm {
@@ -539,12 +534,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         return 0
     }
     if session.emit_obj {
-        atom emitted_obj: LysogenResult = lysogen_emit_module(nodes, summary.module, body)
-        if emitted_obj.error != "" {
-            eprint(f"xpcompiler: --backend=lysogen does not support {emitted_obj.error} yet\n")
-            return 1
-        }
-        return driver_finish_lysogen(emitted_obj.bytes, session)
+        return driver_emit_lysogen(nodes, summary.module, body, session)
     }
     atom emitted: XilResult = xil_emit_module(nodes, summary.module, body)
         if emitted.error != "" {
@@ -566,7 +556,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
 // build / --version / --help / --explain / --libs mirror stage
 // 0's driver spelling and output shape for the surface
 // xpcompiler implements. fmt/doc/lsp/repl/split and the
-// llvm/lysogen backends are not ported yet and fail loudly
+// unported backends fail loudly
 // as unknown options instead of pretending.
 
 pulse driver_shell_quote(path: str) -> str {
@@ -754,21 +744,87 @@ pulse driver_finish_build_llvm(code: str, session: Session) -> int {
     return 0
 }
 
-// Write a Lysogen ELF object; for `build`, link it with
-// the system cc, libc/libm and the xprt runtime when the
-// object references it (the object stays next to
-// the output as <output>.o, as the XIL backend leaves its
-// generated C++). For --emit=obj the object itself is the
-// output.
-pulse driver_finish_lysogen(bytes: ref Vec<int>, session: Session) -> int {
-    shadow content: str = ""
-    shadow i: int = 0
-    while i < bytes.len() {
-        content = content + str_from_byte(bytes.get(i))
-        i += 1
+// The Lysogen platform a build target names, as a linker
+// platform code; -1 when the target is a system-driver
+// platform (x86_64 BSD/Android, macOS, Windows), where
+// stage 0 emits an ELF object and uses the system linker.
+pulse driver_lysogen_platform(session: Session) -> int {
+    if session.target == "" { return LNK_PLATFORM_LINUX_GNU }
+    atom platform: str = target_platform(session.target)
+    if platform == "linux-gnu" { return LNK_PLATFORM_LINUX_GNU }
+    if platform == "linux-musl" { return LNK_PLATFORM_LINUX_MUSL }
+    return -1
+}
+
+// Whether this Lysogen emission is an XCU object: an
+// explicit --emit=xcu, or a build for a Linux platform,
+// which stage 0 links itself from XCU. --emit=obj and
+// system-driver builds are ELF objects.
+pulse driver_lysogen_wants_xcu(session: Session) -> bool {
+    if session.emit_xcu { return true }
+    if session.command == "build" && driver_lysogen_platform(session) >= 0 { return true }
+    return false
+}
+
+pulse driver_emit_lysogen(nodes: ref Vec<Node>, module: int, body: ref MirBody, session: Session) -> int {
+    atom want_xcu: bool = driver_lysogen_wants_xcu(session)
+    shadow emitted: LysogenResult = spawn LysogenResult {}
+    if want_xcu {
+        emitted = lysogen_emit_xcu_module(nodes, module, body)
+    } else {
+        emitted = lysogen_emit_module(nodes, module, body)
     }
-    shadow obj: str = session.output
-    if session.command == "build" { obj = f"{session.output}.o" }
+    if emitted.error != "" {
+        eprint(f"xpcompiler: --backend=lysogen does not support {emitted.error} yet\n")
+        return 1
+    }
+    return driver_finish_lysogen(emitted.bytes, session, want_xcu)
+}
+
+// The xprt runtime archive for the Lysogen linker:
+// $XPHAGE_CROSS_XPRT / $XPHAGE_XPRT, then the in-tree
+// archive, then $XPHAGE_HOME; a bare runtime object is
+// the fallback (the linker takes ELF objects too).
+pulse driver_find_xprt_archive() -> str {
+    shadow candidates: Vec<str> = spawn Vec<str> {}
+    probe os_env_get("XPHAGE_CROSS_XPRT") {
+        diverge Option.Some(v) -> { if v != "" { candidates.push(v) } }
+        diverge Option.None -> { }
+    }
+    probe os_env_get("XPHAGE_XPRT") {
+        diverge Option.Some(v) -> { if v != "" { candidates.push(v) } }
+        diverge Option.None -> { }
+    }
+    candidates.push("xprt/libxprt.a")
+    candidates.push("build/xprt/libxprt.a")
+    shadow home: str = ""
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(v) -> { home = v }
+        diverge Option.None -> { }
+    }
+    if home != "" {
+        candidates.push(f"{home}/lib/libxprt.a")
+        candidates.push(f"{home}/xprt/libxprt.a")
+    }
+    shadow ci: int = 0
+    while ci < candidates.len() {
+        if io_exists(candidates.get(ci)) { return candidates.get(ci) }
+        ci += 1
+    }
+    return driver_find_xprt()
+}
+
+// Write the Lysogen object next to the output as
+// <output>.xcu / <output>.o (stage 0 appends the
+// extension even when -o already carries it). For a
+// Linux build the Lysogen linker links the XCU object
+// with the xprt archive itself -- no system cc; for a
+// system-driver platform the ELF object links with $CC,
+// as stage 0 does there.
+pulse driver_finish_lysogen(bytes: ref Vec<int>, session: Session, is_xcu: bool) -> int {
+    atom content: str = str_from_bytes(bytes)
+    shadow obj: str = f"{session.output}.o"
+    if is_xcu { obj = f"{session.output}.xcu" }
     probe io_write(obj, content) {
         diverge Result.Ok(n) -> { }
         diverge Result.Err(e) -> {
@@ -777,6 +833,9 @@ pulse driver_finish_lysogen(bytes: ref Vec<int>, session: Session) -> int {
         }
     }
     if session.command != "build" { return 0 }
+    if is_xcu {
+        return driver_link_lysogen_build(obj, session)
+    }
     shadow cc: str = "cc"
     probe os_env_get("CC") {
         diverge Option.Some(v) -> { if v != "" { cc = v } }
@@ -790,6 +849,85 @@ pulse driver_finish_lysogen(bytes: ref Vec<int>, session: Session) -> int {
         eprint(f"linking failed. Check: {obj}\n")
         return 1
     }
+    return 0
+}
+
+// Own-linker build: XCU object + xprt archive, with
+// stage 0's link-argument handling (--needed= replaces
+// the DT_NEEDED defaults, -lfoo appends libfoo.so except
+// the platform-covered names, -Ldir feeds copy-relocation
+// sizing, .a/.o/.xcu inputs join the link, a .so path
+// contributes its soname and directory).
+pulse driver_link_lysogen_build(obj: str, session: Session) -> int {
+    atom xprt: str = driver_find_xprt_archive()
+    if xprt == "" {
+        eprint("lysogen: cannot find xprt runtime archive (xprt/libxprt.a under $XPHAGE_HOME, the install tree, or ./) — run `make xprt` in a source checkout\n")
+        return 1
+    }
+    shadow inputs: Vec<str> = spawn Vec<str> {}
+    inputs.push(obj)
+    inputs.push(xprt)
+    atom numeric: str = driver_xprt_numeric_sibling(xprt)
+    if numeric != "" { inputs.push(numeric) }
+    shadow opts: LinkOptions = spawn LinkOptions {}
+    opts.output = session.output
+    opts.entry = "main"
+    opts.platform = driver_lysogen_platform(session)
+    opts.verbose = session.verbose
+    opts.lib_dirs = lnk_default_lib_dirs()
+    shadow i: int = 0
+    while i < session.link_libs.len() {
+        atom lib: str = session.link_libs.get(i)
+        if str_starts_with(lib, "--needed=") {
+            opts.needed.push(lib.slice(9, lib.len()))
+        } else { if str_starts_with(lib, "-l") && lib.len() > 2 {
+            atom name: str = lib.slice(2, lib.len())
+            if name != "c" && name != "m" && name != "pthread" && name != "thr" && name != "dl" {
+                opts.extra_needed.push(f"lib{name}.so")
+            }
+        } else { if str_starts_with(lib, "-L") && lib.len() > 2 {
+            atom dir: str = lib.slice(2, lib.len())
+            shadow dirs: Vec<str> = spawn Vec<str> {}
+            dirs.push(dir)
+            shadow di: int = 0
+            while di < opts.lib_dirs.len() {
+                dirs.push(opts.lib_dirs.get(di))
+                di += 1
+            }
+            opts.lib_dirs = dirs
+            opts.sysroot_dirs.push(dir)
+        } else { if str_ends_with(lib, ".so") {
+            shadow slash: int = -1
+            shadow ci: int = 0
+            while ci < lib.len() {
+                if lib.byte_at(ci) == 47u8 { slash = ci }
+                ci += 1
+            }
+            opts.extra_needed.push(lib.slice(slash + 1, lib.len()))
+            if slash > 0 {
+                shadow dirs: Vec<str> = spawn Vec<str> {}
+                dirs.push(lib.slice(0, slash))
+                shadow di: int = 0
+                while di < opts.lib_dirs.len() {
+                    dirs.push(opts.lib_dirs.get(di))
+                    di += 1
+                }
+                opts.lib_dirs = dirs
+            }
+        } else { if str_contains(lib, ".a") || str_contains(lib, ".o") || str_contains(lib, ".xcu") {
+            inputs.push(lib)
+        } else {
+            eprint(f"lysogen: unsupported link argument '{lib}' for the Lysogen linker\n")
+            return 1
+        } } } } }
+        i += 1
+    }
+    atom linked: LinkResult = lnk_link_executable(inputs, opts)
+    if !linked.success {
+        eprint(f"{linked.error} (object: {obj})\n")
+        return 1
+    }
+    if linked.verbose_line != "" { eprint(f"{linked.verbose_line}\n") }
     return 0
 }
 
@@ -812,11 +950,12 @@ pulse driver_help() -> int {
     beam "  xpcompiler --emit=xil <files...>       Emit generated C++ (XIL backend)"
     beam "  xpcompiler --emit=llvm <files...>      Emit LLVM IR (LLVM backend)"
     beam "  xpcompiler build --backend=llvm <files...>  Compile via LLVM IR + clang"
-    beam "  xpcompiler build --backend=lysogen <files...>  Compile via the Lysogen native backend (x86_64 ELF object + cc link)"
-    beam "  xpcompiler --emit=obj -o <obj> <files...>      Emit a Lysogen ELF relocatable object"
+    beam "  xpcompiler build --backend=lysogen <files...>  Compile via the Lysogen native backend (XCU object + own linker, no cc)"
+    beam "  xpcompiler --emit=obj -o <obj> <files...>      Emit a Lysogen ELF relocatable object (<obj>.o)"
+    beam "  xpcompiler --emit=xcu -o <obj> <files...>      Emit a Lysogen XCU object (<obj>.xcu)"
     beam "  xpcompiler build --backend=llvm --target=<triple> <files...>  Cross-compile via clang --target (wasm needs XPHAGE_WASI_SDK + wasm xprt)"
     beam "  xpcompiler build --backend=lysogen --target=x86_64-unknown-linux-gnu <files...>  Lysogen target triple (x86_64 today; AArch64 fails loudly)"
-    beam "  xpcompiler link -o <out> <objs/archives...> [-lfoo]  Link ELF objects/archives (XCU/own linker not ported yet)"
+    beam "  xpcompiler link -o <out> <objs/archives...> [-lfoo]  Lysogen linker: XCU/ELF objects + archives -> ELF executable (--platform=linux-gnu|linux-musl|android|freebsd|netbsd|openbsd, --interp=PATH, --needed=SONAME)"
     beam "  xpcompiler --allocation-report <files...>  Escape-class report"
     beam "  xpcompiler --unsafe-report <files...>    Trust-zone unsafe-surface report"
     beam "  xpcompiler --layout-report <files...>    Layout + check-elimination report"
@@ -1059,13 +1198,11 @@ pulse main() -> int {
         return driver_lsp()
     }
     if session.command == "backend_unsupported" {
-        if session.backend == "xcu" {
-            eprint("xpcompiler: --emit=xcu is not ported yet (the Lysogen XCU format and linker are a later chunk; --emit=obj emits the ELF object)\n")
-        } else { if session.backend == "ir" {
+        if session.backend == "ir" {
             eprint("xpcompiler: --emit=ir is not ported yet (the XPIR text dump is a later chunk; --dump-mir dumps the MIR CFG)\n")
         } else {
             eprint(f"xpcompiler: --backend={session.backend} is not ported yet (xil, lysogen and llvm are the bootstrap backends)\n")
-        } }
+        }
         return 2
     }
     if session.command == "unknown" {
@@ -1190,6 +1327,26 @@ pulse driver_emit_multi(session: Session, lib_names: ref Vec<str>) -> int {
         i += 1
     }
     if errors > 0 { return 1 }
+    atom target_error: str = driver_target_error(session)
+    if target_error != "" {
+        eprint(f"{target_error}\n")
+        return 1
+    }
+    if session.emit_obj {
+        return driver_emit_lysogen(nodes, summary.module, body, session)
+    }
+    if session.emit_llvm {
+        atom emitted_llvm: LlvmResult = llvm_emit_module(nodes, summary.module, body)
+        if emitted_llvm.error != "" {
+            eprint(f"xpcompiler: --emit=llvm does not support {emitted_llvm.error} yet\n")
+            return 1
+        }
+        if session.command == "build" {
+            return driver_finish_build_llvm(emitted_llvm.code, session)
+        }
+        beam emitted_llvm.code
+        return 0
+    }
     atom emitted: XilResult = xil_emit_module(nodes, summary.module, body)
     if emitted.error != "" {
         eprint(f"xpcompiler: --emit=xil does not support {emitted.error} yet\n")
@@ -1283,79 +1440,61 @@ pulse driver_target_error(session: Session) -> str {
 
 // `xpcompiler link -o <out> [--platform=...] [--interp=...]
 // [--needed=SONAME] [--entry=...] <objs/archives...> [-lfoo]
-// [-Ldir]` -- stage 0's Lysogen linker surface. ELF inputs
-// link with the system cc (the same link the Lysogen
-// backend's build performs); XCU inputs, non-host platforms
-// and AArch64 objects need stage 0's own linker, which is
-// not ported yet, and fail loudly by name.
+// [-Ldir]` -- stage 0's Lysogen linker: XCU and ELF64
+// relocatable objects plus ar archives (members pulled
+// only when they define a currently-undefined symbol)
+// link into a dynamically linked ELF64 executable with
+// no system cc/ld, for the inputs' architecture
+// (x86_64 Linux glibc/musl; AArch64 every platform).
 pulse driver_link(session: Session) -> int {
+    shadow opts: LinkOptions = spawn LinkOptions {}
+    opts.output = session.output
+    opts.entry = "main"
+    if session.link_entry != "" { opts.entry = session.link_entry }
+    opts.interp = session.link_interp
+    opts.needed = session.link_needed
+    opts.verbose = session.verbose
+    opts.lib_dirs = lnk_default_lib_dirs()
+    if session.link_platform != "" {
+        atom platform: int = lnk_parse_platform(session.link_platform)
+        if platform < 0 {
+            eprint(f"\x1b[1;31m[error]\x1b[0m unknown --platform '{session.link_platform}' (linux-gnu, linux-musl, android, freebsd, netbsd, openbsd)\n")
+            return 1
+        }
+        opts.platform = platform
+    }
     if session.inputs.len() == 0 || !session.output_set {
         eprint("\x1b[1;31m[error]\x1b[0m usage: xpcompiler link -o <out> <objs/archives...> [-lfoo]\n")
         return 1
     }
-    if session.link_platform != "" && session.link_platform != "linux-gnu" {
-        eprint(f"xpcompiler: link --platform={session.link_platform} is not ported yet (the Lysogen own linker emits {session.link_platform} ELF; xpcompiler links host ELF with the system cc today)\n")
-        return 1
-    }
     shadow i: int = 0
-    while i < session.inputs.len() {
-        atom input: str = session.inputs.get(i)
-        if !io_exists(input) {
-            eprint(f"\x1b[1;31m[error]\x1b[0m lysogen link: cannot read {input}\n")
-            return 1
-        }
-        if str_ends_with(input, ".xcu") {
-            eprint(f"xpcompiler: link {input}: the Lysogen XCU format and own linker are not ported yet (link ELF objects/archives, or use stage 0)\n")
-            return 1
-        }
-        shadow head: str = ""
-        probe io_read(input) {
-            diverge Result.Ok(text) -> { head = text }
-            diverge Result.Err(e) -> { head = "" }
-        }
-        if head.len() >= 20 && cast(head.byte_at(0), int) == 127 && head.slice(1, 4) == "ELF" {
-            atom machine: int = cast(head.byte_at(18), int) + cast(head.byte_at(19), int) * 256
-            if machine == 183 {
-                eprint(f"xpcompiler: link {input}: AArch64 objects need the Lysogen own linker, which is not ported yet (host x86_64 ELF links today)\n")
-                return 1
+    while i < session.link_libs.len() {
+        atom lib: str = session.link_libs.get(i)
+        if str_starts_with(lib, "-l") && lib.len() > 2 {
+            atom name: str = lib.slice(2, lib.len())
+            if name != "c" && name != "m" && name != "pthread" && name != "thr" && name != "dl" {
+                opts.extra_needed.push(f"lib{name}.so")
             }
-            if machine != 62 {
-                eprint(f"xpcompiler: link {input}: ELF machine {machine} is not ported yet (host x86_64 ELF links today)\n")
-                return 1
+        } else { if str_starts_with(lib, "-L") && lib.len() > 2 {
+            atom dir: str = lib.slice(2, lib.len())
+            shadow dirs: Vec<str> = spawn Vec<str> {}
+            dirs.push(dir)
+            shadow di: int = 0
+            while di < opts.lib_dirs.len() {
+                dirs.push(opts.lib_dirs.get(di))
+                di += 1
             }
-        }
+            opts.lib_dirs = dirs
+            opts.sysroot_dirs.push(dir)
+        } }
         i += 1
     }
-    shadow cc: str = "cc"
-    probe os_env_get("CC") {
-        diverge Option.Some(v) -> { if v != "" { cc = v } }
-        diverge Option.None -> { }
-    }
-    shadow cmd: str = cc
-    i = 0
-    while i < session.inputs.len() {
-        cmd = f"{cmd} {driver_shell_quote(session.inputs.get(i))}"
-        i += 1
-    }
-    cmd = f"{cmd}{driver_link_libs(session)}"
-    i = 0
-    while i < session.link_needed.len() {
-        cmd = f"{cmd} -Wl,--no-as-needed -l:{session.link_needed.get(i)}"
-        i += 1
-    }
-    if session.link_entry != "" {
-        cmd = f"{cmd} -Wl,-e,{session.link_entry}"
-    }
-    if session.link_interp != "" {
-        cmd = f"{cmd} -Wl,--dynamic-linker,{session.link_interp}"
-    }
-    cmd = f"{cmd} -o {driver_shell_quote(session.output)}"
-    if session.verbose { eprint(f"[link] {cmd}\n") }
-    atom rc: int = os_exec(cmd)
-    if rc != 0 {
-        eprint(f"\x1b[1;31m[error]\x1b[0m lysogen link: {cc} exited {rc}\n")
+    atom linked: LinkResult = lnk_link_executable(session.inputs, opts)
+    if !linked.success {
+        eprint(f"\x1b[1;31m[error]\x1b[0m {linked.error}\n")
         return 1
     }
+    if linked.verbose_line != "" { eprint(f"{linked.verbose_line}\n") }
     beam f"\x1b[1;32m[ok]\x1b[0m {session.output}  (lysogen link)"
     return 0
 }
