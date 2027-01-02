@@ -1,0 +1,711 @@
+// xpcompiler_mir_build/xpir_expr -- XPIR expression
+// lowering, stage 0's ir_lower shapes: literals (sized
+// typed operands), f-strings through xp_to_string, binary
+// and short-circuit logic, calls (named, generic,
+// method, associated, container, closure), spawn, field
+// and index places, enum construction, pipeline, cast,
+// propagate and closure/pulse-value materialisation.
+// Type text is tracked alongside so dispatch matches
+// stage 0's resolve_expr_type decisions.
+
+pulse xpir_str_operand(text: str) -> str {
+    shadow inner: str = text
+    if inner.len() >= 2 && inner.byte_at(0) == 34u8 {
+        inner = inner.slice(1, inner.len() - 1)
+    }
+    shadow bytes: int = 0
+    shadow i: int = 0
+    while i < inner.len() {
+        if inner.byte_at(i) == 92u8 && i + 1 < inner.len() {
+            if inner.byte_at(i + 1) == 117u8 && i + 2 < inner.len() && inner.byte_at(i + 2) == 123u8 {
+                while i < inner.len() && inner.byte_at(i) != 125u8 { i += 1 }
+            } else {
+                i += 1
+            }
+        }
+        bytes += 1
+        i += 1
+    }
+    // Stage 0 renders control escapes in octal in the dump.
+    shadow rendered: str = ""
+    shadow ri: int = 0
+    while ri < inner.len() {
+        if inner.byte_at(ri) == 92u8 && ri + 1 < inner.len() {
+            atom esc: int = cast(inner.byte_at(ri + 1), int)
+            shadow octal: str = ""
+            if esc == 110 { octal = "\\012" }
+            if esc == 116 { octal = "\\011" }
+            if esc == 114 { octal = "\\015" }
+            if esc == 118 { octal = "\\013" }
+            if esc == 102 { octal = "\\014" }
+            if esc == 98 { octal = "\\010" }
+            if esc == 97 { octal = "\\007" }
+            if esc == 48 { octal = "\\000" }
+            if esc == 117 && ri + 2 < inner.len() && inner.byte_at(ri + 2) == 123u8 {
+                shadow value: int = 0
+                shadow rj: int = ri + 3
+                while rj < inner.len() && inner.byte_at(rj) != 125u8 {
+                    atom digit: int = cast(inner.byte_at(rj), int)
+                    if digit >= 48 && digit <= 57 { value = value * 16 + digit - 48 }
+                    if digit >= 97 && digit <= 102 { value = value * 16 + digit - 87 }
+                    if digit >= 65 && digit <= 70 { value = value * 16 + digit - 55 }
+                    rj += 1
+                }
+                if value < 32 {
+                    rendered = f"{rendered}\\{value / 64}{(value / 8) % 8}{value % 8}"
+                } else {
+                    rendered = f"{rendered}{inner.slice(ri, rj + 1)}"
+                }
+                ri = rj + 1
+            } else { if octal != "" {
+                rendered = f"{rendered}{octal}"
+                ri += 2
+            } else {
+                rendered = f"{rendered}{inner.slice(ri, ri + 2)}"
+                ri += 2
+            } }
+        } else {
+            rendered = f"{rendered}{inner.slice(ri, ri + 1)}"
+            ri += 1
+        }
+    }
+    return f"std::string(\"{rendered}\", {bytes})"
+}
+
+pulse xpir_char_operand(text: str) -> str {
+    shadow inner: str = text
+    if inner.len() >= 2 && inner.byte_at(0) == 39u8 {
+        inner = inner.slice(1, inner.len() - 1)
+    }
+    if inner.len() >= 2 && inner.byte_at(0) == 92u8 {
+        atom esc: int = cast(inner.byte_at(1), int)
+        if esc == 110 { return "10@char" }
+        if esc == 116 { return "9@char" }
+        if esc == 114 { return "13@char" }
+        if esc == 118 { return "11@char" }
+        if esc == 102 { return "12@char" }
+        if esc == 98 { return "8@char" }
+        if esc == 97 { return "7@char" }
+        if esc == 48 { return "0@char" }
+        if esc == 117 && inner.len() > 3 && inner.byte_at(2) == 123u8 {
+            shadow value: int = 0
+            shadow ci: int = 3
+            while ci < inner.len() && inner.byte_at(ci) != 125u8 {
+                atom digit: int = cast(inner.byte_at(ci), int)
+                if digit >= 48 && digit <= 57 { value = value * 16 + digit - 48 }
+                if digit >= 97 && digit <= 102 { value = value * 16 + digit - 87 }
+                if digit >= 65 && digit <= 70 { value = value * 16 + digit - 55 }
+                ci += 1
+            }
+            return f"{value}@char"
+        }
+        return f"{esc}@char"
+    }
+    if inner.len() > 0 {
+        atom b0: int = cast(inner.byte_at(0), int)
+        if b0 < 128 { return f"{b0}@char" }
+        if b0 >= 240 && inner.len() >= 4 {
+            atom cp: int = (b0 - 240) * 262144 + (cast(inner.byte_at(1), int) - 128) * 4096 + (cast(inner.byte_at(2), int) - 128) * 64 + (cast(inner.byte_at(3), int) - 128)
+            return f"{cp}@char"
+        }
+        if b0 >= 224 && inner.len() >= 3 {
+            atom cp: int = (b0 - 224) * 4096 + (cast(inner.byte_at(1), int) - 128) * 64 + (cast(inner.byte_at(2), int) - 128)
+            return f"{cp}@char"
+        }
+        if inner.len() >= 2 {
+            atom cp: int = (b0 - 192) * 64 + (cast(inner.byte_at(1), int) - 128)
+            return f"{cp}@char"
+        }
+    }
+    return "0@char"
+}
+
+pulse xpir_binary_op(op: str) -> str {
+    if op == "+" { return "add" }
+    if op == "-" { return "sub" }
+    if op == "*" { return "mul" }
+    if op == "/" { return "div" }
+    if op == "%" { return "mod" }
+    if op == "==" { return "eq" }
+    if op == "!=" { return "ne" }
+    if op == "<" { return "lt" }
+    if op == ">" { return "gt" }
+    if op == "<=" { return "le" }
+    if op == ">=" { return "ge" }
+    if op == "<<" || op == ">>" || op == "&" || op == "|" || op == "^" { return "add" }
+    return ""
+}
+
+// Split a closure type text into parameter types and the
+// return type ("" when not a closure type).
+pulse xpir_fn_parts(text: str, params: mut_ref Vec<str>) -> str {
+    atom t: str = xpir_strip_qual(xpir_norm_ty(text))
+    if !str_starts_with(t, "pulse(") { return "" }
+    shadow depth: int = 0
+    shadow close: int = -1
+    shadow i: int = 5
+    while i < t.len() && close < 0 {
+        atom b: int = cast(t.byte_at(i), int)
+        if b == 40 { depth += 1 }
+        if b == 41 {
+            depth -= 1
+            if depth == 0 { close = i }
+        }
+        i += 1
+    }
+    if close < 0 { return "" }
+    if close > 6 { tc_split_payload(t.slice(6, close), params) }
+    atom arrow: int = str_find(t.slice(close, t.len()), "->")
+    if arrow < 0 { return "void" }
+    return xpir_norm_ty(t.slice(close + arrow + 2, t.len()))
+}
+
+pulse xpir_fn_ty(params: ref Vec<str>, ret: str) -> str {
+    shadow out: str = "pulse("
+    shadow i: int = 0
+    while i < params.len() {
+        if i > 0 { out = f"{out}, " }
+        out = f"{out}{xpir_norm_ty(params.get(i))}"
+        i += 1
+    }
+    return f"{out}) -> {xpir_norm_ty(ret)}"
+}
+
+// Unify a written pattern type against an actual type,
+// binding generic parameters in names/vals.
+pulse xpir_unify_pattern(ctx: ref XpirCtx, pattern: str, actual: str, names: mut_ref Vec<str>, vals: mut_ref Vec<str>) -> int {
+    atom pat: str = xpir_strip_qual(xpir_norm_ty(pattern))
+    atom act: str = xpir_strip_qual(xpir_norm_ty(actual))
+    if pat == "" || act == "" { return 0 }
+    shadow i: int = 0
+    while i < names.len() {
+        if names.get(i) == pat {
+            if i < vals.len() && vals.get(i) == "" && act != pat {
+                vals.set(i, act)
+            }
+            return 1
+        }
+        i += 1
+    }
+    if str_starts_with(pat, "pulse(") && str_starts_with(act, "pulse(") {
+        shadow pat_params: Vec<str> = spawn Vec<str> {}
+        atom pat_ret: str = xpir_fn_parts(pat, pat_params)
+        shadow act_params: Vec<str> = spawn Vec<str> {}
+        atom act_ret: str = xpir_fn_parts(act, act_params)
+        shadow j: int = 0
+        while j < pat_params.len() && j < act_params.len() {
+            xpir_unify_pattern(ctx, pat_params.get(j), act_params.get(j), names, vals)
+            j += 1
+        }
+        xpir_unify_pattern(ctx, pat_ret, act_ret, names, vals)
+        return 1
+    }
+    if str_starts_with(pat, "(") && str_starts_with(act, "(") {
+        shadow pat_elems: Vec<str> = spawn Vec<str> {}
+        tc_split_payload(pat.slice(1, pat.len() - 1), pat_elems)
+        shadow act_elems: Vec<str> = spawn Vec<str> {}
+        tc_split_payload(act.slice(1, act.len() - 1), act_elems)
+        shadow j: int = 0
+        while j < pat_elems.len() && j < act_elems.len() {
+            xpir_unify_pattern(ctx, pat_elems.get(j), act_elems.get(j), names, vals)
+            j += 1
+        }
+        return 1
+    }
+    shadow pat_args: Vec<str> = spawn Vec<str> {}
+    atom pat_head: str = xpir_type_args(pat, pat_args)
+    shadow act_args: Vec<str> = spawn Vec<str> {}
+    atom act_head: str = xpir_type_args(act, act_args)
+    if pat_args.len() > 0 && pat_head == act_head {
+        shadow j: int = 0
+        while j < pat_args.len() && j < act_args.len() {
+            xpir_unify_pattern(ctx, pat_args.get(j), act_args.get(j), names, vals)
+            j += 1
+        }
+    }
+    return 1
+}
+
+// Signature parameter types of a pulse/method node.
+pulse xpir_sig_params(ctx: ref XpirCtx, nodes: ref Vec<Node>, sig_node: int, out: mut_ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < defs_sig_param_count(nodes, sig_node) {
+        shadow param: int = defs_sig_param_at(nodes, sig_node, i)
+        out.push(xpir_ty(ctx, nodes.get(param).aux))
+        i += 1
+    }
+    return out.len()
+}
+
+// Infer generic arguments for a call: explicit type
+// arguments first, then the expected return type, then
+// each argument against its parameter pattern.
+pulse xpir_infer_generics(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, sig_node: int, call_node: ref Node, arg_first: int, expected: str, base_names: ref Vec<str>, base_vals: ref Vec<str>, names: mut_ref Vec<str>, vals: mut_ref Vec<str>) -> int {
+    shadow i: int = 0
+    while i < base_names.len() {
+        names.push(base_names.get(i))
+        if i < base_vals.len() { vals.push(base_vals.get(i)) } else { vals.push("") }
+        i += 1
+    }
+    shadow own_names: Vec<str> = spawn Vec<str> {}
+    shadow own_bounds: Vec<str> = spawn Vec<str> {}
+    generics_parse(nodes.get(sig_node).generics, own_names, own_bounds)
+    shadow explicit: Vec<str> = spawn Vec<str> {}
+    generics_parse_args(call_node.generics, explicit)
+    i = 0
+    while i < own_names.len() {
+        names.push(own_names.get(i))
+        if i < explicit.len() {
+            vals.push(xpir_ty(ctx, explicit.get(i)))
+        } else {
+            shadow seeded: str = ""
+            shadow ci: int = 0
+            while ci < ctx.subst_names.len() {
+                if ctx.subst_names.get(ci) == own_names.get(i) { seeded = ctx.subst_vals.get(ci) }
+                ci += 1
+            }
+            vals.push(seeded)
+        }
+        i += 1
+    }
+    if expected != "" {
+        xpir_unify_pattern(ctx, xpir_ty(ctx, nodes.get(sig_node).aux), xpir_ty(ctx, expected), names, vals)
+    }
+    shadow params: Vec<str> = spawn Vec<str> {}
+    xpir_sig_params(ctx, nodes, sig_node, params)
+    shadow arg: int = arg_first
+    shadow position: int = 0
+    while arg >= 0 && position < params.len() {
+        atom want: str = xpir_apply_subst(params.get(position), names, vals)
+        atom actual: str = xpir_ty(ctx, xpir_expr_ty(ctx, nodes, arg, want))
+        xpir_unify_pattern(ctx, params.get(position), actual, names, vals)
+        position += 1
+        arg = nodes.get(arg).c
+    }
+    return names.len()
+}
+
+pulse xpir_subst_complete(names: ref Vec<str>, vals: ref Vec<str>) -> bool {
+    shadow i: int = 0
+    while i < names.len() {
+        if i >= vals.len() || vals.get(i) == "" { return false }
+        i += 1
+    }
+    return true
+}
+
+// The written type of an expression, for dispatch and
+// alloca comments. "" when the shape does not say.
+pulse xpir_expr_ty(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    if idx < 0 || idx >= nodes.len() { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT || node.kind == ND_FLOAT {
+        if node.aux != "" { return xpir_norm_ty(node.aux) }
+        atom suffix: str = tc_literal_suffix(node.text)
+        if suffix == "f" { return "f32" }
+        if suffix != "" { return xpir_norm_ty(suffix) }
+        if expected != "" && xpir_is_sized_ty(expected) { return xpir_strip_qual(xpir_norm_ty(expected)) }
+        if node.kind == ND_INT { return "int" }
+        return "float"
+    }
+    if node.kind == ND_STR { return "str" }
+    if node.kind == ND_CHAR { return "char" }
+    if node.kind == ND_BOOL { return "bool" }
+    if node.kind == ND_IDENT {
+        atom local: int = xpir_local_index(ctx, node.text)
+        if local >= 0 { return ctx.local_tys.get(local) }
+        atom global_idx: int = xpir_global_index(ctx, node.text)
+        if global_idx >= 0 { return ctx.global_tys.get(global_idx) }
+        atom pulse_node: int = defs_pulse(ctx.db, node.text)
+        if pulse_node >= 0 {
+            shadow params: Vec<str> = spawn Vec<str> {}
+            xpir_sig_params(ctx, nodes, pulse_node, params)
+            return xpir_fn_ty(params, xpir_ty(ctx, nodes.get(pulse_node).aux))
+        }
+        return ""
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "!" { return "bool" }
+        if node.text == "?" {
+            shadow inner: str = xpir_expr_ty(ctx, nodes, node.a, "")
+            shadow args: Vec<str> = spawn Vec<str> {}
+            atom head: str = xpir_type_args(inner, args)
+            if args.len() > 0 { return args.get(0) }
+            return ""
+        }
+        if node.text == "*" {
+            shadow inner: str = xpir_expr_ty(ctx, nodes, node.a, "")
+            if str_starts_with(inner, "*mut ") { return inner.slice(5, inner.len()) }
+            if str_starts_with(inner, "*const ") { return inner.slice(7, inner.len()) }
+            return ""
+        }
+        if node.text == "&" {
+            shadow inner: str = xpir_expr_ty(ctx, nodes, node.a, "")
+            if inner != "" { return f"*mut {inner}" }
+            return ""
+        }
+        return xpir_expr_ty(ctx, nodes, node.a, expected)
+    }
+    if node.kind == ND_BINARY {
+        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "&&" || node.text == "||" {
+            return "bool"
+        }
+        if node.text == ".." || node.text == "..=" {
+            shadow left: str = xpir_expr_ty(ctx, nodes, node.a, "")
+            if left == "" { left = "int" }
+            return f"Range<{left}>"
+        }
+        shadow left: str = xpir_expr_ty(ctx, nodes, node.a, expected)
+        atom right: str = xpir_expr_ty(ctx, nodes, node.b, expected)
+        if node.text == "+" && (left == "str" || right == "str") { return "str" }
+        if left == "float" && right == "int" { return "float" }
+        if left == "int" && right == "float" { return "float" }
+        if left != "" { return left }
+        return right
+    }
+    if node.kind == ND_SPAWN {
+        if node.text == "()" {
+            shadow elems: Vec<str> = spawn Vec<str> {}
+            shadow elem: int = node.a
+            while elem >= 0 {
+                shadow elem_ty: str = xpir_expr_ty(ctx, nodes, elem, "")
+                if elem_ty == "" { elem_ty = "auto" }
+                elems.push(elem_ty)
+                elem = nodes.get(elem).c
+            }
+            shadow out: str = "("
+            shadow i: int = 0
+            while i < elems.len() {
+                if i > 0 { out = f"{out}, " }
+                out = f"{out}{elems.get(i)}"
+                i += 1
+            }
+            return f"{out})"
+        }
+        if node.text == "[]" {
+            shadow elem_ty: str = ""
+            if node.a >= 0 { elem_ty = xpir_expr_ty(ctx, nodes, node.a, "") }
+            if elem_ty == "" && expected != "" {
+                shadow args: Vec<str> = spawn Vec<str> {}
+                if xpir_type_args(expected, args) == "Vec" && args.len() == 1 {
+                    elem_ty = args.get(0)
+                }
+            }
+            if elem_ty == "" { elem_ty = "auto" }
+            return f"Vec<{elem_ty}>"
+        }
+        return xpir_ty(ctx, node.text)
+    }
+    if node.kind == ND_CLOSURE {
+        shadow want_params: Vec<str> = spawn Vec<str> {}
+        shadow want_ret: str = ""
+        if expected != "" { want_ret = xpir_fn_parts(expected, want_params) }
+        shadow params: Vec<str> = spawn Vec<str> {}
+        shadow param: int = node.a
+        shadow position: int = 0
+        while param >= 0 {
+            atom param_node = nodes.get(param)
+            if param_node.aux != "" {
+                params.push(xpir_ty(ctx, param_node.aux))
+            } else { if position < want_params.len() {
+                params.push(want_params.get(position))
+            } else {
+                params.push("auto")
+            } }
+            position += 1
+            param = param_node.c
+        }
+        shadow ret: str = want_ret
+        if node.aux != "" { ret = xpir_ty(ctx, node.aux) }
+        if ret == "" {
+            if node.b >= 0 && nodes.get(node.b).kind != ND_BLOCK {
+                atom mark: int = ctx.local_names.len()
+                shadow pi: int = 0
+                shadow pnode: int = node.a
+                while pnode >= 0 && pi < params.len() {
+                    ctx.local_names.push(nodes.get(pnode).text)
+                    ctx.local_slots.push(f"%{nodes.get(pnode).text}")
+                    ctx.local_tys.push(params.get(pi))
+                    pi += 1
+                    pnode = nodes.get(pnode).c
+                }
+                ret = xpir_expr_ty(ctx, nodes, node.b, "")
+                xpir_truncate_locals(ctx, mark)
+            }
+            if ret == "" { ret = "auto" }
+        }
+        return xpir_fn_ty(params, ret)
+    }
+    if node.kind == ND_FIELD {
+        atom recv = nodes.get(node.a)
+        if recv.kind == ND_IDENT && xpir_local_index(ctx, recv.text) < 0 && xpir_global_index(ctx, recv.text) < 0 {
+            if defs_enum(ctx.db, recv.text) >= 0 || recv.text == "Option" || recv.text == "Result" {
+                if expected != "" && defs_type_head(expected) == recv.text { return xpir_norm_ty(expected) }
+                return recv.text
+            }
+            // Type::assoc as a value.
+            if node.assoc == 1 {
+                shadow impl_out: Vec<int> = spawn Vec<int> {}
+                atom method: int = xpir_find_method(ctx, nodes, recv.text, node.text, true, impl_out)
+                if method >= 0 {
+                    shadow params: Vec<str> = spawn Vec<str> {}
+                    xpir_sig_params(ctx, nodes, method, params)
+                    return xpir_fn_ty(params, xpir_ty(ctx, nodes.get(method).aux))
+                }
+            }
+            return ""
+        }
+        atom recv_ty: str = xpir_expr_ty(ctx, nodes, node.a, "")
+        atom bare: str = xpir_strip_qual(recv_ty)
+        if str_starts_with(bare, "(") {
+            shadow elems: Vec<str> = spawn Vec<str> {}
+            tc_split_payload(bare.slice(1, bare.len() - 1), elems)
+            atom index: int = tc_tuple_index(node.text)
+            if index >= 0 && index < elems.len() { return elems.get(index) }
+            return ""
+        }
+        shadow recv_args: Vec<str> = spawn Vec<str> {}
+        atom head: str = xpir_type_args(bare, recv_args)
+        atom forge_node: int = defs_forge(ctx.db, head)
+        if forge_node >= 0 {
+            atom field: int = defs_child(nodes, forge_node, node.text)
+            if field >= 0 {
+                shadow names: Vec<str> = spawn Vec<str> {}
+                shadow bounds: Vec<str> = spawn Vec<str> {}
+                generics_parse(nodes.get(forge_node).generics, names, bounds)
+                return xpir_apply_subst(xpir_ty(ctx, nodes.get(field).aux), names, recv_args)
+            }
+        }
+        return ""
+    }
+    if node.kind == ND_INDEX {
+        atom recv_ty: str = xpir_expr_ty(ctx, nodes, node.a, "")
+        shadow args: Vec<str> = spawn Vec<str> {}
+        atom head: str = xpir_type_args(recv_ty, args)
+        if head == "Vec" && args.len() == 1 { return args.get(0) }
+        if ty_is_simd_name(head) { return ty_simd_elem(head) }
+        return ""
+    }
+    if node.kind == ND_PIPELINE {
+        atom target = nodes.get(node.b)
+        if target.kind == ND_IDENT && xpir_local_index(ctx, target.text) < 0 {
+            atom pulse_node: int = defs_pulse(ctx.db, target.text)
+            if pulse_node >= 0 {
+                shadow names: Vec<str> = spawn Vec<str> {}
+                shadow vals: Vec<str> = spawn Vec<str> {}
+                shadow none: Vec<str> = spawn Vec<str> {}
+                xpir_infer_generics(ctx, nodes, pulse_node, node, node.a, expected, none, none, names, vals)
+                return xpir_apply_subst(xpir_ty(ctx, nodes.get(pulse_node).aux), names, vals)
+            }
+        }
+        atom target_ty: str = xpir_expr_ty(ctx, nodes, node.b, "")
+        shadow params: Vec<str> = spawn Vec<str> {}
+        return xpir_fn_parts(target_ty, params)
+    }
+    if node.kind == ND_CALL {
+        return xpir_call_ty(ctx, nodes, idx, expected)
+    }
+    if node.kind == ND_AMBIENT {
+        if node.text == "env" || node.text == "proc" { return "str" }
+        return ""
+    }
+    return ""
+}
+
+pulse xpir_call_ty(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    if callee.kind == ND_IDENT {
+        if callee.text == "cast" {
+            if node.b >= 0 && nodes.get(node.b).c >= 0 {
+                return xpir_norm_ty(nodes.get(nodes.get(node.b).c).text)
+            }
+            return ""
+        }
+        if callee.text == "panic" { return "auto" }
+        if ty_is_simd_name(callee.text) { return callee.text }
+        if callee.text == "decimal" || callee.text == "bigint" { return callee.text }
+        atom local: int = xpir_local_index(ctx, callee.text)
+        if local >= 0 {
+            shadow params: Vec<str> = spawn Vec<str> {}
+            return xpir_fn_parts(ctx.local_tys.get(local), params)
+        }
+        atom pulse_node: int = defs_pulse(ctx.db, callee.text)
+        if pulse_node >= 0 {
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow vals: Vec<str> = spawn Vec<str> {}
+            shadow none: Vec<str> = spawn Vec<str> {}
+            xpir_infer_generics(ctx, nodes, pulse_node, node, node.b, expected, none, none, names, vals)
+            return xpir_apply_subst(xpir_ty(ctx, nodes.get(pulse_node).aux), names, vals)
+        }
+        return ""
+    }
+    if callee.kind == ND_FIELD {
+        atom recv = nodes.get(callee.a)
+        if recv.kind == ND_IDENT && xpir_local_index(ctx, recv.text) < 0 && xpir_global_index(ctx, recv.text) < 0 {
+            if defs_enum(ctx.db, recv.text) >= 0 || recv.text == "Option" || recv.text == "Result" {
+                return xpir_variant_ty(ctx, nodes, idx, expected)
+            }
+            if callee.assoc == 1 {
+                shadow impl_out: Vec<int> = spawn Vec<int> {}
+                atom method: int = xpir_find_method(ctx, nodes, recv.text, callee.text, true, impl_out)
+                if method >= 0 {
+                    shadow base_names: Vec<str> = spawn Vec<str> {}
+                    shadow base_vals: Vec<str> = spawn Vec<str> {}
+                    xpir_method_subst(ctx, nodes, impl_out.get(0), recv.text, base_names, base_vals)
+                    shadow names: Vec<str> = spawn Vec<str> {}
+                    shadow vals: Vec<str> = spawn Vec<str> {}
+                    xpir_infer_generics(ctx, nodes, method, node, node.b, expected, base_names, base_vals, names, vals)
+                    return xpir_apply_subst(xpir_ty(ctx, nodes.get(method).aux), names, vals)
+                }
+            }
+            return ""
+        }
+        atom recv_ty: str = xpir_expr_ty(ctx, nodes, callee.a, "")
+        atom bare: str = xpir_strip_qual(recv_ty)
+        shadow recv_args: Vec<str> = spawn Vec<str> {}
+        atom head: str = xpir_type_args(bare, recv_args)
+        if head == "Vec" || head == "Map" || head == "Set" || head == "str" || ty_is_extended_name(head) {
+            return xpir_builtin_method_ty(head, callee.text, recv_args)
+        }
+        shadow impl_out: Vec<int> = spawn Vec<int> {}
+        atom method: int = xpir_find_method(ctx, nodes, bare, callee.text, false, impl_out)
+        if method >= 0 {
+            shadow base_names: Vec<str> = spawn Vec<str> {}
+            shadow base_vals: Vec<str> = spawn Vec<str> {}
+            xpir_method_subst(ctx, nodes, impl_out.get(0), bare, base_names, base_vals)
+            shadow names: Vec<str> = spawn Vec<str> {}
+            shadow vals: Vec<str> = spawn Vec<str> {}
+            xpir_infer_generics(ctx, nodes, method, node, node.b, expected, base_names, base_vals, names, vals)
+            return xpir_apply_subst(xpir_ty(ctx, nodes.get(method).aux), names, vals)
+        }
+        atom field_ty: str = xpir_expr_ty(ctx, nodes, node.a, "")
+        shadow params: Vec<str> = spawn Vec<str> {}
+        return xpir_fn_parts(field_ty, params)
+    }
+    atom callee_ty: str = xpir_expr_ty(ctx, nodes, node.a, "")
+    shadow params: Vec<str> = spawn Vec<str> {}
+    return xpir_fn_parts(callee_ty, params)
+}
+
+pulse xpir_builtin_method_ty(head: str, method: str, args: ref Vec<str>) -> str {
+    if head == "Vec" {
+        shadow elem: str = "auto"
+        if args.len() == 1 { elem = args.get(0) }
+        if method == "get" || method == "at" || method == "remove_at" || method == "set" || method == "pop" || method == "first" || method == "last" { return elem }
+        if method == "len" || method == "size" { return "int" }
+        if method == "is_empty" { return "bool" }
+        return "void"
+    }
+    if head == "Map" {
+        shadow key_ty: str = "auto"
+        shadow value_ty: str = "auto"
+        if args.len() == 2 { key_ty = args.get(0) value_ty = args.get(1) }
+        if method == "set" || method == "get" || method == "get_or" { return value_ty }
+        if method == "has" || method == "is_empty" { return "bool" }
+        if method == "remove" || method == "len" || method == "size" { return "int" }
+        if method == "keys" { return f"Vec<{key_ty}>" }
+        if method == "values" { return f"Vec<{value_ty}>" }
+        return "void"
+    }
+    if head == "Set" {
+        if method == "add" || method == "has" || method == "is_empty" { return "bool" }
+        if method == "remove" || method == "len" || method == "size" { return "int" }
+        if method == "to_vec" && args.len() == 1 { return f"Vec<{args.get(0)}>" }
+        return "void"
+    }
+    if head == "str" {
+        if method == "len" || method == "char_len_at" { return "int" }
+        if method == "byte_at" { return "u8" }
+        if method == "char_at" { return "char" }
+        if method == "slice" { return "str" }
+        return ""
+    }
+    if head == "decimal" {
+        if method == "to_str" { return "str" }
+        if method == "scale" || method == "sign" { return "int" }
+        if method == "is_zero" { return "bool" }
+        if method == "to_float" { return "float" }
+        if method == "to_bigint" { return "bigint" }
+        return "decimal"
+    }
+    if head == "bigint" {
+        if method == "to_str" { return "str" }
+        if method == "sign" || method == "bit_len" { return "int" }
+        if method == "is_zero" { return "bool" }
+        return "bigint"
+    }
+    if ty_is_simd_name(head) {
+        if method == "lane" || method == "sum" || method == "reduce_sum" || method == "dot" { return ty_simd_elem(head) }
+        if method == "to_str" { return "str" }
+        return head
+    }
+    return ""
+}
+
+// Enum variant construction type: expected first, then
+// payload arguments against the variant's payload types.
+pulse xpir_variant_ty(ctx: mut_ref XpirCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    atom enum_name: str = nodes.get(callee.a).text
+    if expected != "" && defs_type_head(expected) == enum_name {
+        return xpir_norm_ty(expected)
+    }
+    atom enum_node: int = defs_enum(ctx.db, enum_name)
+    if enum_node < 0 {
+        if enum_name == "Option" {
+            shadow payload_ty: str = "auto"
+            if node.b >= 0 { payload_ty = xpir_expr_ty(ctx, nodes, node.b, "") }
+            if payload_ty == "" { payload_ty = "auto" }
+            return f"Option<{payload_ty}>"
+        }
+        if enum_name == "Result" {
+            shadow ok_ty: str = "auto"
+            shadow err_ty: str = "auto"
+            if callee.text == "Ok" && node.b >= 0 { ok_ty = xpir_expr_ty(ctx, nodes, node.b, "") }
+            if callee.text == "Err" && node.b >= 0 { err_ty = xpir_expr_ty(ctx, nodes, node.b, "") }
+            if ok_ty == "" { ok_ty = "auto" }
+            if err_ty == "" { err_ty = "auto" }
+            return f"Result<{ok_ty}, {err_ty}>"
+        }
+        return enum_name
+    }
+    shadow names: Vec<str> = spawn Vec<str> {}
+    shadow bounds: Vec<str> = spawn Vec<str> {}
+    generics_parse(nodes.get(enum_node).generics, names, bounds)
+    if names.len() == 0 { return enum_name }
+    shadow vals: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < names.len() {
+        vals.push("")
+        i += 1
+    }
+    atom variant: int = defs_child(nodes, enum_node, callee.text)
+    if variant >= 0 && nodes.get(variant).aux != "" {
+        shadow payload: Vec<str> = spawn Vec<str> {}
+        tc_split_payload(nodes.get(variant).aux, payload)
+        shadow arg: int = node.b
+        shadow position: int = 0
+        while arg >= 0 && position < payload.len() {
+            atom actual: str = xpir_expr_ty(ctx, nodes, arg, "")
+            xpir_unify_pattern(ctx, payload.get(position), actual, names, vals)
+            position += 1
+            arg = nodes.get(arg).c
+        }
+    }
+    shadow args: Vec<str> = spawn Vec<str> {}
+    i = 0
+    while i < vals.len() {
+        if vals.get(i) == "" { args.push("auto") } else { args.push(vals.get(i)) }
+        i += 1
+    }
+    shadow out: str = f"{enum_name}<"
+    i = 0
+    while i < args.len() {
+        if i > 0 { out = f"{out}, " }
+        out = f"{out}{args.get(i)}"
+        i += 1
+    }
+    return f"{out}>"
+}
