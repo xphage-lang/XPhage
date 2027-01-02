@@ -1,0 +1,322 @@
+// xpcompiler_linker/archive -- ar archive members and
+// shared-library symbol sizing.
+//
+// Archives (.a) are pending inputs: a member is pulled
+// only when it defines a currently-undefined symbol, the
+// classic linker rule, rescanned to fixpoint (resolve.xh).
+// Parsing follows stage 0: the symbol index members (/ and
+// /SYM64/) are skipped, // carries long names, and each
+// member's defined globals are indexed by probing it as
+// XCU or ELF. Copy relocations need the size of an
+// undefined data symbol in the needed shared libraries;
+// that size is read from the library's dynamic symbol
+// table under the -L search dirs, never invented.
+
+forge LinkArchive {
+    origin: str = ""
+    error: str = ""
+    member_name: Vec<str>
+    member_bytes: Vec<str>
+    // Defined global/weak names per member, newline-joined
+    // (symbol names never contain a newline).
+    member_defines: Vec<str>
+    member_pulled: Vec<int>
+}
+
+pulse lnk_is_archive(bytes: ref str) -> bool {
+    return bytes.len() >= 8 && bytes.slice(0, 8) == "!<arch>\n"
+}
+
+pulse lnk_parse_archive(bytes: ref str, origin: str) -> LinkArchive {
+    shadow archive: LinkArchive = spawn LinkArchive {}
+    archive.origin = origin
+    if !lnk_is_archive(bytes) {
+        archive.error = f"{origin}: not an ar archive"
+        return archive
+    }
+    shadow long_names: str = ""
+    shadow pos: int = 8
+    while pos + 60 <= bytes.len() {
+        atom raw_name: str = bytes.slice(pos, pos + 16)
+        atom size_text: str = bytes.slice(pos + 48, pos + 58)
+        shadow size: int = 0
+        shadow size_ok: bool = true
+        shadow si: int = 0
+        shadow seen_digit: bool = false
+        while si < size_text.len() {
+            atom c: int = lnk_byte(size_text, si)
+            if c >= 48 && c <= 57 {
+                size = size * 10 + (c - 48)
+                seen_digit = true
+            } else { if c != 32 {
+                size_ok = false
+            } }
+            si += 1
+        }
+        if !size_ok || !seen_digit { break }
+        atom data_off: int = pos + 60
+        if data_off + size > bytes.len() { break }
+        shadow trimmed: str = raw_name
+        while trimmed.len() > 0 && lnk_byte(trimmed, trimmed.len() - 1) == 32 {
+            trimmed = trimmed.slice(0, trimmed.len() - 1)
+        }
+        if trimmed == "//" {
+            long_names = bytes.slice(data_off, data_off + size)
+        } else { if trimmed != "/" && trimmed != "/SYM64/" {
+            shadow name: str = trimmed
+            if trimmed.len() > 1 && lnk_byte(trimmed, 0) == 47 && lnk_byte(trimmed, 1) >= 48 && lnk_byte(trimmed, 1) <= 57 {
+                shadow noff: int = 0
+                shadow ni: int = 1
+                while ni < trimmed.len() && lnk_byte(trimmed, ni) >= 48 && lnk_byte(trimmed, ni) <= 57 {
+                    noff = noff * 10 + (lnk_byte(trimmed, ni) - 48)
+                    ni += 1
+                }
+                if noff < long_names.len() {
+                    shadow end: int = noff
+                    while end < long_names.len() && lnk_byte(long_names, end) != 10 {
+                        end += 1
+                    }
+                    name = long_names.slice(noff, end)
+                } else {
+                    name = ""
+                }
+            }
+            if name.len() > 0 && lnk_byte(name, name.len() - 1) == 47 {
+                name = name.slice(0, name.len() - 1)
+            }
+            atom member: str = bytes.slice(data_off, data_off + size)
+            shadow probed: LinkObject = spawn LinkObject {}
+            if lnk_is_xcu(member) {
+                probed = lnk_read_xcu(member, name)
+            } else {
+                probed = lnk_read_elf_reloc(member, name)
+            }
+            shadow defines: str = ""
+            if probed.error == "" {
+                shadow pi: int = 0
+                while pi < probed.sym_name.len() {
+                    if probed.sym_bind.get(pi) != LNK_BIND_LOCAL && probed.sym_sec.get(pi) >= 0 {
+                        if defines != "" { defines = f"{defines}\n" }
+                        defines = f"{defines}{probed.sym_name.get(pi)}"
+                    }
+                    pi += 1
+                }
+            }
+            archive.member_name.push(name)
+            archive.member_bytes.push(member)
+            archive.member_defines.push(defines)
+            archive.member_pulled.push(0)
+        } }
+        pos = data_off + size + (size & 1)
+    }
+    return archive
+}
+
+pulse lnk_member_defines(archive: ref LinkArchive, member: int, name: str) -> bool {
+    atom defines: str = archive.member_defines.get(member)
+    if defines == "" { return false }
+    shadow start: int = 0
+    shadow i: int = 0
+    while i <= defines.len() {
+        if i == defines.len() || lnk_byte(defines, i) == 10 {
+            if defines.slice(start, i) == name { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+// Size of a dynamic symbol in a shared library found
+// under dirs, 0 when not found. Reads PT_DYNAMIC for the
+// symbol/string/hash tables; the symbol count comes from
+// the SysV hash nchain, or by walking the GNU hash
+// buckets/chains when only that table is present.
+pulse lnk_dyn_symbol_size(ctx: mut_ref LinkCtx, soname: str, dirs: ref Vec<str>, sym_name: str) -> int {
+    shadow cached: int = lnk_index_of(ctx.dyn_lib_names, soname)
+    if cached >= 0 {
+        atom cached_bytes: str = ctx.dyn_lib_bytes.get(cached)
+        if cached_bytes.len() < 64 { return 0 }
+        return lnk_dyn_symbol_size_in(cached_bytes, sym_name)
+    }
+    shadow di: int = 0
+    while di < dirs.len() {
+        shadow bytes: str = ""
+        shadow read_ok: bool = false
+        probe io_read_bytes(f"{dirs.get(di)}/{soname}") {
+            diverge Result.Ok(text) -> { bytes = text read_ok = true }
+            diverge Result.Err(e) -> { read_ok = false }
+        }
+        di += 1
+        if !read_ok || bytes.len() < 64 || lnk_byte(bytes, 0) != 127 {
+            continue
+        }
+        ctx.dyn_lib_names.push(soname)
+        ctx.dyn_lib_bytes.push(bytes)
+        return lnk_dyn_symbol_size_in(bytes, sym_name)
+    }
+    ctx.dyn_lib_names.push(soname)
+    ctx.dyn_lib_bytes.push("")
+    return 0
+}
+
+pulse lnk_dyn_symbol_size_in(bytes: ref str, sym_name: str) -> int {
+    if bytes.len() >= 64 && lnk_byte(bytes, 0) == 127 {
+        atom phoff: int = lnk_i64(bytes, 32)
+        atom phentsize: int = lnk_u16(bytes, 54)
+        atom phnum: int = lnk_u16(bytes, 56)
+        shadow dyn_off: int = 0
+        shadow dyn_size: int = 0
+        shadow load_off: Vec<int> = spawn Vec<int> {}
+        shadow load_vaddr: Vec<int> = spawn Vec<int> {}
+        shadow load_filesz: Vec<int> = spawn Vec<int> {}
+        shadow i: int = 0
+        while i < phnum {
+            atom at: int = phoff + i * phentsize
+            atom ptype: int = lnk_u32(bytes, at)
+            if ptype == 1 {
+                load_off.push(lnk_i64(bytes, at + 8))
+                load_vaddr.push(lnk_i64(bytes, at + 16))
+                load_filesz.push(lnk_i64(bytes, at + 32))
+            }
+            if ptype == 2 {
+                dyn_off = lnk_i64(bytes, at + 8)
+                dyn_size = lnk_i64(bytes, at + 32)
+            }
+            i += 1
+        }
+        shadow symtab: int = 0
+        shadow strtab: int = 0
+        shadow hash: int = 0
+        shadow gnu_hash: int = 0
+        shadow at: int = dyn_off
+        while at + 16 <= dyn_off + dyn_size && dyn_off > 0 {
+            atom tag: int = lnk_i64(bytes, at)
+            atom value: int = lnk_i64(bytes, at + 8)
+            if tag == 0 { break }
+            shadow file_off: int = value
+            shadow li: int = 0
+            while li < load_off.len() {
+                if value >= load_vaddr.get(li) && value < load_vaddr.get(li) + load_filesz.get(li) {
+                    file_off = load_off.get(li) + (value - load_vaddr.get(li))
+                }
+                li += 1
+            }
+            if tag == 6 { symtab = file_off }
+            if tag == 5 { strtab = file_off }
+            if tag == 4 { hash = file_off }
+            if tag == 1879047925 { gnu_hash = file_off }
+            at += 16
+        }
+        if symtab == 0 || strtab == 0 { return 0 }
+        shadow nsyms: int = 0
+        if hash != 0 {
+            nsyms = lnk_u32(bytes, hash + 4)
+        } else { if gnu_hash != 0 {
+            atom nbuckets: int = lnk_u32(bytes, gnu_hash)
+            atom symoffset: int = lnk_u32(bytes, gnu_hash + 4)
+            atom bloom_size: int = lnk_u32(bytes, gnu_hash + 8)
+            atom buckets: int = gnu_hash + 16 + bloom_size * 8
+            shadow max_idx: int = 0
+            i = 0
+            while i < nbuckets {
+                max_idx = lnk_max(max_idx, lnk_u32(bytes, buckets + i * 4))
+                i += 1
+            }
+            if max_idx < symoffset { return 0 }
+            atom chain: int = buckets + nbuckets * 4
+            shadow idx: int = max_idx
+            shadow walking: bool = true
+            while walking {
+                atom h: int = lnk_u32(bytes, chain + (idx - symoffset) * 4)
+                idx += 1
+                if h & 1 != 0 { walking = false }
+                if idx > max_idx + 100000 { walking = false }
+            }
+            nsyms = idx
+        } }
+        i = 0
+        while i < nsyms {
+            atom sym_at: int = symtab + i * 24
+            atom name_off: int = lnk_u32(bytes, sym_at)
+            if strtab + name_off < bytes.len() {
+                atom name: str = lnk_str_at(bytes, strtab, bytes.len() - strtab, name_off)
+                if name == sym_name {
+                    return lnk_i64(bytes, sym_at + 16)
+                }
+            }
+            i += 1
+        }
+    }
+    return 0
+}
+
+// Highest versioned soname "<prefix>.so.<n>[.<n>...]" in
+// dirs (OpenBSD libc/libm), "" when none is present.
+// OpenBSD sonames are release-specific and are never
+// invented: discovered here or passed with --needed=.
+pulse lnk_versioned_soname(dirs: ref Vec<str>, prefix: str) -> str {
+    shadow best: str = ""
+    shadow best_ver: Vec<int> = spawn Vec<int> {}
+    shadow di: int = 0
+    while di < dirs.len() {
+        shadow entries: Vec<str> = spawn Vec<str> {}
+        probe io_list_dir(dirs.get(di)) {
+            diverge Result.Ok(names) -> { entries = names }
+            diverge Result.Err(e) -> { }
+        }
+        shadow ei: int = 0
+        while ei < entries.len() {
+            atom name: str = entries.get(ei)
+            atom head: str = f"{prefix}.so."
+            if str_starts_with(name, head) {
+                atom rest: str = name.slice(head.len(), name.len())
+                shadow ver: Vec<int> = spawn Vec<int> {}
+                shadow ok: bool = rest.len() > 0
+                shadow start: int = 0
+                shadow i: int = 0
+                while ok && i <= rest.len() {
+                    if i == rest.len() || lnk_byte(rest, i) == 46 {
+                        if i == start {
+                            ok = false
+                        } else {
+                            shadow part: int = 0
+                            shadow pi: int = start
+                            while pi < i {
+                                atom c: int = lnk_byte(rest, pi)
+                                if c < 48 || c > 57 { ok = false }
+                                part = part * 10 + (c - 48)
+                                pi += 1
+                            }
+                            ver.push(part)
+                        }
+                        start = i + 1
+                    }
+                    i += 1
+                }
+                if ok {
+                    shadow better: bool = best == ""
+                    if !better {
+                        shadow vi: int = 0
+                        shadow decided: bool = false
+                        while !decided && vi < ver.len() && vi < best_ver.len() {
+                            if ver.get(vi) != best_ver.get(vi) {
+                                better = ver.get(vi) > best_ver.get(vi)
+                                decided = true
+                            }
+                            vi += 1
+                        }
+                        if !decided { better = ver.len() > best_ver.len() }
+                    }
+                    if better {
+                        best = name
+                        best_ver = ver
+                    }
+                }
+            }
+            ei += 1
+        }
+        di += 1
+    }
+    return best
+}
