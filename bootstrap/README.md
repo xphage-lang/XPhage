@@ -10,7 +10,7 @@ pipeline, query system and planned phases.
 
 ## Modules
 
-31 modules today: span, errors, data_structures (interner,
+32 modules today: span, errors, data_structures (interner,
 fingerprint), lexer, ast, parse, resolve, hir, ast_lowering,
 middle (structured types, declaration registry), infer
 (unification, generic instantiation), trait_selection
@@ -19,7 +19,9 @@ hir_typeck, borrowck (ownership),
 lint, mir, mir_build, mir_dataflow, const_eval, query_system
 (dep graph, query cache), incremental, monomorphize (demand-driven generic
 specialization), codegen_xil, codegen_llvm (LLVM IR text),
-codegen_lysogen (x86_64 ELF object), metadata, target, abi,
+codegen_lysogen (x86_64 ELF/XCU object), linker (XCU/ELF
+objects and archives to an ELF executable, no system
+linker), metadata, target, abi,
 session, interface, driver. Each maps to its rustc analogue;
 later phases (expand) are added only with real implementations.
 [INFERENCE.md](INFERENCE.md) is the design record for the
@@ -130,6 +132,7 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/literal.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/x86.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/elf.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/xcu.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/forge.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/enum.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/container.xh \
@@ -141,6 +144,15 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/expr.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/extern.xh \
+       bootstrap/compiler/xpcompiler_linker/src/object.xh \
+       bootstrap/compiler/xpcompiler_linker/src/elf_reloc.xh \
+       bootstrap/compiler/xpcompiler_linker/src/archive.xh \
+       bootstrap/compiler/xpcompiler_linker/src/platform.xh \
+       bootstrap/compiler/xpcompiler_linker/src/platform_arm.xh \
+       bootstrap/compiler/xpcompiler_linker/src/resolve.xh \
+       bootstrap/compiler/xpcompiler_linker/src/emit.xh \
+       bootstrap/compiler/xpcompiler_linker/src/emit_image.xh \
+       bootstrap/compiler/xpcompiler_linker/src/link.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
        bootstrap/compiler/xpcompiler_target/src/spec.xh \
        bootstrap/compiler/xpcompiler_abi/src/layout.xh \
@@ -160,7 +172,14 @@ Flags: `--dump-tokens`, `--dump-ast`, `--dump-mir`,
 (honouring `$CXX`, linking the xprt runtime object when
 the emitted code needs it), `--backend=xil|llvm|lysogen`,
 `--target=<triple>` (stage 0's per-backend meaning),
-`link -o <out> <objs/archives...>` for host ELF objects,
+`--emit=xcu`/`--emit=obj` (Lysogen XCU/ELF object, the
+extension appended to `-o` as stage 0 does),
+`link -o <out> <objs/archives...>` with the own Lysogen
+linker (XCU, ELF64 relocatable and `ar` archive inputs;
+`--platform=`/`--needed=`/`--interp=`/`--entry=`/`-l`/`-L`
+with stage 0's semantics; a Linux `--backend=lysogen`
+build links its XCU object with the xprt archive through
+the same linker, no system `cc`),
 `--allocation-report`/`--unsafe-report`/`--layout-report`,
 `--pgo-generate=<file>`/`--pgo-use=<file>`, the `lsp`
 language server (hover/completion/definition/symbols/
@@ -284,9 +303,17 @@ objects over the xprt numeric runtime, with stage 0's
 semantics and panic contract),
 gated byte-identical against stage 0; `--target=`
 follows stage 0 per backend (LLVM stamps the triple
-for clang, Lysogen accepts x86_64 triples), and the
-Lysogen XCU format, own linker and AArch64 emitter
-fail loudly by name there until ported.
+for clang, Lysogen accepts x86_64 triples). The Lysogen
+backend also emits stage-0-format XCU objects
+(`--emit=xcu`, readable by both linkers) and the own
+linker (`xpcompiler_linker`) links XCU/ELF/archive
+inputs to ELF executables for Linux glibc/musl (x86_64
+and AArch64 inputs), Android, FreeBSD, NetBSD and
+OpenBSD (AArch64 inputs), with archive member pulling,
+weak/common resolution, copy/GOT/TLS relocations,
+init/fini arrays and synthesized startup code -- no
+system linker. The AArch64 machine-code emitter still
+fails loudly by name there until ported.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 
