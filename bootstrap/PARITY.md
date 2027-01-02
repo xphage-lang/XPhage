@@ -541,14 +541,54 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    Normal exits pop the frames they cross and inline
    the finally blocks they cross, innermost first,
    before branching, so a throw inside finally reaches
-   the outer handler. No operation in either backend's
-   subset throws yet -- panic paths exit, `?` returns,
-   and extern (the next chunk) is the first possible
-   throwing source -- so catch has no source to catch
-   today; the handler mechanism is complete and was
-   proven by throwing through the generated runtime
-   helpers directly on both backends, not stubbed.
-   Realm pulse calls (Geo::area(...), nested realms,
+   the outer handler. Panic paths exit and `?` returns,
+   so neither is caught; the throwing source is the
+   extern `str` return below -- a null C string throws
+   stage 0's construction-from-null error through the
+   handler stack, caught end to end on both backends
+   (the C ABI itself does not throw, and the xprt
+   runtime panics by exit, as stage 0). Declared-only
+   `extern` pulses emit on both backends with the XIL
+   backend's semantics (codegen_llvm/extern.xh,
+   codegen_lysogen/extern.xh): the `xprt_*` runtime
+   signatures, libm and user `extern "C"`, the same
+   extern declared by several stdlib modules being one
+   symbol when the signatures agree; `str` crosses as a
+   C string and copies on return (it may name a
+   runtime-owned buffer the next call overwrites), a
+   null return throwing as above or aborting with stage
+   0's terminate message when no handler is live;
+   forge-by-value marshals between the heap slot layout
+   and the SysV eightbyte classification (INTEGER/SSE
+   registers, MEMORY by stack copy / sret buffer past
+   16 bytes); raw `*mut`/`*const` pointers, `ref`/
+   `mut_ref` parameters through a marshalled temporary
+   copied back after the call, bool as the C `_Bool`
+   byte, and a `pulse() -> int` parameter boxed as a
+   refcounted task closure over `xprt_env_alloc` (an
+   empty closure crosses as null, so the runtime panics
+   by name). A reached `xprt_*` pulls `xprt_args_init`
+   into the entry point, and the driver links the xprt
+   runtime for both backends when the emitted code
+   references it -- loudly, never an undefined symbol,
+   when it is referenced but not found. A plain
+   declared-only pulse (the ai/solver surface) still
+   fails loudly by name. The sized integer types
+   (i8/i16/i32/u8/u16/u32/u64) and `f32` emit with
+   stage 0's semantics -- wrapping arithmetic at width,
+   masked shift counts, unsigned division/comparison,
+   saturating float-to-integer casts, exact f32 literal
+   rounding in Lysogen -- as do raw-pointer dereference
+   and address-of and the `str` builtin methods
+   (`len`/`size`/`byte_at`/`char_at`/`char_len_at`/
+   `slice`, stage 0's panic contract and U+FFFD
+   decoding). A `str` value is binary-safe in both
+   backends: the byte length sits in a header before
+   the bytes (NUL-terminated after, so the pointer
+   still crosses an extern boundary as a C string), and
+   length, comparison, concatenation, slicing and beam
+   all honour it, so embedded NUL bytes behave exactly
+   as stage 0's `std::string` does. Realm pulse calls (Geo::area(...), nested realms,
    through `use`) also emit on both backends, and the
    driver's name collection no longer leaks block
    locals into module scope, so a try-local used in
@@ -566,7 +606,16 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    return-value-mutation (scalar/Vec/forge/str/float/
    bool/char) programs byte-identical stdout/stderr/
    exit against stage 0 on both backends, examples
-   01-04 re-gated, 05-10 failing loudly by name, and
+   01-09 re-gated (05 task spawn/join, 06 crypt, 07
+   agent, 08 json, 09 toml/semver opening once extern
+   landed; 10 failing loudly on `decimal`), the task,
+   ffi, clock, crypt, io, os, bytes, math and string
+   golden programs, os-args with a shared argv,
+   empty-task spawn/with-lock panics, sized/f32/str-
+   method edge programs, a MEMORY-class forge and
+   ref/bool extern program against a C helper, and the
+   catch of a null extern `str` return (finally
+   included) byte-identical on both backends, and
    XP2079 (return/break/continue/`?`), XP1000 and
    XP2001 diagnostics matching stage 0 code for code
    (a catch after finally is one XP1000 here where
@@ -586,8 +635,7 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    once. Both backends emit only main-reachable pulses,
    validate a declaration lazily at first reachable use,
    and fail loudly by name on everything else
-   (extern pulses and heap values,
-   closure comparison, indexing or for-in over a
+   (closure comparison, indexing or for-in over a
    Map/Set, float/container/closure Map keys and Set
    elements, tuple/positional spawn, enum discriminants,
    by-value recursive types with the cycle named). Gate:
@@ -600,8 +648,7 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    closure carrier/heap payload/mid-expression) gate
    programs and the golden closures/propagate programs
    byte-identical stdout/stderr/exit against stage 0 on
-   both backends, examples 05-10 failing loudly by name
-   (05 on its extern task pulses), and a sample of the
+   both backends, and a sample of the
    same gate passing under the stage-2 binary. Golden
    closures_big (pipeline operator), closures_tuple and
    generic_method_closure_infer still stop in the front
@@ -621,11 +668,9 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    global with no initialiser default-constructs to the
    empty closure (stage 0 segfaults building it), and
    `?` in a spawn field propagates (stage 0's C++
-   emission breaks there). Still to port: the XIL
-   backend's wider coverage in both backends
-   (extern), the Lysogen XCU
-   format and own linker (`--emit=xcu` fails loudly),
-   AArch64, and `--target=`.
+   emission breaks there). Still to port: the Lysogen
+   XCU format and own linker (`--emit=xcu` fails
+   loudly), AArch64, and `--target=`.
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
    The quadratics that blocked self-emission are fixed
    (trail-based inference snapshot/rollback, sparse
