@@ -30,7 +30,9 @@ pulse run_compiler_with_link_sources(source: str, lib_names: ref Vec<str>, lib_s
     atom hir_module: int = lower_module(nodes, module, hir)
     typeck_module_with_libs(nodes, module, lib_names, diags)
     borrowck_module(nodes, module, diags)
-    lint_module(nodes, module, diags)
+    // No unused-binding lint emission: stage 0 never emits
+    // XP4001, and an extra warning breaks diagnostic and
+    // report parity with it.
     atom mir_blocks: int = mir_build_module(nodes, module, body)
     atom mir_operands: int = mir_lower_operands(nodes, body)
     atom flow: MirDataflow = mir_dataflow(nodes, body)
@@ -100,7 +102,9 @@ pulse run_compiler_multi(sources: ref Vec<str>, lib_names: ref Vec<str>, lib_sou
     atom hir_module: int = lower_module(nodes, module, hir)
     typeck_module_with_libs(nodes, module, lib_names, diags)
     borrowck_module(nodes, module, diags)
-    lint_module(nodes, module, diags)
+    // No unused-binding lint emission: stage 0 never emits
+    // XP4001, and an extra warning breaks diagnostic and
+    // report parity with it.
     atom mir_blocks: int = mir_build_module(nodes, module, body)
     atom mir_operands: int = mir_lower_operands(nodes, body)
     atom flow: MirDataflow = mir_dataflow(nodes, body)
