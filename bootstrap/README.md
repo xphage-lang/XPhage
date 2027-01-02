@@ -92,6 +92,15 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_mir_build/src/build.xh \
        bootstrap/compiler/xpcompiler_mir_build/src/expr.xh \
        bootstrap/compiler/xpcompiler_mir_build/src/xpir.xh \
+       bootstrap/compiler/xpcompiler_mir_build/src/xpir_expr.xh \
+       bootstrap/compiler/xpcompiler_mir_build/src/xpir_lower.xh \
+       bootstrap/compiler/xpcompiler_mir_build/src/xpir_call.xh \
+       bootstrap/compiler/xpcompiler_mir_build/src/xpir_stmt.xh \
+       bootstrap/compiler/xpcompiler_mir_build/src/xpir_bce.xh \
+       bootstrap/compiler/xpcompiler_tools/src/reports_region.xh \
+       bootstrap/compiler/xpcompiler_tools/src/reports_alloc.xh \
+       bootstrap/compiler/xpcompiler_tools/src/reports_capsule.xh \
+       bootstrap/compiler/xpcompiler_tools/src/reports_layout.xh \
        bootstrap/compiler/xpcompiler_mir_dataflow/src/dataflow.xh \
        bootstrap/compiler/xpcompiler_mir_dataflow/src/move_paths.xh \
        bootstrap/compiler/xpcompiler_const_eval/src/eval.xh \
