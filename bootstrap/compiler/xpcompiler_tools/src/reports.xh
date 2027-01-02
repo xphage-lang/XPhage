@@ -1,0 +1,727 @@
+// xpcompiler_tools/reports -- the driver reports stage 0
+// prints instead of code generation:
+//   --allocation-report  escape-class report
+//   --unsafe-report      trust-zone unsafe-surface report
+//   --layout-report      layout + check-elimination report
+// Same headings, line shapes and exit behaviour as stage 0
+// (compiler/xphage_sema capsule.cpp, xphage_interface
+// zone.cpp / interface_pgo.cpp). The reports read the
+// program's own AST: stdlib pulses and bindings are not the
+// user's decisions and stay out of the allocation report,
+// as stage 0; the layout report lists the program's own
+// forge/enum declarations (stage 0 also lists stdlib and
+// monomorphised types from its IR -- that part is not
+// reproduced, see bootstrap/PARITY.md); the unsafe report
+// counts each linked stdlib module as its own trusted file,
+// as stage 0.
+
+forge RepPulse {
+    name: str = ""
+    line: str = ""
+    method: bool = false
+}
+
+pulse rep_strip_qualifiers(ty: str) -> str {
+    shadow out: str = str_trim(ty)
+    shadow again: bool = true
+    while again {
+        again = false
+        if str_starts_with(out, "ref ") { out = str_trim(out.slice(4, out.len())) again = true }
+        if str_starts_with(out, "mut_ref ") { out = str_trim(out.slice(8, out.len())) again = true }
+        if str_starts_with(out, "own ") { out = str_trim(out.slice(4, out.len())) again = true }
+    }
+    return out
+}
+
+pulse rep_is_scalar(ty: str) -> bool {
+    atom base: str = rep_strip_qualifiers(ty)
+    if base == "bool" || base == "char" || base == "void" { return true }
+    if base == "int" || base == "float" || base == "i64" || base == "f64" || base == "double" || base == "byte" { return true }
+    if base == "i8" || base == "i16" || base == "i32" || base == "isize" { return true }
+    if base == "u8" || base == "u16" || base == "u32" || base == "u64" || base == "usize" { return true }
+    if base == "f32" { return true }
+    return false
+}
+
+// Does this subtree allocate an aggregate (spawn, closure,
+// string concatenation, container literal)?
+pulse rep_allocates(nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 || idx >= nodes.len() { return false }
+    atom node = nodes.get(idx)
+    if node.kind == ND_SPAWN || node.kind == ND_CLOSURE || node.kind == ND_STR { return true }
+    if rep_allocates(nodes, node.a) { return true }
+    if rep_allocates(nodes, node.b) { return true }
+    return rep_allocates(nodes, node.c)
+}
+
+// The type a binding is reported with: its annotation, else
+// the spawn type, else str for a string literal / concat.
+pulse rep_binding_type(nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    if node.aux != "" { return rep_strip_qualifiers(node.aux) }
+    if node.a >= 0 {
+        atom init = nodes.get(node.a)
+        if init.kind == ND_SPAWN { return init.text }
+        if init.kind == ND_STR { return "str" }
+        if init.kind == ND_CLOSURE { return "pulse" }
+    }
+    return ""
+}
+
+pulse rep_pulse_line(nodes: ref Vec<Node>, idx: int, display: str, is_method: bool) -> str {
+    atom node = nodes.get(idx)
+    shadow vars: Vec<str> = spawn Vec<str> {}
+    shadow params: Vec<str> = spawn Vec<str> {}
+    shadow param_names: Vec<str> = spawn Vec<str> {}
+    if is_method { vars.push("rself") }
+    shadow param: int = node.a
+    shadow pi: int = 0
+    while param >= 0 {
+        atom pnode = nodes.get(param)
+        shadow ty: str = pnode.aux
+        if ty == "" { ty = "auto" }
+        params.push(ty)
+        param_names.push(pnode.text)
+        if !rep_is_scalar(ty) { vars.push(f"r{pi}") }
+        param = pnode.c
+        pi += 1
+    }
+    shadow line: str = f"  pulse {display}:"
+    if vars.len() > 0 {
+        line = f"{line} forall"
+        shadow vi: int = 0
+        while vi < vars.len() {
+            line = f"{line} {vars.get(vi)}"
+            vi += 1
+        }
+        line = f"{line}."
+    }
+    line = f"{line} ("
+    shadow first: bool = true
+    if is_method {
+        line = f"{line}self@rself"
+        first = false
+    }
+    pi = 0
+    while pi < params.len() {
+        if !first { line = f"{line}, " }
+        first = false
+        line = f"{line}{params.get(pi)}"
+        if !rep_is_scalar(params.get(pi)) { line = f"{line}@r{pi}" }
+        pi += 1
+    }
+    shadow ret: str = node.aux
+    if ret == "" { ret = "void" }
+    line = f"{line}) -> {ret}"
+    if !rep_is_scalar(ret) {
+        // Return region from the body's return expressions:
+        // a parameter name is that parameter's region, a
+        // fresh aggregate is the caller's, anything else is
+        // named unknown rather than guessed.
+        shadow region: str = "unknown"
+        shadow found: Vec<str> = spawn Vec<str> {}
+        rep_return_regions(nodes, node.b, param_names, found)
+        if found.len() > 0 {
+            region = str_join(found, "+")
+        }
+        line = f"{line}@{region}"
+    }
+    if ast_is_extern_pulse(node) {
+        line = f"{line}  [region unknown: trusted boundary]"
+    } else { if rep_allocates(nodes, node.b) {
+        line = f"{line}  [allocates]"
+    } }
+    return line
+}
+
+pulse rep_return_regions(nodes: ref Vec<Node>, idx: int, param_names: ref Vec<str>, out: mut_ref Vec<str>) -> int {
+    if idx < 0 || idx >= nodes.len() { return out.len() }
+    atom node = nodes.get(idx)
+    if node.kind == ND_RETURN && node.a >= 0 {
+        atom expr = nodes.get(node.a)
+        shadow region: str = "unknown"
+        if expr.kind == ND_SPAWN || expr.kind == ND_CLOSURE || expr.kind == ND_STR {
+            region = "caller"
+        } else { if expr.kind == ND_IDENT {
+            shadow pi: int = 0
+            while pi < param_names.len() {
+                if param_names.get(pi) == expr.text { region = f"r{pi}" }
+                pi += 1
+            }
+            if region == "unknown" { region = "caller" }
+        } }
+        if !vec_contains(out, region) { out.push(region) }
+    }
+    rep_return_regions(nodes, node.a, param_names, out)
+    rep_return_regions(nodes, node.b, param_names, out)
+    rep_return_regions(nodes, node.c, param_names, out)
+    return out.len()
+}
+
+pulse rep_sort_pulses(pulses: mut_ref Vec<RepPulse>) -> int {
+    shadow i: int = 1
+    while i < pulses.len() {
+        shadow j: int = i
+        while j > 0 && pulses.get(j).name < pulses.get(j - 1).name {
+            atom tmp = pulses.get(j)
+            pulses.set(j, pulses.get(j - 1))
+            pulses.set(j - 1, tmp)
+            j -= 1
+        }
+        i += 1
+    }
+    return pulses.len()
+}
+
+// Collect aggregate bindings under `idx` in declaration
+// order. `pulse_name` is the enclosing pulse ("<top-level>"
+// at module scope), `capsule` the enclosing capsule name
+// ("" outside one, "<unnamed>" for a bare capsule block).
+pulse rep_collect_bindings(nodes: ref Vec<Node>, idx: int, source: str, pulse_name: str, capsule_name: str, top: bool, entries: mut_ref Vec<str>, counts: mut_ref Vec<int>) -> int {
+    if idx < 0 || idx >= nodes.len() { return entries.len() }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE {
+        rep_collect_bindings(nodes, node.b, source, node.text, "", false, entries, counts)
+        rep_collect_bindings(nodes, node.c, source, pulse_name, capsule_name, top, entries, counts)
+        return entries.len()
+    }
+    if node.kind == ND_CAPSULE {
+        shadow name: str = node.text
+        if name == "" { name = "<unnamed>" }
+        rep_collect_bindings(nodes, node.a, source, pulse_name, name, false, entries, counts)
+        rep_collect_bindings(nodes, node.c, source, pulse_name, capsule_name, top, entries, counts)
+        return entries.len()
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        atom ty: str = rep_binding_type(nodes, idx)
+        if ty != "" && ty != "auto" && !rep_is_scalar(ty) {
+            atom lc = span_line_col(source, node.lo)
+            shadow cls: str = "no-escape"
+            shadow strategy: str = "deterministic free at scope exit"
+            shadow region: str = "caller"
+            if top {
+                cls = "global-escape"
+                strategy = "owned heap allocation"
+                region = "global"
+            } else { if capsule_name != "" {
+                cls = "capsule"
+                strategy = "arena, bulk release at capsule exit"
+                region = f"capsule:{capsule_name}@1"
+            } }
+            if cls == "no-escape" && rep_binding_escapes(nodes, idx, node.text) {
+                cls = "caller-escape"
+                strategy = "ownership transfer to caller"
+            }
+            shadow ci: int = 0
+            if cls == "capsule" { ci = 1 }
+            if cls == "caller-escape" { ci = 2 }
+            if cls == "global-escape" { ci = 3 }
+            counts.set(ci, counts.get(ci) + 1)
+            entries.push(f"  {pulse_name}  {node.text}: {ty}  line {lc.line}  {cls}  -> {strategy}  region={region}  site=a{entries.len()}")
+        }
+    }
+    rep_collect_bindings(nodes, node.a, source, pulse_name, capsule_name, false, entries, counts)
+    rep_collect_bindings(nodes, node.b, source, pulse_name, capsule_name, false, entries, counts)
+    rep_collect_bindings(nodes, node.c, source, pulse_name, capsule_name, top, entries, counts)
+    return entries.len()
+}
+
+// A binding escapes to the caller when a return in the same
+// pulse returns it by name. (Stage 0's summary also tracks
+// stores into fields/globals/tasks/FFI; those classes are
+// not reproduced here -- see PARITY.md.)
+pulse rep_binding_escapes(nodes: ref Vec<Node>, idx: int, name: str) -> bool {
+    shadow item: int = idx
+    while item >= 0 {
+        if rep_returns_name(nodes, nodes.get(item).a, name) { return true }
+        if rep_returns_name(nodes, nodes.get(item).b, name) { return true }
+        item = nodes.get(item).c
+    }
+    return false
+}
+
+pulse rep_returns_name(nodes: ref Vec<Node>, idx: int, name: str) -> bool {
+    if idx < 0 || idx >= nodes.len() { return false }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE { return false }
+    if node.kind == ND_RETURN && node.a >= 0 {
+        atom expr = nodes.get(node.a)
+        if expr.kind == ND_IDENT && expr.text == name { return true }
+    }
+    if rep_returns_name(nodes, node.a, name) { return true }
+    if rep_returns_name(nodes, node.b, name) { return true }
+    return rep_returns_name(nodes, node.c, name)
+}
+
+pulse report_allocation(source: str) -> str {
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex(source, toks, diags)
+    atom module: int = parse_module(toks, nodes, diags)
+    shadow pulses: Vec<RepPulse> = spawn Vec<RepPulse> {}
+    shadow methods: Vec<RepPulse> = spawn Vec<RepPulse> {}
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE {
+            pulses.push(spawn RepPulse { name: node.text line: rep_pulse_line(nodes, item, node.text, false) method: false })
+        }
+        if node.kind == ND_IMPL {
+            shadow target: str = rep_strip_qualifiers(node.aux)
+            atom lt: int = str_find(target, "<")
+            if lt > 0 { target = target.slice(0, lt) }
+            shadow method: int = node.a
+            while method >= 0 {
+                atom mnode = nodes.get(method)
+                if mnode.kind == ND_PULSE {
+                    atom display: str = f"{target}::{mnode.text}"
+                    methods.push(spawn RepPulse { name: display line: rep_pulse_line(nodes, method, display, true) method: true })
+                }
+                method = mnode.c
+            }
+        }
+        if node.kind == ND_REALM {
+            rep_collect_realm_pulses(nodes, node.a, pulses, methods)
+        }
+        item = node.c
+    }
+    rep_sort_pulses(pulses)
+    rep_sort_pulses(methods)
+    shadow out: str = "XPhage allocation report\n"
+    shadow i: int = 0
+    while i < pulses.len() {
+        out = f"{out}{pulses.get(i).line}\n"
+        i += 1
+    }
+    i = 0
+    while i < methods.len() {
+        out = f"{out}{methods.get(i).line}\n"
+        i += 1
+    }
+    shadow entries: Vec<str> = spawn Vec<str> {}
+    shadow counts: Vec<int> = spawn Vec<int> {}
+    counts.push(0) counts.push(0) counts.push(0) counts.push(0)
+    rep_collect_bindings(nodes, nodes.get(module).a, source, "<top-level>", "", true, entries, counts)
+    if entries.len() == 0 {
+        return f"{out}  no aggregate bindings\n"
+    }
+    i = 0
+    while i < entries.len() {
+        out = f"{out}{entries.get(i)}\n"
+        i += 1
+    }
+    shadow summary: str = "  summary:"
+    if counts.get(0) > 0 { summary = f"{summary} no-escape={counts.get(0)}" }
+    if counts.get(1) > 0 { summary = f"{summary} capsule={counts.get(1)}" }
+    if counts.get(2) > 0 { summary = f"{summary} caller-escape={counts.get(2)}" }
+    if counts.get(3) > 0 { summary = f"{summary} global-escape={counts.get(3)}" }
+    return f"{out}{summary}\n"
+}
+
+pulse rep_collect_realm_pulses(nodes: ref Vec<Node>, idx: int, pulses: mut_ref Vec<RepPulse>, methods: mut_ref Vec<RepPulse>) -> int {
+    shadow item: int = idx
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE {
+            pulses.push(spawn RepPulse { name: node.text line: rep_pulse_line(nodes, item, node.text, false) method: false })
+        }
+        if node.kind == ND_REALM {
+            rep_collect_realm_pulses(nodes, node.a, pulses, methods)
+        }
+        item = node.c
+    }
+    return pulses.len()
+}
+
+// ---- layout report ------------------------------------------
+
+pulse rep_field_accesses(nodes: ref Vec<Node>, idx: int, names: mut_ref Vec<str>, counts: mut_ref Vec<int>) -> int {
+    if idx < 0 || idx >= nodes.len() { return counts.len() }
+    atom node = nodes.get(idx)
+    if node.kind == ND_FIELD {
+        shadow found: int = -1
+        shadow i: int = 0
+        while i < names.len() {
+            if names.get(i) == node.text { found = i }
+            i += 1
+        }
+        if found < 0 {
+            names.push(node.text)
+            counts.push(1)
+        } else {
+            counts.set(found, counts.get(found) + 1)
+        }
+    }
+    rep_field_accesses(nodes, node.a, names, counts)
+    rep_field_accesses(nodes, node.b, names, counts)
+    rep_field_accesses(nodes, node.c, names, counts)
+    return counts.len()
+}
+
+pulse rep_count_gets(nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    shadow total: int = 0
+    if node.kind == ND_INDEX { total += 1 }
+    if node.kind == ND_FIELD && node.text == "get" { total += 1 }
+    total += rep_count_gets(nodes, node.a)
+    total += rep_count_gets(nodes, node.b)
+    total += rep_count_gets(nodes, node.c)
+    return total
+}
+
+pulse report_layout(source: str) -> str {
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex(source, toks, diags)
+    atom module: int = parse_module(toks, nodes, diags)
+    shadow access_names: Vec<str> = spawn Vec<str> {}
+    shadow access_counts: Vec<int> = spawn Vec<int> {}
+    rep_field_accesses(nodes, nodes.get(module).a, access_names, access_counts)
+    shadow out: str = "XPhage layout report\n"
+    out = f"{out}  native layout: one 8-byte word per field/payload, declaration order on every backend (never reordered)\n"
+    shadow any: bool = false
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_FORGE {
+            any = true
+            shadow fields: Vec<Node> = spawn Vec<Node> {}
+            shadow field: int = node.a
+            while field >= 0 {
+                if nodes.get(field).kind == ND_FIELD_DECL { fields.push(nodes.get(field)) }
+                field = nodes.get(field).c
+            }
+            shadow words: int = fields.len()
+            if words == 0 { words = 1 }
+            atom bytes: int = words * 8
+            atom lines: int = (bytes + 63) / 64
+            shadow flat: bool = true
+            shadow fi: int = 0
+            while fi < fields.len() {
+                if !rep_is_scalar(fields.get(fi).aux) { flat = false }
+                fi += 1
+            }
+            out = f"{out}  forge {node.text}: {bytes} bytes ({words} words, {lines} cache line"
+            if lines != 1 { out = f"{out}s" }
+            out = f"{out})"
+            if flat { out = f"{out}, flat scalar block (memcpy clone/free)" }
+            out = f"{out}\n"
+            shadow hot: Vec<str> = spawn Vec<str> {}
+            shadow cold: Vec<str> = spawn Vec<str> {}
+            fi = 0
+            while fi < fields.len() {
+                atom fnode = fields.get(fi)
+                shadow uses: int = 0
+                shadow ai: int = 0
+                while ai < access_names.len() {
+                    if access_names.get(ai) == fnode.text { uses = access_counts.get(ai) }
+                    ai += 1
+                }
+                shadow ty: str = fnode.aux
+                if ty == "" { ty = "auto" }
+                out = f"{out}    +{fi * 8} {fnode.text}: {ty}  accesses={uses}\n"
+                if uses > 0 { hot.push(fnode.text) } else { cold.push(fnode.text) }
+                fi += 1
+            }
+            if bytes > 64 && cold.len() > 0 && hot.len() > 0 {
+                out = f"{out}    hot/cold split candidate: hot " + "{" + str_join(hot, ", ") + "} cold {" + str_join(cold, ", ") + "} — cold fields drag cache lines on every sweep\n"
+            }
+            if fields.len() >= 3 && str_contains(source, f"Vec<{node.text}>") {
+                shadow cols: Vec<str> = spawn Vec<str> {}
+                fi = 0
+                while fi < fields.len() {
+                    cols.push(f"Vec<{fields.get(fi).aux}> {fields.get(fi).text}")
+                    fi += 1
+                }
+                out = f"{out}    SoA candidate: Vec<{node.text}> is array-of-structs; column layout " + "{" + str_join(cols, ", ") + "} streams one field per cache line (unit-stride, SIMD-friendly)\n"
+            }
+        }
+        if node.kind == ND_ENUM {
+            any = true
+            shadow mx: int = 0
+            shadow flat: bool = true
+            shadow variant: int = node.a
+            while variant >= 0 {
+                atom vnode = nodes.get(variant)
+                if vnode.kind == ND_VARIANT && vnode.aux != "" {
+                    shadow payloads: Vec<str> = str_split(vnode.aux, ",")
+                    if payloads.len() > mx { mx = payloads.len() }
+                    shadow pi: int = 0
+                    while pi < payloads.len() {
+                        if !rep_is_scalar(str_trim(payloads.get(pi))) { flat = false }
+                        pi += 1
+                    }
+                }
+                variant = vnode.c
+            }
+            atom words: int = 1 + mx
+            out = f"{out}  enum {node.text}: {words * 8} bytes (tag + {mx} payload words)"
+            if flat { out = f"{out}, flat scalar block (memcpy clone/free)" }
+            out = f"{out}\n"
+        }
+        item = node.c
+    }
+    if !any { out = f"{out}  no forge/enum declarations\n" }
+    out = f"{out}  runtime layout:\n"
+    out = f"{out}    Vec<T>: small-vector inline storage — header + first 8 elements in one allocation, element stream 16-byte aligned (SIMD-friendly); growth moves to its own block, clone is one allocation\n"
+    out = f"{out}    str: header + inline buffer in one allocation (capacity >= 16), copies are independent buffers\n"
+    out = f"{out}    World<T>: struct-of-arrays slot table (slots/generations/free_list columns; hot generation column split from cold free list)\n"
+    atom gets: int = rep_count_gets(nodes, nodes.get(module).a)
+    if gets > 0 {
+        out = f"{out}  proof-based check elimination: 0 of {gets} Vec index bounds checks proven redundant and removed (the rest keep their panic contract)\n"
+    }
+    out = f"{out}  FFI/serialization contract: declaration order is the layout; the compiler does not reorder fields, so extern C structs and stored formats stay stable\n"
+    return out
+}
+
+// ---- unsafe-surface report ----------------------------------
+
+forge RepFileStats {
+    path: str = ""
+    zone: str = ""
+    stdlib: bool = false
+    extern_decls: int = 0
+    extern_calls: int = 0
+    unsafe_blocks: int = 0
+    raw_pointers: int = 0
+    ambient: int = 0
+    flux_count: int = 0
+    quantum_count: int = 0
+    ffi_contracts: int = 0
+    ffi_uncontracted: int = 0
+    spawn_sites: int = 0
+    placement: int = 0
+    mut_ref_crossings: int = 0
+    findings: int = 0
+}
+
+pulse rep_zone_name(path: str) -> str {
+    if str_ends_with(path, ".xp0") { return "Engine (.xp0)" }
+    if str_ends_with(path, ".xh") { return "Logic (.xh)" }
+    if str_ends_with(path, ".xui") { return "UI (.xui)" }
+    if str_ends_with(path, ".xp") { return "Beginner (.xp)" }
+    return "Unknown"
+}
+
+pulse rep_is_raw_ptr(ty: str) -> bool {
+    return str_contains(ty, "*mut") || str_contains(ty, "*const")
+}
+
+// One file's unsafe surface. `extern_names` are the user
+// externs of the whole program (a call to one is a finding
+// in a restricted zone); inside a trusted stdlib file every
+// extern call counts. `pulse_zones` maps a pulse name to its
+// declaration zone for the crossing count, accumulated into
+// `crossings` ("<caller zone> -> <decl zone>" keys).
+pulse rep_file_stats(source: str, path: str, stdlib: bool, extern_names: ref Vec<str>, all_extern_names: ref Vec<str>, pulse_names: ref Vec<str>, pulse_zones: ref Vec<str>, crossings: mut_ref Vec<str>, crossing_counts: mut_ref Vec<int>) -> RepFileStats {
+    shadow stats: RepFileStats = spawn RepFileStats { path: path zone: rep_zone_name(path) stdlib: stdlib }
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex(source, toks, diags)
+    atom module: int = parse_module(toks, nodes, diags)
+    shadow restricted: bool = (stats.zone == "Logic (.xh)" || stats.zone == "UI (.xui)" || stats.zone == "Beginner (.xp)") && !stdlib
+    rep_walk_unsafe(nodes, nodes.get(module).a, true, restricted, stdlib, stats, extern_names, all_extern_names, pulse_names, pulse_zones, crossings, crossing_counts)
+    return stats
+}
+
+pulse rep_walk_unsafe(nodes: ref Vec<Node>, idx: int, top: bool, restricted: bool, trust: bool, stats: mut_ref RepFileStats, extern_names: ref Vec<str>, all_extern_names: ref Vec<str>, pulse_names: ref Vec<str>, pulse_zones: ref Vec<str>, crossings: mut_ref Vec<str>, crossing_counts: mut_ref Vec<int>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE && ast_is_extern_pulse(node) {
+        stats.extern_decls += 1
+        shadow risky: bool = rep_is_raw_ptr(node.aux)
+        shadow param: int = node.a
+        while param >= 0 {
+            atom pnode = nodes.get(param)
+            if rep_is_raw_ptr(pnode.aux) || str_contains(pnode.aux, "pulse(") { risky = true }
+            param = pnode.c
+        }
+        if node.contract != "" {
+            stats.ffi_contracts += 1
+        } else { if risky {
+            stats.ffi_uncontracted += 1
+        } }
+        if restricted { stats.findings += 1 }
+    } else { if node.kind == ND_UNSAFE {
+        stats.unsafe_blocks += 1
+        if restricted { stats.findings += 1 }
+    } else { if node.kind == ND_AMBIENT {
+        stats.ambient += 1
+        if restricted { stats.findings += 1 }
+    } else { if node.kind == ND_CALL && node.a >= 0 {
+        atom callee = nodes.get(node.a)
+        if callee.kind == ND_IDENT {
+            if callee.text == "task_spawn" || callee.text == "echo_spawn" || callee.text == "echo_spawn_cancellable" || callee.text == "echo_str_spawn" || callee.text == "echo_float_spawn" || callee.text == "echo_bool_spawn" || callee.text == "echo_agg_spawn" || callee.text == "echo_scope_spawn" || callee.text == "task_map_int" {
+                stats.spawn_sites += 1
+            }
+            if vec_contains(extern_names, callee.text) || (trust && vec_contains(all_extern_names, callee.text)) {
+                stats.extern_calls += 1
+                if restricted { stats.findings += 1 }
+            } else {
+                shadow pi: int = 0
+                while pi < pulse_names.len() {
+                    if pulse_names.get(pi) == callee.text && pulse_zones.get(pi) != stats.zone && pulse_zones.get(pi) != "Unknown" {
+                        atom key: str = f"{stats.zone} -> {pulse_zones.get(pi)}"
+                        shadow found: int = -1
+                        shadow ci: int = 0
+                        while ci < crossings.len() {
+                            if crossings.get(ci) == key { found = ci }
+                            ci += 1
+                        }
+                        if found < 0 {
+                            crossings.push(key)
+                            crossing_counts.push(1)
+                        } else {
+                            crossing_counts.set(found, crossing_counts.get(found) + 1)
+                        }
+                        pi = pulse_names.len()
+                    }
+                    pi += 1
+                }
+            }
+        }
+    } } } }
+    if node.kind == ND_SHADOW && node.value == 1 {
+        stats.flux_count += 1
+    }
+    if node.kind == ND_PULSE && !trust && (stats.zone == "Logic (.xh)" || stats.zone == "UI (.xui)" || stats.zone == "Beginner (.xp)") {
+        if str_contains(node.aux, "mut_ref") {
+            stats.mut_ref_crossings += 1
+            stats.findings += 1
+        }
+        if stats.zone == "UI (.xui)" {
+            shadow param: int = node.a
+            shadow counted: bool = false
+            while param >= 0 && !counted {
+                if str_contains(nodes.get(param).aux, "mut_ref") {
+                    stats.mut_ref_crossings += 1
+                    stats.findings += 1
+                    counted = true
+                }
+                param = nodes.get(param).c
+            }
+        }
+    }
+    shadow raw: bool = rep_is_raw_ptr(node.aux) || (node.kind == ND_UNARY && (node.text == "&" || node.text == "*"))
+    if raw && !(node.kind == ND_PULSE && ast_is_extern_pulse(node)) {
+        stats.raw_pointers += 1
+        if restricted { stats.findings += 1 }
+    }
+    if top && !trust {
+        if stats.zone == "Logic (.xh)" && (node.kind == ND_EXPR_STMT || node.kind == ND_IF || node.kind == ND_WHILE || node.kind == ND_FOR) {
+            stats.placement += 1
+            stats.findings += 1
+        }
+        if stats.zone == "UI (.xui)" && (node.kind == ND_EXPR_STMT || node.kind == ND_IF || node.kind == ND_WHILE || node.kind == ND_FOR) {
+            stats.placement += 1
+            stats.findings += 1
+        }
+    }
+    rep_walk_unsafe(nodes, node.a, false, restricted, trust, stats, extern_names, all_extern_names, pulse_names, pulse_zones, crossings, crossing_counts)
+    rep_walk_unsafe(nodes, node.b, false, restricted, trust, stats, extern_names, all_extern_names, pulse_names, pulse_zones, crossings, crossing_counts)
+    rep_walk_unsafe(nodes, node.c, top, restricted, trust, stats, extern_names, all_extern_names, pulse_names, pulse_zones, crossings, crossing_counts)
+    return 0
+}
+
+pulse rep_collect_externs(source: str, user: bool, extern_names: mut_ref Vec<str>, all_extern_names: mut_ref Vec<str>, pulse_names: mut_ref Vec<str>, pulse_zones: mut_ref Vec<str>, zone: str) -> int {
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex(source, toks, diags)
+    atom module: int = parse_module(toks, nodes, diags)
+    rep_collect_externs_walk(nodes, nodes.get(module).a, user, extern_names, all_extern_names, pulse_names, pulse_zones, zone)
+    return extern_names.len()
+}
+
+pulse rep_collect_externs_walk(nodes: ref Vec<Node>, idx: int, user: bool, extern_names: mut_ref Vec<str>, all_extern_names: mut_ref Vec<str>, pulse_names: mut_ref Vec<str>, pulse_zones: mut_ref Vec<str>, zone: str) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE {
+        if ast_is_extern_pulse(node) {
+            if !vec_contains(all_extern_names, node.text) { all_extern_names.push(node.text) }
+            if user && !vec_contains(extern_names, node.text) { extern_names.push(node.text) }
+        } else { if !vec_contains(pulse_names, node.text) {
+            pulse_names.push(node.text)
+            pulse_zones.push(zone)
+        } }
+    }
+    rep_collect_externs_walk(nodes, node.a, user, extern_names, all_extern_names, pulse_names, pulse_zones, zone)
+    rep_collect_externs_walk(nodes, node.b, user, extern_names, all_extern_names, pulse_names, pulse_zones, zone)
+    rep_collect_externs_walk(nodes, node.c, user, extern_names, all_extern_names, pulse_names, pulse_zones, zone)
+    return 0
+}
+
+// `lib_paths`/`lib_sources` are the linked stdlib modules
+// in merge order; files print sorted by path, as stage 0's
+// map does.
+pulse report_unsafe(source: str, path: str, lib_paths: ref Vec<str>, lib_sources: ref Vec<str>) -> str {
+    shadow extern_names: Vec<str> = spawn Vec<str> {}
+    shadow all_extern_names: Vec<str> = spawn Vec<str> {}
+    shadow pulse_names: Vec<str> = spawn Vec<str> {}
+    shadow pulse_zones: Vec<str> = spawn Vec<str> {}
+    rep_collect_externs(source, true, extern_names, all_extern_names, pulse_names, pulse_zones, rep_zone_name(path))
+    shadow li: int = 0
+    while li < lib_sources.len() {
+        rep_collect_externs(lib_sources.get(li), false, extern_names, all_extern_names, pulse_names, pulse_zones, "Logic (.xh)")
+        li += 1
+    }
+    shadow crossings: Vec<str> = spawn Vec<str> {}
+    shadow crossing_counts: Vec<int> = spawn Vec<int> {}
+    shadow files: Vec<RepFileStats> = spawn Vec<RepFileStats> {}
+    li = 0
+    while li < lib_sources.len() {
+        files.push(rep_file_stats(lib_sources.get(li), lib_paths.get(li), true, extern_names, all_extern_names, pulse_names, pulse_zones, crossings, crossing_counts))
+        li += 1
+    }
+    files.push(rep_file_stats(source, path, false, extern_names, all_extern_names, pulse_names, pulse_zones, crossings, crossing_counts))
+    shadow i: int = 1
+    while i < files.len() {
+        shadow j: int = i
+        while j > 0 && files.get(j).path < files.get(j - 1).path {
+            atom tmp = files.get(j)
+            files.set(j, files.get(j - 1))
+            files.set(j - 1, tmp)
+            j -= 1
+        }
+        i += 1
+    }
+    shadow out: str = "XPhage unsafe-surface report (Tri-Modular Trust Zone)\n"
+    shadow tot_surface: int = 0
+    shadow tot_restricted: int = 0
+    shadow findings: int = 0
+    i = 0
+    while i < files.len() {
+        atom st = files.get(i)
+        if st.zone != "Unknown" {
+            atom surface: int = st.extern_decls + st.extern_calls + st.unsafe_blocks + st.raw_pointers + st.ambient
+            out = f"{out}\n{st.path}  [{st.zone}"
+            if st.stdlib { out = f"{out}, stdlib trusted" }
+            out = f"{out}]\n"
+            out = f"{out}  extern decls {st.extern_decls}, extern calls {st.extern_calls}, unsafe blocks {st.unsafe_blocks}, raw pointers {st.raw_pointers}, ambient authority {st.ambient}, flux {st.flux_count}, quantum {st.quantum_count}\n"
+            out = f"{out}  ffi contracts {st.ffi_contracts}, uncontracted pointer/callback externs {st.ffi_uncontracted}, task/Echo spawn sites {st.spawn_sites}\n"
+            out = f"{out}  unsafe surface {surface}, placement findings {st.placement}, mut_ref crossings {st.mut_ref_crossings}\n"
+            tot_surface += surface
+            if (st.zone == "Logic (.xh)" || st.zone == "UI (.xui)") && !st.stdlib {
+                tot_restricted += surface
+            }
+            findings += st.findings
+        }
+        i += 1
+    }
+    if crossings.len() > 0 {
+        out = f"{out}\nZone-crossing calls (caller -> declaration):\n"
+        shadow ci: int = 0
+        while ci < crossings.len() {
+            out = f"{out}  {crossings.get(ci)}: {crossing_counts.get(ci)}\n"
+            ci += 1
+        }
+    }
+    out = f"{out}\nCross-zone flux writes: 0\n"
+    out = f"{out}Total unsafe surface: {tot_surface} (restricted Logic/UI zones, excluding stdlib: {tot_restricted})\n"
+    out = f"{out}Findings: {findings} (XP3010-XP3014; warnings by default, errors under --zone=strict)\n"
+    return out
+}
