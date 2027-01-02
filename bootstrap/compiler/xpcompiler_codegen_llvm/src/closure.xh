@@ -969,7 +969,7 @@ pulse llvm_emit_closure_fn(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, index: in
             llvm_insn(ctx, f"call void @xp_llvm_panic(ptr {message})")
             llvm_branch(ctx, "unreachable")
         }
-    } elif node.b >= 0 && (nodes.get(node.b).kind == ND_EXPR_STMT || nodes.get(node.b).kind == ND_ASSIGN || nodes.get(node.b).kind == ND_RETURN || nodes.get(node.b).kind == ND_IF || nodes.get(node.b).kind == ND_WHILE || nodes.get(node.b).kind == ND_FOR || nodes.get(node.b).kind == ND_PROBE) {
+    } elif node.b >= 0 && (nodes.get(node.b).kind == ND_EXPR_STMT || nodes.get(node.b).kind == ND_ASSIGN || nodes.get(node.b).kind == ND_RETURN || nodes.get(node.b).kind == ND_IF || nodes.get(node.b).kind == ND_WHILE || nodes.get(node.b).kind == ND_FOR || nodes.get(node.b).kind == ND_PROBE || nodes.get(node.b).kind == ND_VORTEX) {
         llvm_stmt(ctx, nodes, node.b)
         if ctx.error != "" { return "" }
         if ret == "void" {
