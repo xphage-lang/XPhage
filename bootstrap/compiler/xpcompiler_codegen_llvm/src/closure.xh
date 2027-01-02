@@ -1,0 +1,1019 @@
+// xpcompiler_codegen_llvm/closure -- closure values for
+// the LLVM backend, mirroring the XIL backend's semantics
+// (stage 0's contract exactly): a closure value is a heap
+// box { fn, env } (%xp.closure), where fn is a generated
+// function taking the environment as a hidden first
+// argument and env is a heap block of capture words.
+// Captures are by-value snapshots taken at creation in a
+// shared heap environment: mutating a captured shadow
+// persists across calls and is shared between copies of
+// the closure (a value store copies the box, never the
+// environment), and never touches the outer binding.
+// Module globals and flux are live references, not
+// captures; in implicit main a top-level binding is an
+// enclosing local and snapshots, exactly as the XIL
+// backend scopes it. A named pulse as a value is a
+// generated wrapper ignoring the environment. The empty
+// closure (a default box, fn null) panics by stage 0's
+// name with exit 101 when called, before its arguments
+// evaluate, and a block body that falls off the end
+// without returning panics by stage 0's name too.
+//
+// Closure functions are queued at the creation site (the
+// capture set is a property of that site's scope) and
+// emitted after the pulses; a closure body is ordinary
+// structured AST, so statement emission is emit.xh's,
+// with captures bound as environment slots in scope.
+
+pulse llvm_is_closure_type(ty: str) -> bool {
+    atom bare: str = llvm_bare_type(ty)
+    return str_starts_with(bare, "pulse(") || str_starts_with(bare, "pulse (")
+}
+
+// Index of the ')' matching the '(' at `open`, -1 if none.
+pulse llvm_matching_paren(text: str, open: int) -> int {
+    shadow depth: int = 0
+    shadow i: int = open
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 40 { depth += 1 }
+        if b == 41 {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// Raw parameter type texts of a closure type.
+pulse llvm_closure_params(ty: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    atom bare: str = llvm_bare_type(ty)
+    atom open: int = str_find(bare, "(")
+    if open < 0 { return out }
+    atom close: int = llvm_matching_paren(bare, open)
+    if close < 0 { return out }
+    return llvm_split_types(bare.slice(open + 1, close))
+}
+
+// Raw return type text of a closure type ("void" when
+// the arrow is absent, as the grammar defaults it).
+pulse llvm_closure_ret(ty: str) -> str {
+    atom bare: str = llvm_bare_type(ty)
+    atom open: int = str_find(bare, "(")
+    if open < 0 { return "void" }
+    atom close: int = llvm_matching_paren(bare, open)
+    if close < 0 { return "void" }
+    atom rest: str = str_trim(bare.slice(close + 1, bare.len()))
+    if str_starts_with(rest, "->") {
+        return str_trim(rest.slice(2, rest.len()))
+    }
+    return "void"
+}
+
+// Canonical closure type text from canonical parameter
+// and return texts: pulse(A,B) -> R, no spaces inside
+// the parameter list, so one signature is one string.
+pulse llvm_closure_type_text(params: ref Vec<str>, ret: str) -> str {
+    shadow out: str = "pulse("
+    shadow i: int = 0
+    while i < params.len() {
+        if i > 0 { out = f"{out}," }
+        out = f"{out}{params.get(i)}"
+        i += 1
+    }
+    return f"{out}) -> {ret}"
+}
+
+// One parameter text canonicalised, keeping a ref /
+// mut_ref qualifier (it decides aliasing at the call).
+pulse llvm_closure_param_canon(ctx: mut_ref LlvmCtx, ty: str, path: str) -> str {
+    shadow bare: str = str_trim(ty)
+    shadow prefix: str = ""
+    if str_starts_with(bare, "ref ") {
+        prefix = "ref "
+        bare = str_trim(bare.slice(4, bare.len()))
+    } elif str_starts_with(bare, "mut_ref ") {
+        prefix = "mut_ref "
+        bare = str_trim(bare.slice(8, bare.len()))
+    }
+    // A closure box is a heap ptr, so recursion through a
+    // closure parameter needs no complete type, exactly
+    // like recursion through a container.
+    atom canon: str = llvm_validate_type(ctx, bare, path, 1)
+    if canon == "" || canon == "void" { return "" }
+    return f"{prefix}{canon}"
+}
+
+// Validate a closure type text and return its canonical
+// form, "" with a loud error when a parameter or the
+// return type is outside the subset.
+pulse llvm_closure_canon(ctx: mut_ref LlvmCtx, ty: str, path: str) -> str {
+    atom raw_params: Vec<str> = llvm_closure_params(ty)
+    shadow params: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < raw_params.len() {
+        atom canon: str = llvm_closure_param_canon(ctx, raw_params.get(i), path)
+        if canon == "" {
+            if ctx.error == "" {
+                llvm_fail(ctx, f"type {raw_params.get(i)} (closure parameter)")
+            }
+            return ""
+        }
+        params.push(canon)
+        i += 1
+    }
+    atom raw_ret: str = llvm_closure_ret(ty)
+    atom ret: str = llvm_validate_type(ctx, raw_ret, path, 1)
+    if ret == "" {
+        if ctx.error == "" {
+            llvm_fail(ctx, f"type {raw_ret} (closure return)")
+        }
+        return ""
+    }
+    return llvm_closure_type_text(params, ret)
+}
+
+// Canonical spelling of a closure type text without
+// validating it (expression typing reads types through
+// this, as llvm_normalize_type does for containers).
+pulse llvm_normalize_closure(ty: str) -> str {
+    atom raw_params: Vec<str> = llvm_closure_params(ty)
+    shadow params: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < raw_params.len() {
+        shadow bare: str = str_trim(raw_params.get(i))
+        shadow prefix: str = ""
+        if str_starts_with(bare, "ref ") {
+            prefix = "ref "
+            bare = str_trim(bare.slice(4, bare.len()))
+        } elif str_starts_with(bare, "mut_ref ") {
+            prefix = "mut_ref "
+            bare = str_trim(bare.slice(8, bare.len()))
+        }
+        params.push(f"{prefix}{llvm_normalize_type(bare)}")
+        i += 1
+    }
+    return llvm_closure_type_text(params, llvm_normalize_type(llvm_closure_ret(ty)))
+}
+
+// ---- signature determination ---------------------------------
+
+// Type of a closure body expression, knowing the
+// parameter names/types (the general llvm_expr_type
+// cannot see them).
+pulse llvm_closure_body_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int, param_names: ref Vec<str>, param_tys: ref Vec<str>) -> str {
+    if idx < 0 { return "void" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        shadow i: int = 0
+        while i < param_names.len() {
+            if param_names.get(i) == node.text { return llvm_bare_type(param_tys.get(i)) }
+            i += 1
+        }
+        return llvm_expr_type(ctx, nodes, idx)
+    }
+    if node.kind == ND_BINARY {
+        if node.text == "==" || node.text == "!=" || node.text == "<" || node.text == ">" || node.text == "<=" || node.text == ">=" || node.text == "&&" || node.text == "||" {
+            return "bool"
+        }
+        atom left: str = llvm_closure_body_type(ctx, nodes, node.a, param_names, param_tys)
+        if left == "str" { return "str" }
+        atom right: str = llvm_closure_body_type(ctx, nodes, node.b, param_names, param_tys)
+        if right == "float" { return "float" }
+        if right == "str" { return "str" }
+        return left
+    }
+    if node.kind == ND_UNARY {
+        if node.text == "!" { return "bool" }
+        if node.text == "?" {
+            atom operand_ty: str = llvm_closure_body_type(ctx, nodes, node.a, param_names, param_tys)
+            atom ok_ty: str = llvm_try_ok_type(ctx, operand_ty)
+            if ok_ty != "" { return ok_ty }
+            return "int"
+        }
+        return llvm_closure_body_type(ctx, nodes, node.a, param_names, param_tys)
+    }
+    if node.kind == ND_CALL && node.a >= 0 {
+        atom callee_ty: str = llvm_closure_body_type(ctx, nodes, node.a, param_names, param_tys)
+        if llvm_is_closure_type(callee_ty) {
+            return llvm_bare_type(llvm_closure_ret(callee_ty))
+        }
+        return llvm_expr_type(ctx, nodes, idx)
+    }
+    if node.kind == ND_FIELD && node.a >= 0 {
+        atom base_ty: str = llvm_bare_type(llvm_closure_body_type(ctx, nodes, node.a, param_names, param_tys))
+        if llvm_is_forge(ctx, base_ty) {
+            shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(llvm_decl_index(ctx, base_ty))).a
+            while item >= 0 {
+                atom fnode = ctx.module_nodes.get(item)
+                if fnode.text == node.text {
+                    if fnode.aux != "" { return llvm_normalize_type(fnode.aux) }
+                    return "int"
+                }
+                item = fnode.c
+            }
+        }
+        return llvm_expr_type(ctx, nodes, idx)
+    }
+    if node.kind == ND_INDEX && node.a >= 0 {
+        atom recv_ty: str = llvm_closure_body_type(ctx, nodes, node.a, param_names, param_tys)
+        if llvm_container_kind(recv_ty) == "Vec" {
+            return llvm_container_elems(recv_ty).get(0)
+        }
+        return "int"
+    }
+    return llvm_expr_type(ctx, nodes, idx)
+}
+
+// First return-statement type in a block body ("" if none).
+pulse llvm_closure_block_ret(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int, param_names: ref Vec<str>, param_tys: ref Vec<str>) -> str {
+    if idx < 0 { return "" }
+    atom node = nodes.get(idx)
+    if node.kind == ND_RETURN {
+        if node.a < 0 { return "void" }
+        return llvm_closure_body_type(ctx, nodes, node.a, param_names, param_tys)
+    }
+    if node.kind == ND_BLOCK {
+        shadow stmt: int = node.a
+        while stmt >= 0 {
+            atom found: str = llvm_closure_block_ret(ctx, nodes, stmt, param_names, param_tys)
+            if found != "" { return found }
+            stmt = nodes.get(stmt).c
+        }
+        return ""
+    }
+    if node.kind == ND_IF {
+        atom then_ret: str = llvm_closure_block_ret(ctx, nodes, node.b, param_names, param_tys)
+        if then_ret != "" { return then_ret }
+        if node.b >= 0 { return llvm_closure_block_ret(ctx, nodes, nodes.get(node.b).c, param_names, param_tys) }
+        return ""
+    }
+    if node.kind == ND_WHILE || node.kind == ND_FOR {
+        return llvm_closure_block_ret(ctx, nodes, node.b, param_names, param_tys)
+    }
+    if node.kind == ND_PROBE {
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom found: str = llvm_closure_block_ret(ctx, nodes, nodes.get(arm).a, param_names, param_tys)
+            if found != "" { return found }
+            arm = nodes.get(arm).c
+        }
+        return ""
+    }
+    if node.kind == ND_VORTEX {
+        atom try_ret: str = llvm_closure_block_ret(ctx, nodes, node.a, param_names, param_tys)
+        if try_ret != "" { return try_ret }
+        shadow part: int = node.b
+        while part >= 0 {
+            if nodes.get(part).kind != ND_FINALLY {
+                atom catch_ret: str = llvm_closure_block_ret(ctx, nodes, part, param_names, param_tys)
+                if catch_ret != "" { return catch_ret }
+            }
+            part = nodes.get(part).c
+        }
+        return ""
+    }
+    return ""
+}
+
+// Closure type text of a lambda literal without emitting
+// it: parameter types from annotations, else the
+// expected closure type; return type from annotation,
+// else expected, else the body. An unannotated parameter
+// with no expected type reads as int here; emission
+// rejects it loudly by name.
+pulse llvm_closure_signature(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    shadow param_names: Vec<str> = spawn Vec<str> {}
+    shadow param_tys: Vec<str> = spawn Vec<str> {}
+    shadow expected_params: Vec<str> = spawn Vec<str> {}
+    if llvm_is_closure_type(expected) {
+        expected_params = llvm_closure_params(expected)
+    }
+    shadow param: int = node.a
+    shadow i: int = 0
+    while param >= 0 {
+        param_names.push(nodes.get(param).text)
+        shadow ty: str = nodes.get(param).aux
+        if ty == "" && i < expected_params.len() { ty = expected_params.get(i) }
+        if ty == "" { ty = "int" }
+        param_tys.push(llvm_normalize_closure_param(ty))
+        param = nodes.get(param).c
+        i += 1
+    }
+    shadow ret: str = node.aux
+    if ret == "" && llvm_is_closure_type(expected) {
+        ret = llvm_closure_ret(expected)
+    }
+    if ret == "" {
+        if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+            ret = llvm_closure_block_ret(ctx, nodes, node.b, param_names, param_tys)
+            if ret == "" { ret = "void" }
+        } else {
+            ret = llvm_closure_body_type(ctx, nodes, node.b, param_names, param_tys)
+        }
+    }
+    return llvm_closure_type_text(param_tys, llvm_normalize_type(ret))
+}
+
+pulse llvm_normalize_closure_param(ty: str) -> str {
+    atom bare: str = str_trim(ty)
+    if str_starts_with(bare, "ref ") {
+        return f"ref {llvm_normalize_type(str_trim(bare.slice(4, bare.len())))}"
+    }
+    if str_starts_with(bare, "mut_ref ") {
+        return f"mut_ref {llvm_normalize_type(str_trim(bare.slice(8, bare.len())))}"
+    }
+    return llvm_normalize_type(bare)
+}
+
+// ---- capture analysis ----------------------------------------
+// Free variables of the closure body, in first-use order,
+// with sequential block scoping (the XIL backend's
+// analysis, over this backend's scope/globals tables).
+
+pulse llvm_name_in(list: ref Vec<str>, name: str) -> bool {
+    shadow i: int = 0
+    while i < list.len() {
+        if list.get(i) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+// Whether a free name is snapshot-captured: an enclosing
+// local/parameter/capture always is; a top-level binding
+// is live inside a pulse or closure (globals and flux),
+// and snapshots in implicit main, where it is an
+// enclosing local -- except flux, which is live module
+// state in both shapes.
+pulse llvm_is_capture(ctx: ref LlvmCtx, name: str) -> bool {
+    if llvm_scope_index(ctx, name) >= 0 { return true }
+    if llvm_name_in(ctx.flux_names, name) { return false }
+    if llvm_glob_index(ctx, name) >= 0 {
+        return ctx.owner == ""
+    }
+    return false
+}
+
+pulse llvm_collect_free(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int, bound: mut_ref Vec<str>, free: mut_ref Vec<str>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        if !llvm_name_in(bound, node.text) && !llvm_name_in(free, node.text) && llvm_is_capture(ctx, node.text) {
+            free.push(node.text)
+        }
+        return 0
+    }
+    if node.kind == ND_STR {
+        // F-string interpolations capture like any
+        // expression; they are source text in the AST.
+        shadow i: int = 0
+        while i < node.text.len() {
+            if cast(node.text.byte_at(i), int) == 123 {
+                shadow depth: int = 1
+                shadow start: int = i + 1
+                shadow k: int = start
+                while k < node.text.len() && depth > 0 {
+                    atom b: int = cast(node.text.byte_at(k), int)
+                    if b == 123 { depth += 1 }
+                    if b == 125 { depth -= 1 }
+                    k += 1
+                }
+                if depth == 0 {
+                    atom inner: str = node.text.slice(start, k - 1)
+                    shadow arena: Vec<Node> = spawn Vec<Node> {}
+                    shadow toks: Vec<Token> = spawn Vec<Token> {}
+                    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+                    lex(inner, toks, diags)
+                    shadow parser: Parser = spawn Parser { pos: 0 }
+                    atom expr_idx: int = p_parse_expr(parser, toks, arena, diags, 0)
+                    if expr_idx >= 0 && diags.len() == 0 {
+                        llvm_collect_free(ctx, arena, expr_idx, bound, free)
+                    }
+                    i = k
+                } else {
+                    i = node.text.len()
+                }
+            } else {
+                i += 1
+            }
+        }
+        return 0
+    }
+    if node.kind == ND_BLOCK {
+        atom mark: int = bound.len()
+        shadow stmt: int = node.a
+        while stmt >= 0 {
+            llvm_collect_free(ctx, nodes, stmt, bound, free)
+            stmt = nodes.get(stmt).c
+        }
+        while bound.len() > mark { bound.pop() }
+        return 0
+    }
+    if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        llvm_collect_free(ctx, nodes, node.a, bound, free)
+        bound.push(node.text)
+        return 0
+    }
+    if node.kind == ND_CLOSURE {
+        atom mark: int = bound.len()
+        shadow param: int = node.a
+        while param >= 0 {
+            bound.push(nodes.get(param).text)
+            param = nodes.get(param).c
+        }
+        llvm_collect_free(ctx, nodes, node.b, bound, free)
+        while bound.len() > mark { bound.pop() }
+        return 0
+    }
+    if node.kind == ND_FOR {
+        llvm_collect_free(ctx, nodes, node.a, bound, free)
+        atom mark: int = bound.len()
+        bound.push(node.text)
+        llvm_collect_free(ctx, nodes, node.b, bound, free)
+        while bound.len() > mark { bound.pop() }
+        return 0
+    }
+    if node.kind == ND_PROBE {
+        llvm_collect_free(ctx, nodes, node.a, bound, free)
+        shadow arm: int = node.b
+        while arm >= 0 {
+            atom mark: int = bound.len()
+            if nodes.get(arm).aux != "" {
+                atom bindings: Vec<str> = str_split(nodes.get(arm).aux, ",")
+                shadow bi: int = 0
+                while bi < bindings.len() {
+                    bound.push(str_trim(bindings.get(bi)))
+                    bi += 1
+                }
+            }
+            llvm_collect_free(ctx, nodes, nodes.get(arm).a, bound, free)
+            while bound.len() > mark { bound.pop() }
+            arm = nodes.get(arm).c
+        }
+        return 0
+    }
+    if node.kind == ND_VORTEX {
+        llvm_collect_free(ctx, nodes, node.a, bound, free)
+        shadow part: int = node.b
+        while part >= 0 {
+            atom pnode = nodes.get(part)
+            if pnode.kind == ND_FINALLY {
+                llvm_collect_free(ctx, nodes, pnode.a, bound, free)
+            } else {
+                atom mark: int = bound.len()
+                if node.text != "" { bound.push(node.text) }
+                llvm_collect_free(ctx, nodes, part, bound, free)
+                while bound.len() > mark { bound.pop() }
+            }
+            part = pnode.c
+        }
+        return 0
+    }
+    if node.kind == ND_FIELD {
+        return llvm_collect_free(ctx, nodes, node.a, bound, free)
+    }
+    if node.kind == ND_SPAWN {
+        shadow field: int = node.a
+        while field >= 0 {
+            llvm_collect_free(ctx, nodes, nodes.get(field).a, bound, free)
+            field = nodes.get(field).c
+        }
+        return 0
+    }
+    if node.kind == ND_CALL {
+        llvm_collect_free(ctx, nodes, node.a, bound, free)
+        shadow arg: int = node.b
+        while arg >= 0 {
+            llvm_collect_free(ctx, nodes, arg, bound, free)
+            arg = nodes.get(arg).c
+        }
+        return 0
+    }
+    if node.kind == ND_IF {
+        llvm_collect_free(ctx, nodes, node.a, bound, free)
+        llvm_collect_free(ctx, nodes, node.b, bound, free)
+        if node.b >= 0 {
+            llvm_collect_free(ctx, nodes, nodes.get(node.b).c, bound, free)
+        }
+        return 0
+    }
+    // Binary/unary/index/assign/return/expr-stmt/while and
+    // the rest: walk both children (never the c sibling
+    // chain, which list parents above walk themselves).
+    llvm_collect_free(ctx, nodes, node.a, bound, free)
+    llvm_collect_free(ctx, nodes, node.b, bound, free)
+    return 0
+}
+
+// Owned snapshot type of a captured name ("" if unknown):
+// ownership qualifiers strip, the environment owns it.
+pulse llvm_capture_type(ctx: ref LlvmCtx, name: str) -> str {
+    atom scoped: str = llvm_scope_type(ctx, name)
+    if scoped != "" { return scoped }
+    return llvm_glob_type(ctx, name)
+}
+
+// ---- environment slots in scope ------------------------------
+// A capture binding's scope slot is "@env:<index>": the
+// word at that index of the closure function's %env
+// block. Loads decode the word, assignment places name
+// its address, so every other scope consumer is unaware.
+
+pulse llvm_env_index(slot: str) -> int {
+    if !str_starts_with(slot, "@env:") { return -1 }
+    shadow value: int = 0
+    shadow i: int = 5
+    while i < slot.len() {
+        value = value * 10 + (cast(slot.byte_at(i), int) - 48)
+        i += 1
+    }
+    return value
+}
+
+pulse llvm_env_word_ptr(ctx: mut_ref LlvmCtx, index: int) -> str {
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = getelementptr i64, ptr %env, i64 {index}")
+    return reg
+}
+
+pulse llvm_load_capture(ctx: mut_ref LlvmCtx, ty: str, index: int) -> LlvmVal {
+    atom slot: str = llvm_env_word_ptr(ctx, index)
+    atom word: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{word} = load i64, ptr {slot}")
+    return llvm_payload_decode(ctx, ty, word)
+}
+
+// ---- box allocation, copy, assign, default -------------------
+
+pulse llvm_closure_alloc(ctx: mut_ref LlvmCtx, fn_reg: str, env_reg: str) -> str {
+    atom end: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{end} = getelementptr %xp.closure, ptr null, i64 1")
+    atom size: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{size} = ptrtoint ptr {end} to i64")
+    atom box: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{box} = call ptr @malloc(i64 {size})")
+    atom fn_slot: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{fn_slot} = getelementptr %xp.closure, ptr {box}, i32 0, i32 0")
+    llvm_insn(ctx, f"store ptr {fn_reg}, ptr {fn_slot}")
+    atom env_slot: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{env_slot} = getelementptr %xp.closure, ptr {box}, i32 0, i32 1")
+    llvm_insn(ctx, f"store ptr {env_reg}, ptr {env_slot}")
+    return box
+}
+
+// The empty closure: a box with no function. Calling it
+// panics by name; storing over it is ordinary assignment.
+pulse llvm_closure_default(ctx: mut_ref LlvmCtx, ty: str) -> LlvmVal {
+    return llvm_val(ty, llvm_closure_alloc(ctx, "null", "null"))
+}
+
+// Copy helper body for a closure type: a fresh box over
+// the same function and environment, so copies share
+// mutated captures exactly as stage 0's std::function
+// copies share the heap environment.
+pulse llvm_closure_copy_body(ctx: mut_ref LlvmCtx, ty: str, src: str) -> str {
+    atom fn_slot: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{fn_slot} = getelementptr %xp.closure, ptr {src}, i32 0, i32 0")
+    atom fn_reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{fn_reg} = load ptr, ptr {fn_slot}")
+    atom env_slot: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{env_slot} = getelementptr %xp.closure, ptr {src}, i32 0, i32 1")
+    atom env_reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{env_reg} = load ptr, ptr {env_slot}")
+    return llvm_closure_alloc(ctx, fn_reg, env_reg)
+}
+
+// Assign-contents body for a closure type: the two box
+// words copy into the destination box (whole-value
+// assignment through a ref/mut_ref parameter).
+pulse llvm_closure_assign_body(ctx: mut_ref LlvmCtx, ty: str, dst: str, src: str) -> int {
+    shadow index: int = 0
+    while index < 2 {
+        atom src_slot: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{src_slot} = getelementptr %xp.closure, ptr {src}, i32 0, i32 {index}")
+        atom word: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{word} = load ptr, ptr {src_slot}")
+        atom dst_slot: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{dst_slot} = getelementptr %xp.closure, ptr {dst}, i32 0, i32 {index}")
+        llvm_insn(ctx, f"store ptr {word}, ptr {dst_slot}")
+        index += 1
+    }
+    return 0
+}
+
+// ---- creation -------------------------------------------------
+
+// Queue a closure function (lambda node, or -1 with a
+// pulse name for a named-pulse wrapper) and return its
+// IR symbol. Identical wrappers share one function;
+// lambda sites are distinct functions per site, as stage
+// 0 instantiates each lambda expression separately.
+// Copy a lambda subtree into the module arena and
+// return its new index. A lambda created inside an
+// f-string interpolation lives in that interpolation's
+// arena, whose indices mean nothing when the queued
+// function is emitted later; copying makes every queued
+// body module-arena resident. The root's c link (its
+// next sibling) is not followed; inner list chains are.
+pulse llvm_copy_subtree(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, follow_c: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return -1 }
+    atom node = nodes.get(idx)
+    shadow copied: Node = node
+    copied.a = -1
+    copied.b = -1
+    copied.c = -1
+    ctx.module_nodes.push(copied)
+    atom new_idx: int = ctx.module_nodes.len() - 1
+    atom new_a: int = llvm_copy_subtree(ctx, nodes, node.a, 1)
+    atom new_b: int = llvm_copy_subtree(ctx, nodes, node.b, 1)
+    shadow new_c: int = -1
+    if follow_c == 1 {
+        new_c = llvm_copy_subtree(ctx, nodes, node.c, 1)
+    }
+    shadow placed: Node = ctx.module_nodes.get(new_idx)
+    placed.a = new_a
+    placed.b = new_b
+    placed.c = new_c
+    ctx.module_nodes.set(new_idx, placed)
+    return new_idx
+}
+
+pulse llvm_queue_closure(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, node_idx: int, ty: str, wrap_pulse: str, cap_names: ref Vec<str>, cap_tys: ref Vec<str>) -> str {
+    if wrap_pulse != "" {
+        shadow i: int = 0
+        while i < ctx.clo_wrap.len() {
+            if ctx.clo_wrap.get(i) == wrap_pulse && ctx.clo_tys.get(i) == ty {
+                return f"@xp.closure.{i}"
+            }
+            i += 1
+        }
+    }
+    atom index: int = ctx.clo_tys.len()
+    shadow stored_node: int = node_idx
+    if node_idx >= 0 {
+        stored_node = llvm_copy_subtree(ctx, nodes, node_idx, 0)
+    }
+    ctx.clo_nodes.push(stored_node)
+    ctx.clo_tys.push(ty)
+    ctx.clo_wrap.push(wrap_pulse)
+    shadow names: str = ""
+    shadow tys: str = ""
+    shadow i: int = 0
+    while i < cap_names.len() {
+        if i > 0 {
+            names = f"{names}\n"
+            tys = f"{tys}\n"
+        }
+        names = f"{names}{cap_names.get(i)}"
+        tys = f"{tys}{cap_tys.get(i)}"
+        i += 1
+    }
+    ctx.clo_cap_names.push(names)
+    ctx.clo_cap_tys.push(tys)
+    return f"@xp.closure.{index}"
+}
+
+// A named pulse as a closure value: a wrapper function
+// over the expected signature (or the pulse's own).
+pulse llvm_pulse_value(ctx: mut_ref LlvmCtx, name: str, expected: str) -> LlvmVal {
+    atom sig: int = llvm_sig_index(ctx, name)
+    if sig < 0 {
+        llvm_fail(ctx, f"pulse {name} as a value (closure)")
+        return llvm_val("int", "0")
+    }
+    shadow ty: str = ""
+    if llvm_is_closure_type(expected) {
+        ty = llvm_closure_canon(ctx, expected, "")
+        if ty == "" { return llvm_val("int", "0") }
+    } else {
+        atom params: Vec<str> = llvm_sig_params(ctx, sig)
+        ty = llvm_closure_type_text(params, ctx.sig_rets.get(sig))
+        atom canon: str = llvm_closure_canon(ctx, ty, "")
+        if canon == "" { return llvm_val("int", "0") }
+        ty = canon
+    }
+    shadow no_caps: Vec<str> = spawn Vec<str> {}
+    shadow module_arena: Vec<Node> = ctx.module_nodes
+    atom symbol: str = llvm_queue_closure(ctx, module_arena, -1, ty, name, no_caps, no_caps)
+    return llvm_val(ty, llvm_closure_alloc(ctx, symbol, "null"))
+}
+
+// A lambda literal: snapshot its captures into a fresh
+// heap environment, queue its function, box the pair.
+pulse llvm_closure_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> LlvmVal {
+    atom node = nodes.get(idx)
+    shadow expected_params: Vec<str> = spawn Vec<str> {}
+    if llvm_is_closure_type(expected) {
+        expected_params = llvm_closure_params(expected)
+    }
+    shadow param: int = node.a
+    shadow i: int = 0
+    while param >= 0 {
+        if nodes.get(param).aux == "" && i >= expected_params.len() {
+            llvm_fail(ctx, f"closure parameter {nodes.get(param).text} without a type")
+            return llvm_val("int", "0")
+        }
+        param = nodes.get(param).c
+        i += 1
+    }
+    atom sig_ty: str = llvm_closure_signature(ctx, nodes, idx, expected)
+    atom canon: str = llvm_closure_canon(ctx, sig_ty, "")
+    if canon == "" { return llvm_val("int", "0") }
+    // Captures: free variables, snapshot at creation.
+    shadow bound: Vec<str> = spawn Vec<str> {}
+    param = node.a
+    while param >= 0 {
+        bound.push(nodes.get(param).text)
+        param = nodes.get(param).c
+    }
+    shadow free: Vec<str> = spawn Vec<str> {}
+    llvm_collect_free(ctx, nodes, node.b, bound, free)
+    shadow cap_tys: Vec<str> = spawn Vec<str> {}
+    i = 0
+    while i < free.len() {
+        atom cap_ty: str = llvm_capture_type(ctx, free.get(i))
+        if cap_ty == "" {
+            llvm_fail(ctx, f"capture of {free.get(i)}")
+            return llvm_val("int", "0")
+        }
+        atom valid: str = llvm_validate_type(ctx, cap_ty, "", 1)
+        if valid == "" || valid == "void" {
+            if ctx.error == "" {
+                llvm_fail(ctx, f"type {cap_ty} (capture of {free.get(i)})")
+            }
+            return llvm_val("int", "0")
+        }
+        cap_tys.push(valid)
+        i += 1
+    }
+    atom symbol: str = llvm_queue_closure(ctx, nodes, idx, canon, "", free, cap_tys)
+    // Environment block: one word per capture, each
+    // snapshot deep-copied in (llvm_payload_encode).
+    shadow env_reg: str = "null"
+    if free.len() > 0 {
+        atom byte_count: int = free.len() * 8
+        env_reg = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{env_reg} = call ptr @malloc(i64 {byte_count})")
+        i = 0
+        while i < free.len() {
+            atom value: LlvmVal = llvm_load_name(ctx, free.get(i))
+            if ctx.error != "" { return llvm_val(canon, "null") }
+            atom word: str = llvm_payload_encode(ctx, nodes, cap_tys.get(i), value)
+            if ctx.error != "" { return llvm_val(canon, "null") }
+            atom slot: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{slot} = getelementptr i64, ptr {env_reg}, i64 {i}")
+            llvm_insn(ctx, f"store i64 {word}, ptr {slot}")
+            i += 1
+        }
+    }
+    return llvm_val(canon, llvm_closure_alloc(ctx, symbol, env_reg))
+}
+
+// An expression with an expected type: a lambda literal
+// takes untyped parameters and its return type from it,
+// a named pulse wraps at its signature; everything else
+// emits as llvm_expr does.
+pulse llvm_expr_exp(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> LlvmVal {
+    if ctx.error != "" { return llvm_val("int", "0") }
+    if idx < 0 || idx >= nodes.len() {
+        return llvm_expr(ctx, nodes, idx)
+    }
+    atom node = nodes.get(idx)
+    if node.kind == ND_CLOSURE {
+        return llvm_closure_expr(ctx, nodes, idx, expected)
+    }
+    if node.kind == ND_IDENT && llvm_scope_index(ctx, node.text) < 0 && llvm_glob_index(ctx, node.text) < 0 && llvm_sig_index(ctx, node.text) >= 0 {
+        return llvm_pulse_value(ctx, node.text, expected)
+    }
+    return llvm_expr(ctx, nodes, idx)
+}
+
+// ---- calls ----------------------------------------------------
+
+// Call through a closure value: callee evaluated once,
+// the empty-closure panic before argument evaluation
+// (stage 0's order), arguments left to right, then the
+// indirect call with the environment first.
+pulse llvm_closure_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, callee_ty: str) -> LlvmVal {
+    atom node = nodes.get(idx)
+    atom params: Vec<str> = llvm_closure_params(callee_ty)
+    atom ret: str = llvm_closure_ret(callee_ty)
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = node.b
+    while arg >= 0 {
+        arg_nodes.push(arg)
+        arg = nodes.get(arg).c
+    }
+    if arg_nodes.len() != params.len() {
+        llvm_fail(ctx, f"closure call with {arg_nodes.len()} arguments for {params.len()} parameters")
+        return llvm_val("int", "0")
+    }
+    atom callee: LlvmVal = llvm_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return callee }
+    atom fn_slot: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{fn_slot} = getelementptr %xp.closure, ptr {callee.reg}, i32 0, i32 0")
+    atom fn_reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{fn_reg} = load ptr, ptr {fn_slot}")
+    atom env_slot: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{env_slot} = getelementptr %xp.closure, ptr {callee.reg}, i32 0, i32 1")
+    atom env_reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{env_reg} = load ptr, ptr {env_slot}")
+    atom empty: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{empty} = icmp eq ptr {fn_reg}, null")
+    atom panic_label: str = llvm_new_label(ctx)
+    atom ok_label: str = llvm_new_label(ctx)
+    llvm_branch(ctx, f"br i1 {empty}, label %{panic_label}, label %{ok_label}")
+    llvm_emit_label(ctx, panic_label)
+    atom message: str = llvm_str_const(ctx, "called an empty closure (it was never assigned a value)")
+    llvm_insn(ctx, f"call void @xp_llvm_panic(ptr {message})")
+    llvm_branch(ctx, "unreachable")
+    llvm_emit_label(ctx, ok_label)
+    shadow joined: str = f"ptr {env_reg}"
+    shadow i: int = 0
+    while i < params.len() {
+        atom value: LlvmVal = llvm_expr_exp(ctx, nodes, arg_nodes.get(i), params.get(i))
+        if ctx.error != "" { return value }
+        atom bare: str = llvm_bare_type(params.get(i))
+        atom coerced: LlvmVal = llvm_coerce(ctx, value, bare)
+        if ctx.error != "" { return value }
+        joined = f"{joined}, {llvm_ir_type_ctx(ctx, bare)} {coerced.reg}"
+        i += 1
+    }
+    if ret == "void" {
+        llvm_insn(ctx, f"call void {fn_reg}({joined})")
+        return llvm_val("void", "")
+    }
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = call {llvm_ir_type_ctx(ctx, ret)} {fn_reg}({joined})")
+    return llvm_val(ret, reg)
+}
+
+// ---- function emission ----------------------------------------
+
+// One queued closure function: a lambda body with its
+// captures as environment slots and parameters in slots
+// (value heap parameters copy, ref/mut_ref alias, as
+// pulse parameters do), or a named-pulse wrapper.
+pulse llvm_emit_closure_fn(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, index: int) -> str {
+    atom ty: str = ctx.clo_tys.get(index)
+    atom params: Vec<str> = llvm_closure_params(ty)
+    atom ret: str = llvm_closure_ret(ty)
+    llvm_begin_function(ctx, ret)
+    ctx.owner = "<closure>"
+    shadow signature: str = "ptr %env"
+    shadow i: int = 0
+    while i < params.len() {
+        atom bare: str = llvm_bare_type(params.get(i))
+        signature = f"{signature}, {llvm_ir_type_ctx(ctx, bare)} %arg{i + 1}"
+        i += 1
+    }
+    if ctx.clo_wrap.get(index) != "" {
+        atom name: str = ctx.clo_wrap.get(index)
+        atom sig: int = llvm_sig_index(ctx, name)
+        if sig < 0 {
+            llvm_fail(ctx, f"pulse {name} as a value (closure)")
+            return ""
+        }
+        atom pulse_params: Vec<str> = llvm_sig_params(ctx, sig)
+        if pulse_params.len() != params.len() {
+            llvm_fail(ctx, f"pulse {name} as a {ty} value")
+            return ""
+        }
+        shadow joined: str = ""
+        i = 0
+        while i < params.len() {
+            if i > 0 { joined = f"{joined}, " }
+            atom bare: str = llvm_bare_type(params.get(i))
+            joined = f"{joined}{llvm_ir_type_ctx(ctx, bare)} %arg{i + 1}"
+            i += 1
+        }
+        shadow symbol: str = f"@xp_llvm_p_{llvm_mangle(name)}"
+        if name == "main" { symbol = "@xp_llvm_main" }
+        atom pulse_ret: str = ctx.sig_rets.get(sig)
+        if ret == "void" {
+            if pulse_ret == "void" {
+                llvm_insn(ctx, f"call void {symbol}({joined})")
+            } else {
+                atom ignored: str = llvm_new_tmp(ctx)
+                llvm_insn(ctx, f"{ignored} = call {llvm_ir_type_ctx(ctx, pulse_ret)} {symbol}({joined})")
+            }
+            llvm_branch(ctx, "ret void")
+        } else {
+            if pulse_ret == "void" {
+                llvm_fail(ctx, f"pulse {name} as a {ty} value")
+                return ""
+            }
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = call {llvm_ir_type_ctx(ctx, pulse_ret)} {symbol}({joined})")
+            atom coerced: LlvmVal = llvm_coerce(ctx, llvm_val(pulse_ret, reg), ret)
+            if ctx.error != "" { return "" }
+            llvm_branch(ctx, f"ret {llvm_ir_type_ctx(ctx, ret)} {coerced.reg}")
+        }
+        shadow out: str = f"define private {llvm_ir_type_ctx(ctx, ret)} @xp.closure.{index}({signature}) " + "{\nentry:\n"
+        out = f"{out}{ctx.entry}{ctx.out}" + "}\n\n"
+        return out
+    }
+    atom node = nodes.get(ctx.clo_nodes.get(index))
+    // Captures first, parameters over them: a parameter
+    // shadows a capture of the same name.
+    shadow cap_names: Vec<str> = spawn Vec<str> {}
+    shadow cap_tys: Vec<str> = spawn Vec<str> {}
+    if ctx.clo_cap_names.get(index) != "" {
+        cap_names = str_split(ctx.clo_cap_names.get(index), "\n")
+        cap_tys = str_split(ctx.clo_cap_tys.get(index), "\n")
+    }
+    i = 0
+    while i < cap_names.len() {
+        ctx.scope_names.push(cap_names.get(i))
+        ctx.scope_tys.push(cap_tys.get(i))
+        ctx.scope_slots.push(f"@env:{i}")
+        ctx.scope_refs.push(0)
+        i += 1
+    }
+    shadow param: int = node.a
+    i = 0
+    while param >= 0 && i < params.len() {
+        atom bare: str = llvm_bare_type(params.get(i))
+        atom slot: str = f"%v{ctx.slot}"
+        ctx.slot += 1
+        ctx.entry = f"{ctx.entry}  {slot} = alloca {llvm_ir_type_ctx(ctx, bare)}\n"
+        ctx.scope_names.push(nodes.get(param).text)
+        ctx.scope_tys.push(bare)
+        ctx.scope_slots.push(slot)
+        shadow is_ref: int = 0
+        if llvm_is_heap(ctx, bare) && llvm_type_is_ref(params.get(i)) == 1 {
+            is_ref = 1
+        }
+        ctx.scope_refs.push(is_ref)
+        if llvm_is_heap(ctx, bare) && is_ref == 0 {
+            atom copied: str = llvm_copy_value(ctx, nodes, bare, f"%arg{i + 1}")
+            if ctx.error != "" { return "" }
+            llvm_insn(ctx, f"store ptr {copied}, ptr {slot}")
+        } else {
+            llvm_insn(ctx, f"store {llvm_ir_type_ctx(ctx, bare)} %arg{i + 1}, ptr {slot}")
+        }
+        param = nodes.get(param).c
+        i += 1
+    }
+    if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
+        llvm_block(ctx, nodes, node.b)
+        if ctx.error != "" { return "" }
+        if ret == "void" {
+            llvm_branch(ctx, "ret void")
+        } else {
+            atom message: str = llvm_str_const(ctx, "reached the end of a closure without returning a value")
+            llvm_insn(ctx, f"call void @xp_llvm_panic(ptr {message})")
+            llvm_branch(ctx, "unreachable")
+        }
+    } elif node.b >= 0 && (nodes.get(node.b).kind == ND_EXPR_STMT || nodes.get(node.b).kind == ND_ASSIGN || nodes.get(node.b).kind == ND_RETURN || nodes.get(node.b).kind == ND_IF || nodes.get(node.b).kind == ND_WHILE || nodes.get(node.b).kind == ND_FOR || nodes.get(node.b).kind == ND_PROBE) {
+        llvm_stmt(ctx, nodes, node.b)
+        if ctx.error != "" { return "" }
+        if ret == "void" {
+            llvm_branch(ctx, "ret void")
+        } else {
+            atom message: str = llvm_str_const(ctx, "reached the end of a closure without returning a value")
+            llvm_insn(ctx, f"call void @xp_llvm_panic(ptr {message})")
+            llvm_branch(ctx, "unreachable")
+        }
+    } else {
+        if ret == "void" {
+            if node.b >= 0 {
+                llvm_expr(ctx, nodes, node.b)
+                if ctx.error != "" { return "" }
+            }
+            llvm_branch(ctx, "ret void")
+        } else {
+            atom value: LlvmVal = llvm_expr_exp(ctx, nodes, node.b, ret)
+            if ctx.error != "" { return "" }
+            atom coerced: LlvmVal = llvm_coerce(ctx, value, ret)
+            if ctx.error != "" { return "" }
+            llvm_branch(ctx, f"ret {llvm_ir_type_ctx(ctx, ret)} {coerced.reg}")
+        }
+    }
+    shadow out: str = f"define private {llvm_ir_type_ctx(ctx, ret)} @xp.closure.{index}({signature}) " + "{\nentry:\n"
+    out = f"{out}{ctx.entry}{ctx.out}" + "}\n\n"
+    return out
+}
+
+// Drain the closure queue: emitting one body may queue
+// nested closures and request copy helpers, so the
+// caller alternates this with llvm_emit_helpers until
+// both queues are empty.
+pulse llvm_emit_closure_fns(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>) -> str {
+    shadow out: str = ""
+    while ctx.clo_done < ctx.clo_tys.len() {
+        atom index: int = ctx.clo_done
+        ctx.clo_done += 1
+        // Queued bodies live in the module arena (copied
+        // there at the creation site), whatever arena the
+        // creation expression was parsed into.
+        shadow module_arena: Vec<Node> = ctx.module_nodes
+        out = f"{out}{llvm_emit_closure_fn(ctx, module_arena, index)}"
+        if ctx.error != "" { return out }
+    }
+    return out
+}
