@@ -192,7 +192,7 @@ pulse lys_enum_construct(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, enum_name: s
     // being replaced still sees the old one.
     shadow i: int = 0
     while i < arg_nodes.len() {
-        atom value_ty: str = lys_expr(ctx, nodes, arg_nodes.get(i))
+        atom value_ty: str = lys_expr_exp(ctx, nodes, arg_nodes.get(i), payload.get(i))
         if ctx.error != "" { return "" }
         lys_convert(ctx, value_ty, payload.get(i))
         if ctx.error != "" { return "" }
