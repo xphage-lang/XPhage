@@ -119,6 +119,11 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
         atom left: str = llvm_expr_type(ctx, nodes, node.a)
         atom right: str = llvm_expr_type(ctx, nodes, node.b)
         if left == "str" || right == "str" { return "str" }
+        if node.text == "<<" || node.text == ">>" {
+            if llvm_is_extended(left) { return left }
+        }
+        if llvm_is_extended(left) { return left }
+        if llvm_is_extended(right) { return right }
         return llvm_binary_common(left, right)
     }
     if node.kind == ND_UNARY {
@@ -160,6 +165,9 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
             }
             atom sig: int = llvm_sig_index(ctx, callee.text)
             if sig >= 0 { return ctx.sig_rets.get(sig) }
+            if llvm_is_extended(callee.text) && llvm_scope_type(ctx, callee.text) == "" && llvm_glob_type(ctx, callee.text) == "" {
+                return callee.text
+            }
             return "int"
         }
         if callee.kind == ND_FIELD {
@@ -172,6 +180,10 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
                 if qsig >= 0 { return ctx.sig_rets.get(qsig) }
             }
             atom recv_ty: str = llvm_expr_type(ctx, nodes, callee.a)
+            if llvm_is_extended(recv_ty) {
+                atom numeric_ty: str = llvm_numeric_method_type(recv_ty, callee.text)
+                if numeric_ty != "" { return numeric_ty }
+            }
             atom method_ty: str = llvm_container_method_type(recv_ty, callee.text)
             if method_ty != "" { return method_ty }
             if recv_ty == "str" {
@@ -214,6 +226,9 @@ pulse llvm_expr_type(ctx: ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> str {
     }
     if node.kind == ND_INDEX {
         atom recv_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        if llvm_is_simd(recv_ty) {
+            return llvm_simd_elem(recv_ty)
+        }
         if llvm_container_kind(recv_ty) == "Vec" {
             return llvm_container_elems(recv_ty).get(0)
         }
@@ -406,6 +421,9 @@ pulse llvm_place_type(ctx: ref LlvmCtx, name: str) -> str {
 // and %g renderings), bool/char through their helpers.
 pulse llvm_value_to_str(ctx: mut_ref LlvmCtx, value: LlvmVal) -> str {
     if value.ty == "str" { return value.reg }
+    if llvm_is_extended(value.ty) {
+        return llvm_numeric_to_str(ctx, value)
+    }
     atom reg: str = llvm_new_tmp(ctx)
     if llvm_is_int_like(value.ty) && value.ty != "bool" && value.ty != "char" {
         if value.ty == "u64" {
@@ -584,6 +602,9 @@ pulse llvm_binary_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lh
     shadow compare: int = 0
     if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
         compare = 1
+    }
+    if llvm_is_extended(lhs.ty) || llvm_is_extended(rhs.ty) {
+        return llvm_numeric_binary(ctx, nodes, op, lhs, rhs)
     }
     if llvm_is_heap(ctx, lhs.ty) || llvm_is_heap(ctx, rhs.ty) {
         if compare == 0 || lhs.ty != rhs.ty {
@@ -775,6 +796,9 @@ pulse llvm_unary(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVa
     }
     atom operand: LlvmVal = llvm_expr(ctx, nodes, node.a)
     if ctx.error != "" { return operand }
+    if llvm_is_extended(operand.ty) && (node.text == "-" || node.text == "~") {
+        return llvm_numeric_unary(ctx, node.text, operand)
+    }
     if node.text == "*" {
         atom pointee: str = llvm_ptr_pointee(operand.ty)
         if pointee == "" || pointee == "void" {
@@ -855,6 +879,9 @@ pulse llvm_cast(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
     }
     atom value: LlvmVal = llvm_expr(ctx, nodes, args.get(0))
     if ctx.error != "" { return value }
+    if llvm_is_extended(target) || llvm_is_extended(value.ty) {
+        return llvm_numeric_cast(ctx, target, value)
+    }
     if value.ty == "str" && target != "str" {
         llvm_fail(ctx, f"cast from str to {target_text}")
         return value
@@ -911,6 +938,9 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
             return llvm_val("int", "0")
         }
         atom recv_ty: str = llvm_expr_type(ctx, nodes, callee.a)
+        if llvm_is_extended(recv_ty) {
+            return llvm_numeric_method(ctx, nodes, idx, recv_ty)
+        }
         if llvm_is_container(recv_ty) {
             atom canon: str = llvm_validate_type(ctx, recv_ty, "", 0)
             if canon == "" {
@@ -980,6 +1010,9 @@ pulse llvm_call(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
     }
     atom sig: int = llvm_sig_index(ctx, name)
     if sig < 0 {
+        if llvm_is_extended(name) {
+            return llvm_numeric_construct(ctx, nodes, idx, name)
+        }
         if name == "cast" { return llvm_cast(ctx, nodes, idx) }
         if name == "os_exit" {
             shadow arg: int = node.b
@@ -1097,10 +1130,16 @@ pulse llvm_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
     atom node = nodes.get(idx)
     if node.kind == ND_INT {
         shadow ty: str = llvm_int_literal_type(node.text)
+        if ty == "decimal" || ty == "bigint" {
+            return llvm_numeric_literal(ctx, node.text, 0)
+        }
         if ty == "" { ty = "int" }
         return llvm_val(ty, llvm_int_literal(ctx, node.text))
     }
     if node.kind == ND_FLOAT {
+        if llvm_float_literal_type(node.text) == "decimal" {
+            return llvm_numeric_literal(ctx, node.text, 1)
+        }
         return llvm_val(llvm_float_literal_type(node.text), llvm_float_literal(ctx, node.text))
     }
     if node.kind == ND_BOOL {
@@ -1124,9 +1163,23 @@ pulse llvm_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         if node.text == "&&" || node.text == "||" {
             return llvm_logic(ctx, nodes, idx)
         }
-        atom lhs: LlvmVal = llvm_expr(ctx, nodes, node.a)
+        // A flex literal beside an extended operand takes
+        // that type, exact; a shift count stays int.
+        shadow lhs: LlvmVal = llvm_val("int", "0")
+        shadow rhs: LlvmVal = llvm_val("int", "0")
+        atom left_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        atom right_ty: str = llvm_expr_type(ctx, nodes, node.b)
+        if llvm_is_extended(right_ty) && llvm_is_flex_literal(nodes, node.a) && node.text != "<<" && node.text != ">>" {
+            lhs = llvm_numeric_flex(ctx, nodes, node.a, right_ty)
+        } else {
+            lhs = llvm_expr(ctx, nodes, node.a)
+        }
         if ctx.error != "" { return lhs }
-        atom rhs: LlvmVal = llvm_expr(ctx, nodes, node.b)
+        if llvm_is_extended(lhs.ty) && llvm_is_flex_literal(nodes, node.b) && node.text != "<<" && node.text != ">>" {
+            rhs = llvm_numeric_flex(ctx, nodes, node.b, lhs.ty)
+        } else {
+            rhs = llvm_expr(ctx, nodes, node.b)
+        }
         if ctx.error != "" { return rhs }
         return llvm_binary_values(ctx, nodes, node.text, lhs, rhs)
     }
@@ -1151,6 +1204,10 @@ pulse llvm_expr(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal
         return llvm_field_access(ctx, nodes, idx)
     }
     if node.kind == ND_INDEX {
+        atom recv_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        if llvm_is_simd(recv_ty) {
+            return llvm_numeric_index(ctx, nodes, idx, recv_ty)
+        }
         return llvm_cont_index(ctx, nodes, idx)
     }
     if node.kind == ND_AMBIENT {
@@ -1172,6 +1229,11 @@ pulse llvm_beam(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
     }
     atom value: LlvmVal = llvm_expr(ctx, nodes, idx)
     if ctx.error != "" { return 0 }
+    if llvm_is_extended(value.ty) {
+        atom text: str = llvm_numeric_to_str(ctx, value)
+        llvm_insn(ctx, f"call void @xp_llvm_beam_str(ptr {text})")
+        return 0
+    }
     if llvm_is_int_like(value.ty) && value.ty != "bool" && value.ty != "char" {
         if value.ty == "u64" {
             atom fmt: str = llvm_str_const(ctx, "%llu\n")
