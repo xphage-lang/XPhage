@@ -36,6 +36,7 @@ atom HIR_FINALLY: int = 30
 atom HIR_CAPSULE: int = 31
 atom HIR_UNSAFE: int = 32
 atom HIR_AMBIENT: int = 33
+atom HIR_PIPELINE: int = 34
 
 forge HirNode {
     kind: int = 0
