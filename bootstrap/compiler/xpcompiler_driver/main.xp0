@@ -748,12 +748,27 @@ pulse driver_finish_build_llvm(code: str, session: Session) -> int {
 // platform code; -1 when the target is a system-driver
 // platform (x86_64 BSD/Android, macOS, Windows), where
 // stage 0 emits an ELF object and uses the system linker.
+// AArch64 links with the own linker on every platform,
+// as stage 0 does.
 pulse driver_lysogen_platform(session: Session) -> int {
     if session.target == "" { return LNK_PLATFORM_LINUX_GNU }
     atom platform: str = target_platform(session.target)
     if platform == "linux-gnu" { return LNK_PLATFORM_LINUX_GNU }
     if platform == "linux-musl" { return LNK_PLATFORM_LINUX_MUSL }
+    if target_arch(session.target) == "aarch64" {
+        if platform == "android" { return LNK_PLATFORM_ANDROID }
+        if platform == "freebsd" { return LNK_PLATFORM_FREEBSD }
+        if platform == "netbsd" { return LNK_PLATFORM_NETBSD }
+        if platform == "openbsd" { return LNK_PLATFORM_OPENBSD }
+    }
     return -1
+}
+
+// The Lysogen emitter architecture a target names:
+// 0 x86_64 (the default), 1 AArch64.
+pulse driver_lysogen_arch(session: Session) -> int {
+    if target_arch(session.target) == "aarch64" { return 1 }
+    return 0
 }
 
 // Whether this Lysogen emission is an XCU object: an
@@ -761,6 +776,7 @@ pulse driver_lysogen_platform(session: Session) -> int {
 // which stage 0 links itself from XCU. --emit=obj and
 // system-driver builds are ELF objects.
 pulse driver_lysogen_wants_xcu(session: Session) -> bool {
+    if session.emit_obj_only { return false }
     if session.emit_xcu { return true }
     if session.command == "build" && driver_lysogen_platform(session) >= 0 { return true }
     return false
@@ -768,11 +784,12 @@ pulse driver_lysogen_wants_xcu(session: Session) -> bool {
 
 pulse driver_emit_lysogen(nodes: ref Vec<Node>, module: int, body: ref MirBody, session: Session) -> int {
     atom want_xcu: bool = driver_lysogen_wants_xcu(session)
+    atom arch: int = driver_lysogen_arch(session)
     shadow emitted: LysogenResult = spawn LysogenResult {}
     if want_xcu {
-        emitted = lysogen_emit_xcu_module(nodes, module, body)
+        emitted = lysogen_emit_xcu_module_arch(nodes, module, body, arch)
     } else {
-        emitted = lysogen_emit_module(nodes, module, body)
+        emitted = lysogen_emit_module_arch(nodes, module, body, arch)
     }
     if emitted.error != "" {
         eprint(f"xpcompiler: --backend=lysogen does not support {emitted.error} yet\n")
@@ -832,7 +849,7 @@ pulse driver_finish_lysogen(bytes: ref Vec<int>, session: Session, is_xcu: bool)
             return 1
         }
     }
-    if session.command != "build" { return 0 }
+    if session.command != "build" || session.emit_obj_only { return 0 }
     if is_xcu {
         return driver_link_lysogen_build(obj, session)
     }
@@ -954,7 +971,7 @@ pulse driver_help() -> int {
     beam "  xpcompiler --emit=obj -o <obj> <files...>      Emit a Lysogen ELF relocatable object (<obj>.o)"
     beam "  xpcompiler --emit=xcu -o <obj> <files...>      Emit a Lysogen XCU object (<obj>.xcu)"
     beam "  xpcompiler build --backend=llvm --target=<triple> <files...>  Cross-compile via clang --target (wasm needs XPHAGE_WASI_SDK + wasm xprt)"
-    beam "  xpcompiler build --backend=lysogen --target=x86_64-unknown-linux-gnu <files...>  Lysogen target triple (x86_64 today; AArch64 fails loudly)"
+    beam "  xpcompiler build --backend=lysogen --target=x86_64-unknown-linux-gnu <files...>  Lysogen target triple (x86_64 and AArch64; AArch64 links with the own linker, cross builds need XPHAGE_CROSS_XPRT)"
     beam "  xpcompiler link -o <out> <objs/archives...> [-lfoo]  Lysogen linker: XCU/ELF objects + archives -> ELF executable (--platform=linux-gnu|linux-musl|android|freebsd|netbsd|openbsd, --interp=PATH, --needed=SONAME)"
     beam "  xpcompiler --allocation-report <files...>  Escape-class report"
     beam "  xpcompiler --unsafe-report <files...>    Trust-zone unsafe-surface report"
@@ -1378,13 +1395,10 @@ pulse driver_link_libs(session: Session) -> str {
 pulse driver_target_error(session: Session) -> str {
     if session.target == "" { return "" }
     atom arch: str = target_arch(session.target)
-    shadow lysogen: bool = session.emit_obj || session.backend == "lysogen"
+    shadow lysogen: bool = session.emit_obj || session.emit_xcu || session.backend == "lysogen"
     shadow llvm: bool = session.emit_llvm || session.backend == "llvm"
     if lysogen {
-        if arch == "aarch64" {
-            return f"xpcompiler: --backend=lysogen --target={session.target}: the AArch64 Lysogen emitter is not ported yet (x86_64 only today; stage 0 emits AArch64, xpcompiler will not silently emit the wrong architecture)"
-        }
-        if arch != "x86_64" {
+        if arch != "x86_64" && arch != "aarch64" {
             return f"\x1b[1;31mlysogen: target '{session.target}' is not supported (x86_64 and AArch64 native backends); use --backend=llvm for other targets\x1b[0m"
         }
         atom platform: str = target_platform(session.target)
