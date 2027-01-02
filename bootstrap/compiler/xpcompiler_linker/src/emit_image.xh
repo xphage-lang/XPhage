@@ -1,0 +1,724 @@
+// xpcompiler_linker/emit_image -- layout assignment, the
+// dynamic tables, PLT/GOT synthesis, relocation
+// application and the ELF header/program headers.
+// emit.xh holds the placed-section collection, symbol
+// addressing and the image patchers this phase drives.
+
+pulse lnk_intern_dyn(ctx: mut_ref LinkCtx, name: str) -> int {
+    if ctx.dynstr_off.has(name) { return ctx.dynstr_off.get(name) }
+    atom off: int = ctx.dynstr.len()
+    shadow i: int = 0
+    while i < name.len() {
+        ctx.dynstr.push(lnk_byte(name, i))
+        i += 1
+    }
+    ctx.dynstr.push(0)
+    ctx.dynstr_off.set(name, off)
+    return off
+}
+
+pulse lnk_add_dynsym(ctx: mut_ref LinkCtx, name: str) -> int {
+    if !lnk_contains(ctx.dynsym_names, name) {
+        ctx.dynsym_names.push(name)
+    }
+    return ctx.dynsym_names.len()
+}
+
+// Place a run of sections [begin, end) at the cursor.
+pulse lnk_place_range(ctx: mut_ref LinkCtx, begin: int, end: int, cursor: int) -> int {
+    shadow cur: int = cursor
+    shadow i: int = begin
+    while i < end {
+        cur = lnk_align_up(cur, ctx.p_align.get(i))
+        ctx.p_addr.set(i, cur)
+        cur += ctx.p_size.get(i)
+        i += 1
+    }
+    return cur
+}
+
+pulse lnk_emit_image(ctx: mut_ref LinkCtx, linker_defined: ref Vec<str>) -> bool {
+    atom platform: int = ctx.opts.platform
+    atom has_init_fn: bool = lnk_global_index(ctx, "_init") >= 0
+    atom has_fini_fn: bool = lnk_global_index(ctx, "_fini") >= 0
+    lnk_build_start(ctx, has_init_fn, has_fini_fn)
+    // Dynamic symbol table contents, stage 0's order.
+    ctx.dynsym_names.push("")
+    shadow i: int = 0
+    while i < ctx.plt_syms.len() { lnk_add_dynsym(ctx, ctx.plt_syms.get(i)) i += 1 }
+    i = 0
+    while i < ctx.copy_syms.len() { lnk_add_dynsym(ctx, ctx.copy_syms.get(i)) i += 1 }
+    i = 0
+    while i < ctx.got_syms.len() { lnk_add_dynsym(ctx, ctx.got_syms.get(i)) i += 1 }
+    i = 0
+    while i < ctx.tlsie_syms.len() { lnk_add_dynsym(ctx, ctx.tlsie_syms.get(i)) i += 1 }
+    i = 0
+    while i < ctx.abs64_syms.len() { lnk_add_dynsym(ctx, ctx.abs64_syms.get(i)) i += 1 }
+    i = 0
+    while i < linker_defined.len() { lnk_add_dynsym(ctx, linker_defined.get(i)) i += 1 }
+    i = 0
+    while i < ctx.dynsym_names.len() {
+        ctx.dynsym_index.set(ctx.dynsym_names.get(i), i)
+        i += 1
+    }
+    ctx.dynstr.push(0)
+    i = 0
+    while i < ctx.dynsym_names.len() {
+        if ctx.dynsym_names.get(i) != "" { lnk_intern_dyn(ctx, ctx.dynsym_names.get(i)) }
+        i += 1
+    }
+    i = 0
+    while i < ctx.needed.len() { lnk_intern_dyn(ctx, ctx.needed.get(i)) i += 1 }
+    // Sizes of the synthesized RX pieces.
+    atom interp_size: int = ctx.interp.len() + 1
+    atom note_size: int = ctx.note_bytes.len()
+    shadow synth_data_size: int = 0
+    if platform == LNK_PLATFORM_ANDROID { synth_data_size = 64 }
+    if platform == LNK_PLATFORM_NETBSD { synth_data_size = 32 }
+    atom hash_size: int = (2 + 251 + ctx.dynsym_names.len()) * 4
+    atom dynsym_size: int = ctx.dynsym_names.len() * 24
+    shadow plt_entries: int = ctx.plt_syms.len()
+    if !ctx.aarch64 { plt_entries = plt_entries + 1 }
+    atom plt_size: int = 16 * plt_entries
+    shadow got_dyn_count: int = 0
+    i = 0
+    while i < ctx.got_syms.len() {
+        if !ctx.plt_index.has(ctx.got_syms.get(i)) { got_dyn_count += 1 }
+        i += 1
+    }
+    atom rela_count: int = ctx.plt_syms.len() + ctx.copy_syms.len() + got_dyn_count + ctx.tlsie_syms.len() + ctx.abs64_dyn_count
+    atom rela_size: int = rela_count * 24
+    // Collect input sections by kind, object order kept.
+    i = 0
+    while i < ctx.objects.len() {
+        shadow placed: Vec<int> = spawn Vec<int> {}
+        atom sec_count: int = ctx.objects.get(i).sec_name.len()
+        shadow si: int = 0
+        while si < sec_count {
+            placed.push(-1)
+            si += 1
+        }
+        ctx.sec_placed.push(placed)
+        i += 1
+    }
+    lnk_collect(ctx, LNK_SEC_TEXT)
+    atom text_end: int = ctx.p_obj.len()
+    lnk_collect(ctx, LNK_SEC_RODATA)
+    atom rodata_end: int = ctx.p_obj.len()
+    lnk_collect_named(ctx, ".preinit_array")
+    atom preinit_end: int = ctx.p_obj.len()
+    lnk_collect_named(ctx, ".init_array")
+    atom init_end: int = ctx.p_obj.len()
+    lnk_collect_named(ctx, ".fini_array")
+    atom fini_end: int = ctx.p_obj.len()
+    lnk_collect(ctx, LNK_SEC_DATA)
+    atom data_end: int = ctx.p_obj.len()
+    lnk_collect(ctx, LNK_SEC_TDATA)
+    atom tdata_end: int = ctx.p_obj.len()
+    lnk_collect(ctx, LNK_SEC_TBSS)
+    atom tbss_end: int = ctx.p_obj.len()
+    lnk_collect(ctx, LNK_SEC_BSS)
+    atom bss_end: int = ctx.p_obj.len()
+    // Assign addresses: RX at the base, RW on the next
+    // page after RX.
+    shadow phnum: int = 6
+    if note_size > 0 { phnum = 7 }
+    shadow cur: int = LNK_BASE + 64 + phnum * 56
+    cur = lnk_align_up(cur, 1)
+    atom interp_addr: int = cur
+    cur += interp_size
+    cur = lnk_align_up(cur, 4)
+    atom note_addr: int = cur
+    cur += note_size
+    cur = lnk_align_up(cur, 8)
+    atom hash_addr: int = cur
+    cur += hash_size
+    cur = lnk_align_up(cur, 8)
+    atom dynsym_addr: int = cur
+    cur += dynsym_size
+    atom dynstr_addr: int = cur
+    cur += ctx.dynstr.len()
+    cur = lnk_align_up(cur, 8)
+    atom rela_addr: int = cur
+    cur += rela_size
+    cur = lnk_align_up(cur, 16)
+    ctx.plt_addr = cur
+    cur += plt_size
+    shadow synth_size: int = 0
+    i = 0
+    while i < ctx.synth_code.len() {
+        synth_size += ctx.synth_code.get(i).len()
+        i += 1
+    }
+    cur = lnk_align_up(cur, 16)
+    ctx.start_addr = cur
+    cur += ctx.start_code.len() + synth_size
+    shadow synth_at: int = ctx.start_addr + ctx.start_code.len()
+    i = 0
+    while i < ctx.synth_helpers.len() {
+        ctx.synth_addr.set(i, synth_at)
+        synth_at += ctx.synth_code.get(i).len()
+        i += 1
+    }
+    cur = lnk_place_range(ctx, 0, text_end, cur)
+    cur = lnk_place_range(ctx, text_end, rodata_end, cur)
+    atom rx_end: int = cur
+    atom rw_base: int = lnk_align_up(rx_end, 4096)
+    cur = rw_base
+    atom got_size: int = 8 * (3 + ctx.all_got.len())
+    cur = lnk_align_up(cur, 8)
+    ctx.got_addr = cur
+    cur += got_size
+    atom dynamic_size: int = 16 * (ctx.needed.len() + 24)
+    cur = lnk_align_up(cur, 8)
+    ctx.dynamic_addr = cur
+    cur += dynamic_size
+    cur = lnk_align_up(cur, 8)
+    ctx.synth_data_addr = cur
+    cur += synth_data_size
+    ctx.preinit_addr = lnk_align_up(cur, 8)
+    ctx.preinit_end = ctx.preinit_addr
+    cur = lnk_place_range(ctx, rodata_end, preinit_end, cur)
+    if preinit_end > rodata_end {
+        ctx.preinit_end = ctx.p_addr.get(preinit_end - 1) + ctx.p_size.get(preinit_end - 1)
+    }
+    ctx.init_array_addr = lnk_align_up(cur, 8)
+    ctx.init_array_end = ctx.init_array_addr
+    cur = lnk_place_range(ctx, preinit_end, init_end, cur)
+    if init_end > preinit_end {
+        ctx.init_array_end = ctx.p_addr.get(init_end - 1) + ctx.p_size.get(init_end - 1)
+    }
+    ctx.fini_array_addr = lnk_align_up(cur, 8)
+    ctx.fini_array_end = ctx.fini_array_addr
+    cur = lnk_place_range(ctx, init_end, fini_end, cur)
+    if fini_end > init_end {
+        ctx.fini_array_end = ctx.p_addr.get(fini_end - 1) + ctx.p_size.get(fini_end - 1)
+    }
+    cur = lnk_place_range(ctx, fini_end, data_end, cur)
+    // TLS: tdata (file) then tbss (memory only).
+    ctx.tls_align = 1
+    i = data_end
+    while i < tbss_end {
+        ctx.tls_align = lnk_max(ctx.tls_align, ctx.p_align.get(i))
+        i += 1
+    }
+    cur = lnk_align_up(cur, ctx.tls_align)
+    ctx.tls_addr = cur
+    cur = lnk_place_range(ctx, data_end, tdata_end, cur)
+    ctx.tls_filesz = cur - ctx.tls_addr
+    cur = lnk_place_range(ctx, tdata_end, tbss_end, cur)
+    ctx.tls_memsz = cur - ctx.tls_addr
+    atom rw_filesz: int = cur - rw_base
+    cur = lnk_place_range(ctx, tbss_end, bss_end, cur)
+    // Commons, then copy-relocation space, in bss.
+    i = 0
+    while i < ctx.g_name.len() {
+        if ctx.g_common.get(i) == 1 {
+            cur = lnk_align_up(cur, ctx.g_common_align.get(i))
+            ctx.g_addr.set(i, cur)
+            cur += ctx.g_common_size.get(i)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.copy_syms.len() {
+        atom gi: int = lnk_global_index(ctx, ctx.copy_syms.get(i))
+        cur = lnk_align_up(cur, 8)
+        ctx.g_addr.set(gi, cur)
+        cur += ctx.g_copy_size.get(gi)
+        i += 1
+    }
+    atom rw_memsz: int = cur - rw_base
+    ctx.entry_addr = lnk_symbol_addr(ctx, ctx.opts.entry)
+    lnk_define_linker_symbols(ctx)
+    // Build the output image.
+    atom file_size: int = (rw_base - LNK_BASE) + rw_filesz
+    i = 0
+    while i < file_size {
+        ctx.img.push(0)
+        i += 1
+    }
+    i = 0
+    while i < ctx.p_obj.len() {
+        if ctx.p_kind.get(i) != LNK_SEC_BSS && ctx.p_kind.get(i) != LNK_SEC_TBSS {
+            atom data: Vec<int> = ctx.objects.get(ctx.p_obj.get(i)).sec_data.get(ctx.p_sec.get(i))
+            lnk_img_put(ctx, ctx.p_addr.get(i), data)
+        }
+        i += 1
+    }
+    if !lnk_emit_start(ctx) { return false }
+    lnk_emit_synth_data(ctx)
+    if note_size > 0 {
+        atom note_copy: Vec<int> = ctx.note_bytes
+        lnk_img_put(ctx, note_addr, note_copy)
+    }
+    if !lnk_emit_plt(ctx) { return false }
+    i = 0
+    while i < ctx.defined_got.len() {
+        atom addr: int = lnk_symbol_addr(ctx, ctx.defined_got.get(i))
+        if addr >= 0 {
+            lnk_img_u64(ctx, ctx.got_addr + 8 * (3 + ctx.got_index.get(ctx.defined_got.get(i))), addr)
+        }
+        i += 1
+    }
+    shadow interp_bytes: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < ctx.interp.len() {
+        interp_bytes.push(lnk_byte(ctx.interp, i))
+        i += 1
+    }
+    interp_bytes.push(0)
+    lnk_img_put(ctx, interp_addr, interp_bytes)
+    atom dynstr_copy: Vec<int> = ctx.dynstr
+    lnk_img_put(ctx, dynstr_addr, dynstr_copy)
+    lnk_emit_hash(ctx, hash_addr)
+    lnk_emit_dynsym(ctx, dynsym_addr)
+    lnk_emit_rela(ctx, rela_addr, linker_defined)
+    lnk_emit_dynamic(ctx, hash_addr, dynstr_addr, dynsym_addr, rela_addr, rela_size)
+    if !lnk_apply_relocs(ctx, linker_defined) { return false }
+    lnk_emit_headers(ctx, phnum, interp_addr, interp_size, note_addr, note_size, rx_end, rw_base, rw_filesz, rw_memsz, dynamic_size)
+    return true
+}
+
+pulse lnk_define_linker_symbols(ctx: mut_ref LinkCtx) -> int {
+    lnk_ld_set(ctx, "_DYNAMIC", ctx.dynamic_addr)
+    lnk_ld_set(ctx, "__executable_start", LNK_BASE)
+    lnk_ld_set(ctx, "__preinit_array_start", ctx.preinit_addr)
+    lnk_ld_set(ctx, "__preinit_array_end", ctx.preinit_end)
+    lnk_ld_set(ctx, "__init_array_start", ctx.init_array_addr)
+    lnk_ld_set(ctx, "__init_array_end", ctx.init_array_end)
+    lnk_ld_set(ctx, "__fini_array_start", ctx.fini_array_addr)
+    lnk_ld_set(ctx, "__fini_array_end", ctx.fini_array_end)
+    if ctx.opts.platform == LNK_PLATFORM_NETBSD {
+        lnk_ld_set(ctx, "environ", lnk_defined_or(ctx, "environ", ctx.synth_data_addr))
+        lnk_ld_set(ctx, "__progname", lnk_defined_or(ctx, "__progname", ctx.synth_data_addr + 8))
+        lnk_ld_set(ctx, "__ps_strings", lnk_defined_or(ctx, "__ps_strings", ctx.synth_data_addr + 16))
+    }
+    return ctx.ld_name.len()
+}
+
+pulse lnk_ld_set(ctx: mut_ref LinkCtx, name: str, addr: int) -> int {
+    ctx.ld_name.push(name)
+    ctx.ld_addr.push(addr)
+    return ctx.ld_name.len()
+}
+
+// A NetBSD CRT slot address: the input definition when
+// one exists, else the synthesized slot.
+pulse lnk_defined_or(ctx: ref LinkCtx, name: str, fallback: int) -> int {
+    atom gi: int = lnk_global_index(ctx, name)
+    if gi >= 0 && ctx.g_is_copy.get(gi) == 0 {
+        if ctx.g_common.get(gi) == 1 { return ctx.g_addr.get(gi) }
+        if ctx.g_obj.get(gi) >= 0 {
+            return lnk_section_addr(ctx, ctx.g_obj.get(gi), ctx.g_sec.get(gi)) + ctx.g_value.get(gi)
+        }
+    }
+    return fallback
+}
+
+pulse lnk_start_target(ctx: ref LinkCtx, target: str) -> int {
+    if target == "@main" { return ctx.entry_addr }
+    if target == "@init_walker" { return ctx.start_addr + ctx.init_off }
+    if target == "@fini_walker" { return ctx.start_addr + ctx.fini_off }
+    if target == "@structors" { return ctx.synth_data_addr }
+    if target == "@empty" { return ctx.synth_data_addr + 24 }
+    if target == "@environ" { return lnk_symbol_addr(ctx, "environ") }
+    if target == "@__progname" { return lnk_symbol_addr(ctx, "__progname") }
+    if target == "@__ps_strings" { return lnk_symbol_addr(ctx, "__ps_strings") }
+    if target == "@preinit_array_start" { return ctx.preinit_addr }
+    if target == "@preinit_array_end" { return ctx.preinit_end }
+    if target == "@init_array_start" { return ctx.init_array_addr }
+    if target == "@init_array_end" { return ctx.init_array_end }
+    if target == "@fini_array_start" { return ctx.fini_array_addr }
+    if target == "@fini_array_end" { return ctx.fini_array_end }
+    if target == "_init" || target == "_fini" { return lnk_symbol_addr(ctx, target) }
+    return lnk_plt_entry(ctx, target)
+}
+
+pulse lnk_emit_start(ctx: mut_ref LinkCtx) -> bool {
+    atom start_copy: Vec<int> = ctx.start_code
+    lnk_img_put(ctx, ctx.start_addr, start_copy)
+    shadow i: int = 0
+    while i < ctx.synth_helpers.len() {
+        atom code: Vec<int> = ctx.synth_code.get(i)
+        lnk_img_put(ctx, ctx.synth_addr.get(i), code)
+        i += 1
+    }
+    shadow err: str = ""
+    i = 0
+    while i < ctx.start_fix_off.len() {
+        atom at: int = ctx.start_addr + ctx.start_fix_off.get(i)
+        atom target: int = lnk_start_target(ctx, ctx.start_fix_target.get(i))
+        atom kind: int = ctx.start_fix_kind.get(i)
+        if kind == 0 {
+            lnk_img_rel32(ctx, at, target)
+        } else { if kind == 1 {
+            atom fix_err: str = lnk_patch_adrp_add(ctx, at, target)
+            if err == "" { err = fix_err }
+        } else {
+            atom fix_err: str = lnk_patch_call26(ctx, at, target)
+            if err == "" { err = fix_err }
+        } }
+        i += 1
+    }
+    if err != "" {
+        lnk_fail(ctx, f"lysogen link: _start fixup failed: {err}")
+        return false
+    }
+    return true
+}
+
+pulse lnk_emit_synth_data(ctx: mut_ref LinkCtx) -> int {
+    if ctx.opts.platform == LNK_PLATFORM_ANDROID {
+        // structors {preinit, init, fini}: fini is
+        // {-1, fini_walker, 0} for Bionic's call_array.
+        atom empty_arr: int = ctx.synth_data_addr + 24
+        atom fini_arr: int = ctx.synth_data_addr + 40
+        lnk_img_u64(ctx, ctx.synth_data_addr, empty_arr)
+        lnk_img_u64(ctx, ctx.synth_data_addr + 8, empty_arr)
+        lnk_img_u64(ctx, ctx.synth_data_addr + 16, fini_arr)
+        lnk_img_u64(ctx, empty_arr, -1)
+        lnk_img_u64(ctx, empty_arr + 8, 0)
+        lnk_img_u64(ctx, fini_arr, -1)
+        lnk_img_u64(ctx, fini_arr + 8, ctx.start_addr + ctx.fini_off)
+        lnk_img_u64(ctx, fini_arr + 16, 0)
+    }
+    return 0
+}
+
+pulse lnk_emit_plt(ctx: mut_ref LinkCtx) -> bool {
+    if !ctx.aarch64 {
+        // PLT0: push GOT[1]; jmp GOT[2]; nop. Entries:
+        // jmp *GOT[i]; push index; jmp PLT0, with the GOT
+        // slot initially pointing back at the push.
+        shadow plt0: Vec<int> = spawn Vec<int> {}
+        plt0.push(255)
+        plt0.push(53)
+        plt0.push(0)
+        plt0.push(0)
+        plt0.push(0)
+        plt0.push(0)
+        plt0.push(255)
+        plt0.push(37)
+        plt0.push(0)
+        plt0.push(0)
+        plt0.push(0)
+        plt0.push(0)
+        plt0.push(15)
+        plt0.push(31)
+        plt0.push(64)
+        plt0.push(0)
+        lnk_img_put(ctx, ctx.plt_addr, plt0)
+        lnk_img_rel32(ctx, ctx.plt_addr + 2, ctx.got_addr + 8)
+        lnk_img_rel32(ctx, ctx.plt_addr + 8, ctx.got_addr + 16)
+        shadow i: int = 0
+        while i < ctx.plt_syms.len() {
+            atom entry: int = ctx.plt_addr + 16 * (1 + i)
+            shadow stub: Vec<int> = spawn Vec<int> {}
+            stub.push(255)
+            stub.push(37)
+            stub.push(0)
+            stub.push(0)
+            stub.push(0)
+            stub.push(0)
+            stub.push(104)
+            stub.push(0)
+            stub.push(0)
+            stub.push(0)
+            stub.push(0)
+            stub.push(233)
+            stub.push(0)
+            stub.push(0)
+            stub.push(0)
+            stub.push(0)
+            lnk_img_put(ctx, entry, stub)
+            atom slot: int = ctx.got_addr + 8 * (3 + ctx.got_index.get(ctx.plt_syms.get(i)))
+            lnk_img_rel32(ctx, entry + 2, slot)
+            lnk_img_u32(ctx, entry + 7, i)
+            lnk_img_rel32(ctx, entry + 12, ctx.plt_addr)
+            lnk_img_u64(ctx, slot, entry + 6)
+            i += 1
+        }
+        return true
+    }
+    // AArch64 PLT entry: adrp x16,got; ldr x17,[x16,lo12];
+    // add x16,x16,lo12; br x17. BIND_NOW resolves the jump
+    // slot before _start runs, so no resolver stub.
+    shadow i: int = 0
+    while i < ctx.plt_syms.len() {
+        atom entry: int = ctx.plt_addr + 16 * i
+        atom slot: int = ctx.got_addr + 8 * (3 + ctx.got_index.get(ctx.plt_syms.get(i)))
+        lnk_img_u32(ctx, entry, 0x90000010)
+        lnk_img_u32(ctx, entry + 4, 0xF9400211)
+        lnk_img_u32(ctx, entry + 8, 0x91000210)
+        lnk_img_u32(ctx, entry + 12, 0xD61F0220)
+        shadow err: str = lnk_patch_adrp(ctx, entry, slot)
+        if err == "" { err = lnk_patch_imm12(ctx, entry + 4, slot, 8) }
+        if err == "" { err = lnk_patch_imm12(ctx, entry + 8, slot, 1) }
+        if err != "" {
+            lnk_fail(ctx, f"lysogen link: PLT fixup failed: {err}")
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pulse lnk_emit_hash(ctx: mut_ref LinkCtx, hash_addr: int) -> int {
+    atom nbucket: int = 251
+    lnk_img_u32(ctx, hash_addr, nbucket)
+    lnk_img_u32(ctx, hash_addr + 4, ctx.dynsym_names.len())
+    shadow buckets: Vec<int> = spawn Vec<int> {}
+    shadow chains: Vec<int> = spawn Vec<int> {}
+    shadow i: int = 0
+    while i < nbucket { buckets.push(0) i += 1 }
+    i = 0
+    while i < ctx.dynsym_names.len() { chains.push(0) i += 1 }
+    i = 1
+    while i < ctx.dynsym_names.len() {
+        atom bucket: int = lnk_sysv_hash(ctx.dynsym_names.get(i)) % nbucket
+        chains.set(i, buckets.get(bucket))
+        buckets.set(bucket, i)
+        i += 1
+    }
+    i = 0
+    while i < nbucket {
+        lnk_img_u32(ctx, hash_addr + 8 + i * 4, buckets.get(i))
+        i += 1
+    }
+    i = 0
+    while i < chains.len() {
+        lnk_img_u32(ctx, hash_addr + 8 + (nbucket + i) * 4, chains.get(i))
+        i += 1
+    }
+    return hash_addr
+}
+
+pulse lnk_emit_dynsym(ctx: mut_ref LinkCtx, dynsym_addr: int) -> int {
+    shadow i: int = 1
+    while i < ctx.dynsym_names.len() {
+        atom at: int = dynsym_addr + i * 24
+        atom name: str = ctx.dynsym_names.get(i)
+        lnk_img_u32(ctx, at, ctx.dynstr_off.get(name))
+        atom is_copy: bool = lnk_contains(ctx.copy_syms, name)
+        atom is_tlsie: bool = lnk_contains(ctx.tlsie_syms, name)
+        atom defined_tls: bool = is_tlsie && lnk_contains(ctx.defined_tlsie, name)
+        shadow is_linker_defined: bool = false
+        shadow li: int = 0
+        while li < ctx.ld_name.len() {
+            if ctx.ld_name.get(li) == name { is_linker_defined = true }
+            li += 1
+        }
+        shadow info: int = 16 | 2
+        if is_tlsie { info = 16 | 6 } else { if is_copy || is_linker_defined { info = 16 | 1 } }
+        ctx.img.set(at - LNK_BASE + 4, info)
+        ctx.img.set(at - LNK_BASE + 5, 0)
+        if is_linker_defined {
+            lnk_img_u16(ctx, at + 6, 1)
+            lnk_img_u64(ctx, at + 8, lnk_symbol_addr(ctx, name))
+            shadow size: int = 0
+            if name == "environ" || name == "__progname" || name == "__ps_strings" { size = 8 }
+            lnk_img_u64(ctx, at + 16, size)
+        } else { if is_copy {
+            atom gi: int = lnk_global_index(ctx, name)
+            lnk_img_u16(ctx, at + 6, 1)
+            lnk_img_u64(ctx, at + 8, ctx.g_addr.get(gi))
+            lnk_img_u64(ctx, at + 16, ctx.g_copy_size.get(gi))
+        } else { if defined_tls {
+            lnk_img_u16(ctx, at + 6, 1)
+            lnk_img_u64(ctx, at + 8, lnk_symbol_addr(ctx, name))
+            shadow size: int = 0
+            atom gi: int = lnk_global_index(ctx, name)
+            if gi >= 0 && ctx.g_obj.get(gi) >= 0 {
+                size = ctx.g_size.get(gi)
+            }
+            lnk_img_u64(ctx, at + 16, size)
+        } else {
+            lnk_img_u16(ctx, at + 6, 0)
+            lnk_img_u64(ctx, at + 8, 0)
+            lnk_img_u64(ctx, at + 16, 0)
+        } } }
+        i += 1
+    }
+    return dynsym_addr
+}
+
+pulse lnk_emit_rela(ctx: mut_ref LinkCtx, rela_addr: int, linker_defined: ref Vec<str>) -> int {
+    shadow at: int = rela_addr
+    shadow r_copy: int = 5
+    shadow r_glob_dat: int = 6
+    shadow r_jump_slot: int = 7
+    shadow r_abs64: int = 1
+    shadow r_tls_tprel64: int = 17
+    if ctx.aarch64 {
+        r_copy = 1024
+        r_glob_dat = 1025
+        r_jump_slot = 1026
+        r_abs64 = 257
+        r_tls_tprel64 = 1030
+    }
+    shadow i: int = 0
+    while i < ctx.plt_syms.len() {
+        atom name: str = ctx.plt_syms.get(i)
+        at = lnk_rela_entry(ctx, at, ctx.got_addr + 8 * (3 + ctx.got_index.get(name)), ctx.dynsym_index.get(name), r_jump_slot, 0)
+        i += 1
+    }
+    i = 0
+    while i < ctx.got_syms.len() {
+        atom name: str = ctx.got_syms.get(i)
+        if !ctx.plt_index.has(name) {
+            at = lnk_rela_entry(ctx, at, ctx.got_addr + 8 * (3 + ctx.got_index.get(name)), ctx.dynsym_index.get(name), r_glob_dat, 0)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ctx.copy_syms.len() {
+        atom name: str = ctx.copy_syms.get(i)
+        at = lnk_rela_entry(ctx, at, ctx.g_addr.get(lnk_global_index(ctx, name)), ctx.dynsym_index.get(name), r_copy, 0)
+        i += 1
+    }
+    i = 0
+    while i < ctx.tlsie_syms.len() {
+        atom name: str = ctx.tlsie_syms.get(i)
+        at = lnk_rela_entry(ctx, at, ctx.got_addr + 8 * (3 + ctx.got_index.get(name)), ctx.dynsym_index.get(name), r_tls_tprel64, 0)
+        i += 1
+    }
+    // Stored pointers to undefined symbols (ABS64 in data).
+    shadow oi: int = 0
+    while oi < ctx.objects.len() {
+        atom obj: LinkObject = ctx.objects.get(oi)
+        shadow ri: int = 0
+        while ri < obj.rel_sym.len() {
+            if obj.rel_type.get(ri) == LNK_R_ABS64 {
+                atom si: int = obj.rel_sym.get(ri)
+                atom name: str = obj.sym_name.get(si)
+                if obj.sym_sec.get(si) < 0 && !lnk_sym_common(obj, si) && lnk_global_index(ctx, name) < 0 && !lnk_contains(linker_defined, name) && name != "" && ctx.sec_placed.get(oi).get(obj.rel_sec.get(ri)) >= 0 {
+                    atom placed: int = ctx.sec_placed.get(oi).get(obj.rel_sec.get(ri))
+                    if ctx.dynsym_index.has(name) {
+                        at = lnk_rela_entry(ctx, at, ctx.p_addr.get(placed) + obj.rel_off.get(ri), ctx.dynsym_index.get(name), r_abs64, obj.rel_add.get(ri))
+                    }
+                }
+            }
+            ri += 1
+        }
+        oi += 1
+    }
+    return at
+}
+
+pulse lnk_rela_entry(ctx: mut_ref LinkCtx, at: int, off: int, sym: int, rel_type: int, addend: int) -> int {
+    lnk_img_u64(ctx, at, off)
+    lnk_img_u64(ctx, at + 8, sym * 4294967296 + rel_type)
+    lnk_img_u64(ctx, at + 16, addend)
+    return at + 24
+}
+
+pulse lnk_emit_dynamic(ctx: mut_ref LinkCtx, hash_addr: int, dynstr_addr: int, dynsym_addr: int, rela_addr: int, rela_size: int) -> int {
+    shadow at: int = ctx.dynamic_addr
+    shadow i: int = 0
+    while i < ctx.needed.len() {
+        at = lnk_dyn_entry(ctx, at, 1, ctx.dynstr_off.get(ctx.needed.get(i)))
+        i += 1
+    }
+    at = lnk_dyn_entry(ctx, at, 4, hash_addr)
+    at = lnk_dyn_entry(ctx, at, 5, dynstr_addr)
+    at = lnk_dyn_entry(ctx, at, 6, dynsym_addr)
+    at = lnk_dyn_entry(ctx, at, 10, ctx.dynstr.len())
+    at = lnk_dyn_entry(ctx, at, 11, 24)
+    at = lnk_dyn_entry(ctx, at, 7, rela_addr)
+    at = lnk_dyn_entry(ctx, at, 8, rela_size)
+    at = lnk_dyn_entry(ctx, at, 9, 24)
+    at = lnk_dyn_entry(ctx, at, 3, ctx.got_addr)
+    at = lnk_dyn_entry(ctx, at, 2, ctx.plt_syms.len() * 24)
+    at = lnk_dyn_entry(ctx, at, 20, 7)
+    at = lnk_dyn_entry(ctx, at, 23, rela_addr)
+    at = lnk_dyn_entry(ctx, at, 24, 0)
+    at = lnk_dyn_entry(ctx, at, 30, 8)
+    at = lnk_dyn_entry(ctx, at, 21, 0)
+    if ctx.preinit_end > ctx.preinit_addr {
+        at = lnk_dyn_entry(ctx, at, 32, ctx.preinit_addr)
+        at = lnk_dyn_entry(ctx, at, 33, ctx.preinit_end - ctx.preinit_addr)
+    }
+    // rtld/ld.so runs the executable's arrays (FreeBSD
+    // gated by the NOINIT note; Android init only, fini
+    // registered by __libc_init through structors).
+    // Linux too: current glibc ignores the init/fini
+    // walker arguments to __libc_start_main and runs
+    // the arrays from these tags instead.
+    if lnk_global_index(ctx, "_init") >= 0 {
+        at = lnk_dyn_entry(ctx, at, 12, lnk_symbol_addr(ctx, "_init"))
+    }
+    if ctx.init_array_end > ctx.init_array_addr {
+        at = lnk_dyn_entry(ctx, at, 25, ctx.init_array_addr)
+        at = lnk_dyn_entry(ctx, at, 27, ctx.init_array_end - ctx.init_array_addr)
+    }
+    if ctx.fini_array_end > ctx.fini_array_addr {
+        at = lnk_dyn_entry(ctx, at, 26, ctx.fini_array_addr)
+        at = lnk_dyn_entry(ctx, at, 28, ctx.fini_array_end - ctx.fini_array_addr)
+    }
+    if lnk_global_index(ctx, "_fini") >= 0 {
+        at = lnk_dyn_entry(ctx, at, 13, lnk_symbol_addr(ctx, "_fini"))
+    }
+    at = lnk_dyn_entry(ctx, at, 0, 0)
+    return at
+}
+
+pulse lnk_dyn_entry(ctx: mut_ref LinkCtx, at: int, tag: int, value: int) -> int {
+    lnk_img_u64(ctx, at, tag)
+    lnk_img_u64(ctx, at + 8, value)
+    return at + 16
+}
+
+pulse lnk_emit_headers(ctx: mut_ref LinkCtx, phnum: int, interp_addr: int, interp_size: int, note_addr: int, note_size: int, rx_end: int, rw_base: int, rw_filesz: int, rw_memsz: int, dynamic_size: int) -> int {
+    shadow ident: Vec<int> = spawn Vec<int> {}
+    ident.push(127)
+    ident.push(69)
+    ident.push(76)
+    ident.push(70)
+    ident.push(2)
+    ident.push(1)
+    ident.push(1)
+    ident.push(lnk_platform_osabi(ctx.opts.platform))
+    shadow i: int = 0
+    while i < 8 { ident.push(0) i += 1 }
+    lnk_img_put(ctx, LNK_BASE, ident)
+    lnk_img_u16(ctx, LNK_BASE + 16, 2)
+    shadow machine: int = 62
+    if ctx.aarch64 { machine = 183 }
+    lnk_img_u16(ctx, LNK_BASE + 18, machine)
+    lnk_img_u32(ctx, LNK_BASE + 20, 1)
+    lnk_img_u64(ctx, LNK_BASE + 24, ctx.start_addr)
+    lnk_img_u64(ctx, LNK_BASE + 32, 64)
+    lnk_img_u64(ctx, LNK_BASE + 40, 0)
+    lnk_img_u32(ctx, LNK_BASE + 48, 0)
+    lnk_img_u16(ctx, LNK_BASE + 52, 64)
+    lnk_img_u16(ctx, LNK_BASE + 54, 56)
+    lnk_img_u16(ctx, LNK_BASE + 56, phnum)
+    lnk_img_u16(ctx, LNK_BASE + 58, 0)
+    lnk_img_u16(ctx, LNK_BASE + 60, 0)
+    lnk_img_u16(ctx, LNK_BASE + 62, 0)
+    shadow phi: int = 0
+    phi = lnk_phdr(ctx, phi, 6, 4, 64, LNK_BASE + 64, phnum * 56, phnum * 56, 8)
+    phi = lnk_phdr(ctx, phi, 3, 4, interp_addr - LNK_BASE, interp_addr, interp_size, interp_size, 1)
+    if note_size > 0 {
+        phi = lnk_phdr(ctx, phi, 4, 4, note_addr - LNK_BASE, note_addr, note_size, note_size, 4)
+    }
+    phi = lnk_phdr(ctx, phi, 1, 5, 0, LNK_BASE, rx_end - LNK_BASE, rx_end - LNK_BASE, 4096)
+    phi = lnk_phdr(ctx, phi, 1, 6, rw_base - LNK_BASE, rw_base, rw_filesz, rw_memsz, 4096)
+    phi = lnk_phdr(ctx, phi, 2, 6, ctx.dynamic_addr - LNK_BASE, ctx.dynamic_addr, dynamic_size, dynamic_size, 8)
+    phi = lnk_phdr(ctx, phi, 7, 4, ctx.tls_addr - LNK_BASE, ctx.tls_addr, ctx.tls_filesz, ctx.tls_memsz, ctx.tls_align)
+    return phi
+}
+
+pulse lnk_phdr(ctx: mut_ref LinkCtx, index: int, ph_type: int, flags: int, off: int, vaddr: int, filesz: int, memsz: int, align: int) -> int {
+    atom at: int = LNK_BASE + 64 + index * 56
+    lnk_img_u32(ctx, at, ph_type)
+    lnk_img_u32(ctx, at + 4, flags)
+    lnk_img_u64(ctx, at + 8, off)
+    lnk_img_u64(ctx, at + 16, vaddr)
+    lnk_img_u64(ctx, at + 24, vaddr)
+    lnk_img_u64(ctx, at + 32, filesz)
+    lnk_img_u64(ctx, at + 40, memsz)
+    lnk_img_u64(ctx, at + 48, align)
+    return index + 1
+}
