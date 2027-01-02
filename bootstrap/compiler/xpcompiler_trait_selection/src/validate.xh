@@ -81,7 +81,7 @@ pulse trait_validate_one_impl(db: ref DeclDb, nodes: ref Vec<Node>, lib_names: r
     while earlier < impl_idx {
         if db.impl_nexus.get(earlier) == nexus_name {
             if trait_targets_overlap(nodes, db, earlier, impl_idx) {
-                diag_emit(diags, "XP2022", f"duplicate `impl {nexus_name} for {target}`: this type already implements this nexus", node.lo, node.hi)
+                diag_emit_help(diags, "XP2022", f"duplicate `impl {nexus_name} for {target}`: this type already implements this nexus", node.lo, node.hi, nexus_name.len(), "merge the methods into the first impl or delete one of the two; each (nexus, type) pair has exactly one impl")
                 errors += 1
                 earlier = impl_idx
             }
@@ -91,7 +91,7 @@ pulse trait_validate_one_impl(db: ref DeclDb, nodes: ref Vec<Node>, lib_names: r
     atom nexus_node: int = defs_nexus(db, nexus_name)
     if nexus_node < 0 {
         if !trait_in_names(lib_names, nexus_name) && nexus_name != "Numeric" {
-            diag_emit(diags, "XP2016", f"unknown nexus `{nexus_name}`", node.lo, node.hi)
+            diag_emit_help(diags, "XP2016", f"unknown nexus `{nexus_name}`", node.lo, node.hi, nexus_name.len(), f"declare it with `nexus {nexus_name} " + "{ ... }`")
             return errors + 1
         }
         // Orphan rule: the nexus is foreign, so the type must
@@ -99,7 +99,7 @@ pulse trait_validate_one_impl(db: ref DeclDb, nodes: ref Vec<Node>, lib_names: r
         // add this impl and the two would compete.
         atom head: str = defs_type_head(target)
         if !defs_is_local_type(db, head) {
-            diag_emit(diags, "XP2023", f"orphan impl of nexus `{nexus_name}` for type `{target}`: neither the nexus nor the type is defined here", node.lo, node.hi)
+            diag_emit_help(diags, "XP2023", f"orphan `impl {nexus_name} for {target}`: neither the nexus nor the type is defined in this package", node.lo, node.hi, nexus_name.len(), f"define the impl where the nexus or the type is defined, or wrap `{target}` in your own forge and implement `{nexus_name}` for that")
             errors += 1
         }
         return errors
@@ -113,12 +113,12 @@ pulse trait_validate_one_impl(db: ref DeclDb, nodes: ref Vec<Node>, lib_names: r
         atom provided: int = defs_child(nodes, impl_node, decl.text)
         if provided < 0 {
             if decl.b < 0 {
-                diag_emit(diags, "XP2015", f"`impl {nexus_name} for {target}` is missing method `{decl.text}`", node.lo, node.hi)
+                diag_emit_help(diags, "XP2015", f"`impl {nexus_name} for {target}` is missing method `{decl.text}`", node.lo, node.hi, nexus_name.len(), f"`{nexus_name}` requires `{decl.text}`; add it to this impl")
                 errors += 1
             }
         } else {
             if !trait_sig_matches(nodes, method, provided, target) {
-                diag_emit(diags, "XP2017", f"method `{decl.text}` in `impl {nexus_name} for {target}` does not match the signature declared by nexus `{nexus_name}`", nodes.get(provided).lo, nodes.get(provided).hi)
+                diag_emit_help(diags, "XP2017", f"method `{decl.text}` in `impl {nexus_name} for {target}` does not match the signature declared by nexus `{nexus_name}`", nodes.get(provided).lo, nodes.get(provided).hi, decl.text.len(), "")
                 errors += 1
             }
         }
@@ -128,7 +128,7 @@ pulse trait_validate_one_impl(db: ref DeclDb, nodes: ref Vec<Node>, lib_names: r
     while provided_method >= 0 {
         atom decl = nodes.get(provided_method)
         if defs_child(nodes, nexus_node, decl.text) < 0 {
-            diag_emit(diags, "XP2018", f"method `{decl.text}` is not a member of nexus `{nexus_name}`", decl.lo, decl.hi)
+            diag_emit_help(diags, "XP2018", f"method `{decl.text}` is not a member of nexus `{nexus_name}`", decl.lo, decl.hi, decl.text.len(), f"move it to an inherent `impl {target} " + "{ ... }` block")
             errors += 1
         }
         provided_method = decl.c
