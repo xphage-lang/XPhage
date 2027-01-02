@@ -305,7 +305,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     // Incremental check: replay a recorded result when source,
     // path, linked module bodies and compiler version all
     // match. Dumps and emission always run the real pipeline.
-    atom use_cache: bool = session.incremental && !session.dump_tokens && !session.dump_ast && !session.dump_mir && !session.emit_xil
+    atom use_cache: bool = session.incremental && !session.dump_tokens && !session.dump_ast && !session.dump_mir && !session.emit_xil && !session.emit_llvm && !session.emit_obj
     shadow key: str = ""
     if use_cache {
         shadow key_material: Vec<str> = spawn Vec<str> {}
@@ -386,8 +386,48 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         io_write_atomic(incremental_cache_path(key), incremental_encode(record))
     }
     if errors > 0 { return 1 }
+    if session.emit_llvm {
+        atom emitted_llvm: LlvmResult = llvm_emit_module(nodes, summary.module, body)
+        if emitted_llvm.error != "" {
+            eprint(f"xpcompiler: --emit=llvm does not support {emitted_llvm.error} yet\n")
+            return 1
+        }
+        if session.command == "build" {
+            return driver_finish_build_llvm(emitted_llvm.code, session)
+        }
+        beam emitted_llvm.code
+        return 0
+    }
+    if session.emit_obj {
+        atom emitted_obj: LysogenResult = lysogen_emit_module(nodes, summary.module, body)
+        if emitted_obj.error != "" {
+            eprint(f"xpcompiler: --backend=lysogen does not support {emitted_obj.error} yet\n")
+            return 1
+        }
+        return driver_finish_lysogen(emitted_obj.bytes, session)
+    }
     if session.emit_xil {
-        atom emitted: XilResult = xil_emit_module(nodes, summary.module, body)
+        if session.emit_llvm {
+        atom emitted_llvm: LlvmResult = llvm_emit_module(nodes, summary.module, body)
+        if emitted_llvm.error != "" {
+            eprint(f"xpcompiler: --emit=llvm does not support {emitted_llvm.error} yet\n")
+            return 1
+        }
+        if session.command == "build" {
+            return driver_finish_build_llvm(emitted_llvm.code, session)
+        }
+        beam emitted_llvm.code
+        return 0
+    }
+    if session.emit_obj {
+        atom emitted_obj: LysogenResult = lysogen_emit_module(nodes, summary.module, body)
+        if emitted_obj.error != "" {
+            eprint(f"xpcompiler: --backend=lysogen does not support {emitted_obj.error} yet\n")
+            return 1
+        }
+        return driver_finish_lysogen(emitted_obj.bytes, session)
+    }
+    atom emitted: XilResult = xil_emit_module(nodes, summary.module, body)
         if emitted.error != "" {
             eprint(f"xpcompiler: --emit=xil does not support {emitted.error} yet\n")
             return 1
@@ -482,13 +522,75 @@ pulse driver_finish_build(code: str, session: Session) -> int {
     return 0
 }
 
+// Compile emitted LLVM IR to session.output with $CLANG
+// (default clang). The generated source stays next to the
+// output as <output>_gen.ll.
+pulse driver_finish_build_llvm(code: str, session: Session) -> int {
+    atom gen: str = f"{session.output}_gen.ll"
+    probe io_write(gen, code) {
+        diverge Result.Ok(n) -> { }
+        diverge Result.Err(e) -> {
+            eprint(f"xpcompiler: cannot write {gen}: {e.message}\n")
+            return 1
+        }
+    }
+    shadow clang: str = "clang"
+    probe os_env_get("CLANG") {
+        diverge Option.Some(v) -> { if v != "" { clang = v } }
+        diverge Option.None -> { }
+    }
+    atom cmd: str = f"{clang} -O2 -Wno-override-module {driver_shell_quote(gen)} -o {driver_shell_quote(session.output)} -lm"
+    atom rc: int = os_exec(cmd)
+    if rc != 0 {
+        eprint(f"LLVM compilation failed. Check: {gen}\n")
+        return 1
+    }
+    return 0
+}
+
+// Write a Lysogen ELF object; for `build`, link it with
+// the system cc and libc/libm (the object stays next to
+// the output as <output>.o, as the XIL backend leaves its
+// generated C++). For --emit=obj the object itself is the
+// output.
+pulse driver_finish_lysogen(bytes: ref Vec<int>, session: Session) -> int {
+    shadow content: str = ""
+    shadow i: int = 0
+    while i < bytes.len() {
+        content = content + str_from_byte(bytes.get(i))
+        i += 1
+    }
+    shadow obj: str = session.output
+    if session.command == "build" { obj = f"{session.output}.o" }
+    probe io_write(obj, content) {
+        diverge Result.Ok(n) -> { }
+        diverge Result.Err(e) -> {
+            eprint(f"xpcompiler: cannot write {obj}: {e.message}\n")
+            return 1
+        }
+    }
+    if session.command != "build" { return 0 }
+    shadow cc: str = "cc"
+    probe os_env_get("CC") {
+        diverge Option.Some(v) -> { if v != "" { cc = v } }
+        diverge Option.None -> { }
+    }
+    atom cmd: str = f"{cc} {driver_shell_quote(obj)} -o {driver_shell_quote(session.output)} -lm"
+    atom rc: int = os_exec(cmd)
+    if rc != 0 {
+        eprint(f"linking failed. Check: {obj}\n")
+        return 1
+    }
+    return 0
+}
+
 pulse driver_version(session: Session) -> int {
     beam "xphage 0.3.4"
     if session.verbose {
         beam "binary: xpcompiler"
         beam f"host: {os_arch()}-{os_platform()}"
         beam "release: 0.3.4"
-        beam "backends: xil"
+        beam "backends: xil, lysogen, llvm"
         beam "LLVM version: disabled"
     }
     return 0
@@ -499,6 +601,10 @@ pulse driver_help() -> int {
     beam "  xpcompiler <files...>                  Check a program"
     beam "  xpcompiler build <files...>            Compile to a binary (a.out, or -o <out>)"
     beam "  xpcompiler --emit=xil <files...>       Emit generated C++ (XIL backend)"
+    beam "  xpcompiler --emit=llvm <files...>      Emit LLVM IR (LLVM backend)"
+    beam "  xpcompiler build --backend=llvm <files...>  Compile via LLVM IR + clang"
+    beam "  xpcompiler build --backend=lysogen <files...>  Compile via the Lysogen native backend (x86_64 ELF object + cc link)"
+    beam "  xpcompiler --emit=obj -o <obj> <files...>      Emit a Lysogen ELF relocatable object"
     beam "  xpcompiler --dump-tokens <files...>    Dump lexer tokens"
     beam "  xpcompiler --dump-ast <files...>       Dump AST"
     beam "  xpcompiler --dump-mir <files...>       Dump MIR"
@@ -665,9 +771,9 @@ pulse main() -> int {
         if str_ends_with(stem, "_xp") { stem = stem.slice(0, stem.len() - 3) }
         atom parts: SplitParts = split_source(nodes, module, src, path, stem)
         if session.dry_run {
-            print(f"\n\u{1b}[1;36m── .xh (Logic Layer) ──────────────────\u{1b}[0m\n{parts.logic}")
-            print(f"\n\u{1b}[1;36m── .xui (UI Layer) ───────────────────\u{1b}[0m\n{parts.ui}")
-            print(f"\n\u{1b}[1;36m── .xp0 (Execution Layer) ────────────\u{1b}[0m\n{parts.exec}")
+            print(f"\n\x1b[1;36m── .xh (Logic Layer) ──────────────────\x1b[0m\n{parts.logic}")
+            print(f"\n\x1b[1;36m── .xui (UI Layer) ───────────────────\x1b[0m\n{parts.ui}")
+            print(f"\n\x1b[1;36m── .xp0 (Execution Layer) ────────────\x1b[0m\n{parts.exec}")
             return 0
         }
         shadow out_dir: str = session.out_dir
@@ -718,7 +824,11 @@ pulse main() -> int {
         return driver_lsp()
     }
     if session.command == "backend_unsupported" {
-        eprint(f"xpcompiler: --backend={session.backend} is not ported yet (xil is the bootstrap backend; stage 0 provides llvm/lysogen)\n")
+        if session.backend == "xcu" {
+            eprint("xpcompiler: --emit=xcu is not ported yet (the Lysogen XCU format and linker are a later chunk; --emit=obj emits the ELF object)\n")
+        } else {
+            eprint(f"xpcompiler: --backend={session.backend} is not ported yet (xil, lysogen and llvm are the bootstrap backends)\n")
+        }
         return 2
     }
     if session.command == "unknown" {
@@ -759,12 +869,14 @@ pulse main() -> int {
         i += 1
     }
     shadow worst: int = 0
-    if (session.emit_xil || session.command == "build") && session.inputs.len() > 1 {
+    if (session.emit_xil || session.emit_llvm || session.emit_obj || session.command == "build") && session.inputs.len() > 1 {
         // Several files, one program: each file checks on
         // its own first (per-file diagnostics, the orphan
         // rule), then the merged module emits as one.
         shadow check_session: Session = session
         check_session.emit_xil = false
+        check_session.emit_llvm = false
+        check_session.emit_obj = false
         check_session.quiet = true
         i = 0
         while i < session.inputs.len() {
