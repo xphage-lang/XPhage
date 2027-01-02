@@ -73,29 +73,13 @@ pulse lys_vortex_reset(ctx: mut_ref LysCtx) -> int {
     return 0
 }
 
-// lea reg, [rbp+disp].
-pulse lys_lea_rbp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
-    lys_rex(ctx, reg, 0)
-    lys_e(ctx, 141)
-    lys_rbp_operand(ctx, reg, disp)
-    return ctx.text.len()
-}
-
 // mov [base+disp], reg / mov reg, [base+disp], disp8.
 pulse lys_store_mem8(ctx: mut_ref LysCtx, reg: int, base: int, disp: int) -> int {
-    lys_rex(ctx, reg, base)
-    lys_e(ctx, 137)
-    lys_modrm(ctx, 1, reg, base)
-    lys_e(ctx, disp)
-    return ctx.text.len()
+    return lys_store_mem(ctx, reg, base, disp)
 }
 
 pulse lys_load_mem8(ctx: mut_ref LysCtx, reg: int, base: int, disp: int) -> int {
-    lys_rex(ctx, reg, base)
-    lys_e(ctx, 139)
-    lys_modrm(ctx, 1, reg, base)
-    lys_e(ctx, disp)
-    return ctx.text.len()
+    return lys_load_mem(ctx, reg, base, disp)
 }
 
 // Push the handler frame whose first slot is
@@ -304,10 +288,13 @@ pulse lys_vortex_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> in
 // top = frame.
 pulse lys_emit_vortex_push_helper(ctx: mut_ref LysCtx) -> int {
     lys_begin_fn(ctx, ctx.fn_vortex_push)
+    // Through r10: rax and rdi are x0 on AArch64, and
+    // the frame pointer must survive loading the top.
+    lys_mov_rr(ctx, 10, LYS_RDI)
     lys_load_section(ctx, LYS_RAX, ".data", ctx.vor_top_off)
-    lys_store_mem8(ctx, LYS_RAX, LYS_RDI, 0)
-    lys_store_section(ctx, LYS_RDI, ".data", ctx.vor_top_off)
-    lys_e(ctx, 195)
+    lys_store_mem8(ctx, LYS_RAX, 10, 0)
+    lys_store_section(ctx, 10, ".data", ctx.vor_top_off)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_vortex_push)
     return 0
 }
@@ -317,7 +304,7 @@ pulse lys_emit_vortex_pop_helper(ctx: mut_ref LysCtx) -> int {
     lys_begin_fn(ctx, ctx.fn_vortex_pop)
     lys_load_mem8(ctx, LYS_RAX, LYS_RDI, 0)
     lys_store_section(ctx, LYS_RAX, ".data", ctx.vor_top_off)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_vortex_pop)
     return 0
 }
@@ -333,19 +320,25 @@ pulse lys_emit_vortex_setjmp_helper(ctx: mut_ref LysCtx) -> int {
     lys_store_mem8(ctx, 13, LYS_RDI, 32)
     lys_store_mem8(ctx, 14, LYS_RDI, 40)
     lys_store_mem8(ctx, 15, LYS_RDI, 48)
-    // lea rax, [rsp+8]; mov [rdi+56], rax
-    lys_rex(ctx, LYS_RAX, 0)
-    lys_e(ctx, 141)
-    lys_rsp_operand(ctx, LYS_RAX, 8)
-    lys_store_mem8(ctx, LYS_RAX, LYS_RDI, 56)
-    // mov rax, [rsp]; mov [rdi+64], rax
-    lys_rex(ctx, LYS_RAX, 0)
-    lys_e(ctx, 139)
-    lys_rsp_operand(ctx, LYS_RAX, 0)
-    lys_store_mem8(ctx, LYS_RAX, LYS_RDI, 64)
-    lys_e(ctx, 49)
-    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
-    lys_e(ctx, 195)
+    if ctx.arch == 1 {
+        // The caller's expression stack pointer and the
+        // return address: x28 and x30 at entry.
+        arm_w(ctx, 0xF9001C1C)
+        arm_w(ctx, 0xF900201E)
+    } else {
+        // lea rax, [rsp+8]; mov [rdi+56], rax
+        lys_rex(ctx, LYS_RAX, 0)
+        lys_e(ctx, 141)
+        lys_rsp_operand(ctx, LYS_RAX, 8)
+        lys_store_mem8(ctx, LYS_RAX, LYS_RDI, 56)
+        // mov rax, [rsp]; mov [rdi+64], rax
+        lys_rex(ctx, LYS_RAX, 0)
+        lys_e(ctx, 139)
+        lys_rsp_operand(ctx, LYS_RAX, 0)
+        lys_store_mem8(ctx, LYS_RAX, LYS_RDI, 64)
+    }
+    lys_zero_reg(ctx, LYS_RAX)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_vortex_setjmp)
     return 0
 }
@@ -374,8 +367,7 @@ pulse lys_emit_vortex_throw_helper(ctx: mut_ref LysCtx) -> int {
     lys_load_mem8(ctx, LYS_RSP, LYS_RAX, 56)
     lys_mov_imm32(ctx, LYS_RAX, 1)
     // jmp rdx
-    lys_e(ctx, 255)
-    lys_modrm(ctx, 3, 4, LYS_RDX)
+    lys_jmp_reg(ctx, LYS_RDX)
     lys_bind_label(ctx, uncaught_label)
     lys_push_reg(ctx, LYS_RBP)
     lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
@@ -402,7 +394,7 @@ pulse lys_emit_vortex_throw_helper(ctx: mut_ref LysCtx) -> int {
     lys_pop_reg(ctx, 12)
     lys_pop_reg(ctx, LYS_RBX)
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_vortex_throw)
     return 0
 }
