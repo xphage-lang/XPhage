@@ -36,10 +36,10 @@ pulse target_is_known(name: str) -> bool {
 // for every backend. What a triple means depends on the
 // backend, exactly as stage 0:
 //   - lysogen: x86_64 and AArch64 native backends only; any
-//     other triple is stage 0's named error. xpcompiler's
-//     Lysogen emitter is x86_64-only today, so an AArch64
-//     triple fails loudly by name here (never a silently
-//     wrong-architecture object).
+//     other triple is stage 0's named error. The emitter
+//     stamps the object with the triple's architecture
+//     (ELF e_machine / XCU arch), never a silently
+//     wrong-architecture object.
 //   - llvm: the triple is handed to clang (`--target=`), and
 //     stamped into emitted IR. The IR this backend emits is
 //     a 64-bit-pointer model, so 32-bit triples (wasm32,
