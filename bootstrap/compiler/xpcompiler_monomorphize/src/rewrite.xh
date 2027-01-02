@@ -197,7 +197,7 @@ pulse mono_rewrite_expr(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
             return base.text
         }
         atom base_ty: str = mono_rewrite_expr(ctx, nodes, node.a, "")
-        atom elems: Vec<str> = mono_tuple_elems(mono_bare_type(base_ty))
+        atom elems: Vec<str> = mono_tuple_elems(mono_bracket_type(ctx, mono_bare_type(base_ty)))
         if elems.len() > 0 {
             shadow index: int = 0
             shadow i: int = 0
@@ -208,7 +208,13 @@ pulse mono_rewrite_expr(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
                 index = index * 10 + (b - 48)
                 i += 1
             }
-            if numeric == 1 && index < elems.len() { return elems.get(index) }
+            if numeric == 1 && index < elems.len() {
+                // The synthetic tuple forge's field name.
+                shadow renamed = nodes.get(idx)
+                renamed.text = f"_{index}"
+                nodes.set(idx, renamed)
+                return elems.get(index)
+            }
             return ""
         }
         return mono_field_type(ctx, base_ty, node.text)
@@ -225,6 +231,9 @@ pulse mono_rewrite_expr(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
     if node.kind == ND_SPAWN {
         return mono_rewrite_spawn(ctx, nodes, idx, expected)
     }
+    if node.kind == ND_PIPELINE && node.a >= 0 && node.b >= 0 {
+        return mono_rewrite_pipeline(ctx, nodes, idx, expected)
+    }
     if node.kind == ND_CALL && node.a >= 0 {
         return mono_rewrite_call(ctx, nodes, idx, expected)
     }
@@ -235,27 +244,94 @@ pulse mono_rewrite_expr(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
     return mono_expr_type(ctx, nodes, idx, expected)
 }
 
+
+// `expr |> target` rewrites to the ordinary call
+// target(expr) in place, then the call path infers and
+// instantiates exactly as for a written call (a generic
+// target binds from the piped argument). A lambda target's
+// unannotated parameter takes the argument type first --
+// the one context that pins it, as in type checking.
+pulse mono_rewrite_pipeline(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int, expected: str) -> str {
+    atom node = nodes.get(idx)
+    if nodes.get(node.b).kind == ND_CLOSURE {
+        atom arg_ty: str = mono_expr_type(ctx, nodes, node.a, "")
+        atom param: int = nodes.get(node.b).a
+        if param >= 0 && nodes.get(param).aux == "" && arg_ty != "" {
+            shadow pdecl = nodes.get(param)
+            pdecl.aux = arg_ty
+            nodes.set(param, pdecl)
+        }
+    }
+    shadow arg_node = nodes.get(node.a)
+    arg_node.c = -1
+    nodes.set(node.a, arg_node)
+    shadow updated = nodes.get(idx)
+    updated.kind = ND_CALL
+    updated.text = ""
+    updated.a = node.b
+    updated.b = node.a
+    nodes.set(idx, updated)
+    return mono_rewrite_call(ctx, nodes, idx, expected)
+}
+
 pulse mono_rewrite_spawn(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int, expected: str) -> str {
     atom node = nodes.get(idx)
-    if node.text == "()" || node.text == "[]" {
+    if node.text == "()" {
+        // A tuple literal becomes a spawn of its synthetic
+        // forge (context.xh), element expressions wrapped
+        // as the _0/_1/... field initializers. The expected
+        // tuple type, when context knows one, pins element
+        // types the elements alone do not (a closure
+        // element's unannotated parameters, a generic
+        // element); otherwise each element's own type does.
+        atom want_elems: Vec<str> = mono_tuple_elems(mono_bracket_type(ctx, mono_bare_type(expected)))
+        shadow elems: Vec<str> = spawn Vec<str> {}
+        shadow elem_nodes: Vec<int> = spawn Vec<int> {}
+        shadow elem: int = node.a
+        shadow position: int = 0
+        while elem >= 0 {
+            shadow want: str = ""
+            if position < want_elems.len() { want = want_elems.get(position) }
+            shadow elem_ty: str = mono_rewrite_expr(ctx, nodes, elem, want)
+            if elem_ty == "" || elem_ty == "?" { elem_ty = want }
+            if elem_ty == "" || elem_ty == "?" {
+                mono_fail(ctx, f"tuple element {position} without a determining type")
+                elem_ty = "int"
+            }
+            elems.push(mono_bracket_type(ctx, elem_ty))
+            elem_nodes.push(elem)
+            position += 1
+            elem = nodes.get(elem).c
+        }
+        atom name: str = mono_instantiate_tuple(ctx, nodes, elems)
+        shadow first: int = -1
+        shadow last: int = -1
+        shadow i: int = 0
+        while i < elem_nodes.len() {
+            atom field: int = ast_new(nodes, ND_FIELD_DECL, f"_{i}", 0, 0)
+            shadow elem_node = nodes.get(elem_nodes.get(i))
+            elem_node.c = -1
+            nodes.set(elem_nodes.get(i), elem_node)
+            ast_set_a(nodes, field, elem_nodes.get(i))
+            if first < 0 { first = field } else { ast_set_c(nodes, last, field) }
+            last = field
+            i += 1
+        }
+        shadow updated = nodes.get(idx)
+        updated.text = name
+        updated.a = first
+        nodes.set(idx, updated)
+        return mono_tuple_bracket(elems)
+    }
+    if node.text == "[]" {
         shadow elems: Vec<str> = spawn Vec<str> {}
         shadow elem: int = node.a
         while elem >= 0 {
             elems.push(mono_rewrite_expr(ctx, nodes, elem, ""))
             elem = nodes.get(elem).c
         }
-        if node.text == "[]" {
-            if elems.len() > 0 { return f"Vec<{elems.get(0)}>" }
-            return "Vec<int>"
-        }
-        shadow out: str = "("
-        shadow i: int = 0
-        while i < elems.len() {
-            if i > 0 { out = f"{out}," }
-            out = f"{out}{elems.get(i)}"
-            i += 1
-        }
-        return f"{out})"
+        if elems.len() > 0 { return f"Vec<{elems.get(0)}>" }
+        return "Vec<int>"
     }
     atom ty: str = mono_canon_type(node.text)
     atom base: str = mono_type_base(ty)
@@ -492,6 +568,24 @@ pulse mono_rewrite_call(ctx: mut_ref MonoCtx, nodes: mut_ref Vec<Node>, idx: int
         }
         atom recv_ty: str = mono_rewrite_expr(ctx, nodes, callee.a, "")
         atom bare: str = mono_bare_type(recv_ty)
+        if mono_tuple_elems(mono_bracket_type(ctx, bare)).len() > 0 {
+            // A call through a tuple element closure
+            // (`pair.0(41)`): the callee field takes the
+            // synthetic forge's field name, as a plain
+            // element read does.
+            shadow numeric: bool = callee.text.len() > 0
+            shadow di: int = 0
+            while di < callee.text.len() {
+                atom b: int = cast(callee.text.byte_at(di), int)
+                if b < 48 || b > 57 { numeric = false }
+                di += 1
+            }
+            if numeric {
+                shadow renamed = nodes.get(node.a)
+                renamed.text = f"_{callee.text}"
+                nodes.set(node.a, renamed)
+            }
+        }
         shadow want: Vec<str> = spawn Vec<str> {}
         if mono_type_base(bare) == "Vec" {
             atom args: Vec<str> = mono_type_args(bare)
@@ -835,6 +929,14 @@ pulse mono_scan_node(ctx: mut_ref MonoCtx, nodes: ref Vec<Node>, idx: int) -> in
     if node.kind == ND_NEXUS || node.kind == ND_IMPL { return 0 }
     if node.kind == ND_CALL && node.generics != "" {
         mono_fail(ctx, f"generic call {node.generics}")
+        return 0
+    }
+    if node.kind == ND_PIPELINE {
+        mono_fail(ctx, "pipeline operator")
+        return 0
+    }
+    if node.kind == ND_SPAWN && node.text == "()" {
+        mono_fail(ctx, "tuple literal")
         return 0
     }
     if node.kind == ND_SPAWN && node.text != "()" && node.text != "[]" {
