@@ -492,7 +492,7 @@ pulse llvm_emit_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, sig: int) -> s
 // global initialisers run; without one every top-level
 // statement runs. Returns "" when there is nothing to run.
 pulse llvm_emit_implicit(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, items: ref Vec<int>, has_main: int) -> str {
-    llvm_begin_function(ctx, "void")
+    llvm_begin_function(ctx, "int")
     ctx.owner = ""
     shadow ran: int = 0
     // Aggregate globals default-construct before any
@@ -539,26 +539,29 @@ pulse llvm_emit_implicit(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, items: ref 
         i += 1
     }
     if ran == 0 { return "" }
-    llvm_branch(ctx, "ret void")
-    shadow out: str = "define private void @xp_llvm_implicit() {\nentry:\n"
+    llvm_branch(ctx, "ret i64 0")
+    shadow out: str = "define private i64 @xp_llvm_implicit() {\nentry:\n"
     out = f"{out}{ctx.entry}{ctx.out}" + "}\n\n"
     return out
 }
 
 // Libc declarations and the runtime helpers the subset
 // needs, defined in IR: panic (stage 0's contract),
-// string concatenation (malloc + strcpy + strcat; the
-// result is leaked, no owner tracking in this subset),
+// string concatenation (length-header buffers, binary-
+// safe; results are leaked, no owner tracking),
 // int/float/char rendering for interpolation, float-to-int
 // saturation and char validation/encoding. write(2) is
 // the panic channel so no platform stderr symbol is named.
 pulse llvm_preamble() -> str {
     shadow out: str = ""
-    out = out + "@xp_llvm_empty = private unnamed_addr constant [1 x i8] c\"\\00\"\n"
+    out = out + "@xp_llvm_empty_data = private unnamed_addr constant { i64, [1 x i8] } { i64 0, [1 x i8] c\"\\00\" }\n"
+    out = out + "@xp_llvm_empty = private alias i8, getelementptr inbounds ({ i64, [1 x i8] }, ptr @xp_llvm_empty_data, i32 0, i32 1)\n"
+    out = out + "@stdout = external global ptr\n"
     out = out + "@xp_llvm_panic_prefix = private unnamed_addr constant [7 x i8] c\"panic: \"\n"
     out = out + "@xp_llvm_newline = private unnamed_addr constant [1 x i8] c\"\\0A\"\n"
     out = out + "@xp_llvm_fmt_lld = private unnamed_addr constant [5 x i8] c\"%lld\\00\"\n"
-    out = out + "@xp_llvm_fmt_g = private unnamed_addr constant [3 x i8] c\"%g\\00\"\n\n"
+    out = out + "@xp_llvm_fmt_g = private unnamed_addr constant [3 x i8] c\"%g\\00\"\n"
+    out = out + "@xp_llvm_fmt_llu = private unnamed_addr constant [5 x i8] c\"%llu\\00\"\n\n"
     out = out + "declare ptr @malloc(i64)\n"
     out = out + "declare ptr @memcpy(ptr, ptr, i64)\n"
     out = out + "declare ptr @memmove(ptr, ptr, i64)\n"
@@ -567,13 +570,58 @@ pulse llvm_preamble() -> str {
     out = out + "declare i64 @strlen(ptr)\n"
     out = out + "declare i32 @strcmp(ptr, ptr)\n"
     out = out + "declare i32 @puts(ptr)\n"
+    out = out + "declare i32 @memcmp(ptr, ptr, i64)\n"
+    out = out + "declare i64 @fwrite(ptr, i64, i64, ptr)\n"
+    out = out + "declare i32 @fputc(i32, ptr)\n"
     out = out + "declare i32 @printf(ptr, ...)\n"
     out = out + "declare i32 @snprintf(ptr, i64, ptr, ...)\n"
     out = out + "declare i64 @write(i32, ptr, i64)\n"
     out = out + "declare void @exit(i32) noreturn\n\n"
+    out = out + "define private i64 @xp_llvm_str_len(ptr %s) {\n"
+    out = out + "entry:\n"
+    out = out + "  %hdr = getelementptr i8, ptr %s, i64 -8\n"
+    out = out + "  %len = load i64, ptr %hdr\n"
+    out = out + "  ret i64 %len\n"
+    out = out + "}\n\n"
+    out = out + "define private ptr @xp_llvm_str_alloc(i64 %len) {\n"
+    out = out + "entry:\n"
+    out = out + "  %size = add i64 %len, 9\n"
+    out = out + "  %base = call ptr @malloc(i64 %size)\n"
+    out = out + "  store i64 %len, ptr %base\n"
+    out = out + "  %buf = getelementptr i8, ptr %base, i64 8\n"
+    out = out + "  %end = getelementptr i8, ptr %buf, i64 %len\n"
+    out = out + "  store i8 0, ptr %end\n"
+    out = out + "  ret ptr %buf\n"
+    out = out + "}\n\n"
+    out = out + "define private i32 @xp_llvm_str_cmp(ptr %a, ptr %b) {\n"
+    out = out + "entry:\n"
+    out = out + "  %la = call i64 @xp_llvm_str_len(ptr %a)\n"
+    out = out + "  %lb = call i64 @xp_llvm_str_len(ptr %b)\n"
+    out = out + "  %shorter = icmp ult i64 %la, %lb\n"
+    out = out + "  %min = select i1 %shorter, i64 %la, i64 %lb\n"
+    out = out + "  %cmp = call i32 @memcmp(ptr %a, ptr %b, i64 %min)\n"
+    out = out + "  %ne = icmp ne i32 %cmp, 0\n"
+    out = out + "  br i1 %ne, label %diff, label %lens\n"
+    out = out + "diff:\n"
+    out = out + "  ret i32 %cmp\n"
+    out = out + "lens:\n"
+    out = out + "  %lt = icmp ult i64 %la, %lb\n"
+    out = out + "  %gt = icmp ugt i64 %la, %lb\n"
+    out = out + "  %r1 = select i1 %gt, i32 1, i32 0\n"
+    out = out + "  %r = select i1 %lt, i32 -1, i32 %r1\n"
+    out = out + "  ret i32 %r\n"
+    out = out + "}\n\n"
+    out = out + "define private void @xp_llvm_beam_str(ptr %s) {\n"
+    out = out + "entry:\n"
+    out = out + "  %len = call i64 @xp_llvm_str_len(ptr %s)\n"
+    out = out + "  %out = load ptr, ptr @stdout\n"
+    out = out + "  call i64 @fwrite(ptr %s, i64 1, i64 %len, ptr %out)\n"
+    out = out + "  call i32 @fputc(i32 10, ptr %out)\n"
+    out = out + "  ret void\n"
+    out = out + "}\n\n"
     out = out + "define private void @xp_llvm_panic(ptr %msg) noreturn {\n"
     out = out + "entry:\n"
-    out = out + "  %len = call i64 @strlen(ptr %msg)\n"
+    out = out + "  %len = call i64 @xp_llvm_str_len(ptr %msg)\n"
     out = out + "  call i64 @write(i32 2, ptr @xp_llvm_panic_prefix, i64 7)\n"
     out = out + "  call i64 @write(i32 2, ptr %msg, i64 %len)\n"
     out = out + "  call i64 @write(i32 2, ptr @xp_llvm_newline, i64 1)\n"
@@ -582,25 +630,54 @@ pulse llvm_preamble() -> str {
     out = out + "}\n\n"
     out = out + "define private ptr @xp_llvm_str_concat(ptr %a, ptr %b) {\n"
     out = out + "entry:\n"
-    out = out + "  %la = call i64 @strlen(ptr %a)\n"
-    out = out + "  %lb = call i64 @strlen(ptr %b)\n"
+    out = out + "  %la = call i64 @xp_llvm_str_len(ptr %a)\n"
+    out = out + "  %lb = call i64 @xp_llvm_str_len(ptr %b)\n"
     out = out + "  %sum = add i64 %la, %lb\n"
-    out = out + "  %size = add i64 %sum, 1\n"
-    out = out + "  %buf = call ptr @malloc(i64 %size)\n"
-    out = out + "  call ptr @strcpy(ptr %buf, ptr %a)\n"
-    out = out + "  call ptr @strcat(ptr %buf, ptr %b)\n"
+    out = out + "  %buf = call ptr @xp_llvm_str_alloc(i64 %sum)\n"
+    out = out + "  call ptr @memcpy(ptr %buf, ptr %a, i64 %la)\n"
+    out = out + "  %tail = getelementptr i8, ptr %buf, i64 %la\n"
+    out = out + "  call ptr @memcpy(ptr %tail, ptr %b, i64 %lb)\n"
+    out = out + "  ret ptr %buf\n"
+    out = out + "}\n\n"
+    out = out + "@xp_llvm_null_str_what = private unnamed_addr constant { i64, [50 x i8] } { i64 49, [50 x i8] c\"basic_string: construction from null is not valid\\00\" }\n"
+    out = out + "@xp_llvm_null_str_msg = private unnamed_addr constant [127 x i8] c\"terminate called after throwing an instance of 'std::logic_error'\\0A  what():  basic_string: construction from null is not valid\\0A\"\n"
+    out = out + "define private ptr @xp_llvm_str_dup(ptr %s) {\n"
+    out = out + "entry:\n"
+    out = out + "  %null = icmp eq ptr %s, null\n"
+    out = out + "  br i1 %null, label %bad, label %ok\n"
+    out = out + "bad:\n"
+    out = out + "  %top = load ptr, ptr @xp_llvm_handler_top\n"
+    out = out + "  %none = icmp eq ptr %top, null\n"
+    out = out + "  br i1 %none, label %uncaught, label %caught\n"
+    out = out + "caught:\n"
+    out = out + "  call void @xp_llvm_throw(ptr getelementptr inbounds ({ i64, [50 x i8] }, ptr @xp_llvm_null_str_what, i32 0, i32 1))\n"
+    out = out + "  unreachable\n"
+    out = out + "uncaught:\n"
+    out = out + "  call i64 @write(i32 2, ptr @xp_llvm_null_str_msg, i64 127)\n"
+    out = out + "  call void @abort()\n"
+    out = out + "  unreachable\n"
+    out = out + "ok:\n"
+    out = out + "  %len = call i64 @strlen(ptr %s)\n"
+    out = out + "  %buf = call ptr @xp_llvm_str_alloc(i64 %len)\n"
+    out = out + "  call ptr @memcpy(ptr %buf, ptr %s, i64 %len)\n"
     out = out + "  ret ptr %buf\n"
     out = out + "}\n\n"
     out = out + "define private ptr @xp_llvm_int_to_str(i64 %v) {\n"
     out = out + "entry:\n"
-    out = out + "  %buf = call ptr @malloc(i64 32)\n"
-    out = out + "  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 32, ptr @xp_llvm_fmt_lld, i64 %v)\n"
+    out = out + "  %buf = call ptr @xp_llvm_str_alloc(i64 32)\n"
+    out = out + "  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 32, ptr @xp_llvm_fmt_lld, i64 %v)\n"
+    out = out + "  %len = sext i32 %n to i64\n"
+    out = out + "  %hdr = getelementptr i8, ptr %buf, i64 -8\n"
+    out = out + "  store i64 %len, ptr %hdr\n"
     out = out + "  ret ptr %buf\n"
     out = out + "}\n\n"
     out = out + "define private ptr @xp_llvm_float_to_str(double %v) {\n"
     out = out + "entry:\n"
-    out = out + "  %buf = call ptr @malloc(i64 64)\n"
-    out = out + "  call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 64, ptr @xp_llvm_fmt_g, double %v)\n"
+    out = out + "  %buf = call ptr @xp_llvm_str_alloc(i64 64)\n"
+    out = out + "  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 64, ptr @xp_llvm_fmt_g, double %v)\n"
+    out = out + "  %len = sext i32 %n to i64\n"
+    out = out + "  %hdr = getelementptr i8, ptr %buf, i64 -8\n"
+    out = out + "  store i64 %len, ptr %hdr\n"
     out = out + "  ret ptr %buf\n"
     out = out + "}\n\n"
     out = out + "define private i64 @xp_llvm_f2i(double %v) {\n"
@@ -613,6 +690,26 @@ pulse llvm_preamble() -> str {
     out = out + "  %r2 = select i1 %lo, i64 -9223372036854775808, i64 %r1\n"
     out = out + "  %r = select i1 %nan, i64 0, i64 %r2\n"
     out = out + "  ret i64 %r\n"
+    out = out + "}\n\n"
+    out = out + "define private i64 @xp_llvm_f2u64(double %v) {\n"
+    out = out + "entry:\n"
+    out = out + "  %nan = fcmp uno double %v, %v\n"
+    out = out + "  %lo = fcmp ole double %v, 0.000000e+00\n"
+    out = out + "  %hi = fcmp oge double %v, 1.8446744073709552e+19\n"
+    out = out + "  %trunc = fptoui double %v to i64\n"
+    out = out + "  %r1 = select i1 %hi, i64 -1, i64 %trunc\n"
+    out = out + "  %r2 = select i1 %lo, i64 0, i64 %r1\n"
+    out = out + "  %r = select i1 %nan, i64 0, i64 %r2\n"
+    out = out + "  ret i64 %r\n"
+    out = out + "}\n\n"
+    out = out + "define private ptr @xp_llvm_uint_to_str(i64 %v) {\n"
+    out = out + "entry:\n"
+    out = out + "  %buf = call ptr @xp_llvm_str_alloc(i64 32)\n"
+    out = out + "  %n = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 32, ptr @xp_llvm_fmt_llu, i64 %v)\n"
+    out = out + "  %len = sext i32 %n to i64\n"
+    out = out + "  %hdr = getelementptr i8, ptr %buf, i64 -8\n"
+    out = out + "  store i64 %len, ptr %hdr\n"
+    out = out + "  ret ptr %buf\n"
     out = out + "}\n\n"
     out = out + "define private i32 @xp_llvm_to_char(i64 %v) {\n"
     out = out + "entry:\n"
@@ -629,7 +726,166 @@ pulse llvm_preamble() -> str {
     out = out + "  ret i32 %r\n"
     out = out + "}\n\n"
     out = out + llvm_char_helpers()
+    out = out + llvm_str_helpers()
     out = out + llvm_vortex_preamble()
+    return out
+}
+
+// The str builtin methods (byte_at/char_at/char_len_at/
+// slice) with stage 0's panic contract: "panic: str.<what>:
+// index <i> out of range (len <n>)", exit 101. char_at
+// decodes one UTF-8 scalar, U+FFFD for an invalid or
+// truncated sequence, exactly as stage 0's xp_str_char_at.
+pulse llvm_str_helpers() -> str {
+    shadow out: str = ""
+    out = out + "@xp_llvm_fmt_str_oob = private unnamed_addr constant [43 x i8] c\"str.%s: index %lld out of range (len %lld)\\00\"\n\n"
+    out = out + "define private void @xp_llvm_str_oob(ptr %what, i64 %i, i64 %n) noreturn {\n"
+    out = out + "entry:\n"
+    out = out + "  %buf = call ptr @xp_llvm_str_alloc(i64 128)\n"
+    out = out + "  %written = call i32 (ptr, i64, ptr, ...) @snprintf(ptr %buf, i64 128, ptr @xp_llvm_fmt_str_oob, ptr %what, i64 %i, i64 %n)\n"
+    out = out + "  %len = sext i32 %written to i64\n"
+    out = out + "  %hdr = getelementptr i8, ptr %buf, i64 -8\n"
+    out = out + "  store i64 %len, ptr %hdr\n"
+    out = out + "  call void @xp_llvm_panic(ptr %buf)\n"
+    out = out + "  unreachable\n"
+    out = out + "}\n\n"
+    out = out + "define private i64 @xp_llvm_utf8_len(i8 %b) {\n"
+    out = out + "entry:\n"
+    out = out + "  %w = zext i8 %b to i64\n"
+    out = out + "  %a = icmp ult i64 %w, 128\n"
+    out = out + "  %s5 = lshr i64 %w, 5\n"
+    out = out + "  %b2 = icmp eq i64 %s5, 6\n"
+    out = out + "  %s4 = lshr i64 %w, 4\n"
+    out = out + "  %b3 = icmp eq i64 %s4, 14\n"
+    out = out + "  %s3 = lshr i64 %w, 3\n"
+    out = out + "  %b4 = icmp eq i64 %s3, 30\n"
+    out = out + "  %r1 = select i1 %b4, i64 4, i64 1\n"
+    out = out + "  %r2 = select i1 %b3, i64 3, i64 %r1\n"
+    out = out + "  %r3 = select i1 %b2, i64 2, i64 %r2\n"
+    out = out + "  %r = select i1 %a, i64 1, i64 %r3\n"
+    out = out + "  ret i64 %r\n"
+    out = out + "}\n\n"
+    out = out + "define private i8 @xp_llvm_str_byte_at(ptr %s, i64 %i) {\n"
+    out = out + "entry:\n"
+    out = out + "  %n = call i64 @xp_llvm_str_len(ptr %s)\n"
+    out = out + "  %neg = icmp slt i64 %i, 0\n"
+    out = out + "  %big = icmp sge i64 %i, %n\n"
+    out = out + "  %bad = or i1 %neg, %big\n"
+    out = out + "  br i1 %bad, label %oob, label %ok\n"
+    out = out + "oob:\n"
+    out = out + "  call void @xp_llvm_str_oob(ptr @xp_llvm_what_byte_at, i64 %i, i64 %n)\n"
+    out = out + "  unreachable\n"
+    out = out + "ok:\n"
+    out = out + "  %p = getelementptr i8, ptr %s, i64 %i\n"
+    out = out + "  %b = load i8, ptr %p\n"
+    out = out + "  ret i8 %b\n"
+    out = out + "}\n\n"
+    out = out + "@xp_llvm_what_byte_at = private unnamed_addr constant [8 x i8] c\"byte_at\\00\"\n"
+    out = out + "@xp_llvm_what_char_at = private unnamed_addr constant [8 x i8] c\"char_at\\00\"\n"
+    out = out + "@xp_llvm_what_char_len_at = private unnamed_addr constant [12 x i8] c\"char_len_at\\00\"\n"
+    out = out + "@xp_llvm_what_slice = private unnamed_addr constant [6 x i8] c\"slice\\00\"\n\n"
+    out = out + "define private i64 @xp_llvm_str_char_len_at(ptr %s, i64 %i) {\n"
+    out = out + "entry:\n"
+    out = out + "  %n = call i64 @xp_llvm_str_len(ptr %s)\n"
+    out = out + "  %neg = icmp slt i64 %i, 0\n"
+    out = out + "  %big = icmp sge i64 %i, %n\n"
+    out = out + "  %bad = or i1 %neg, %big\n"
+    out = out + "  br i1 %bad, label %oob, label %ok\n"
+    out = out + "oob:\n"
+    out = out + "  call void @xp_llvm_str_oob(ptr @xp_llvm_what_char_len_at, i64 %i, i64 %n)\n"
+    out = out + "  unreachable\n"
+    out = out + "ok:\n"
+    out = out + "  %p = getelementptr i8, ptr %s, i64 %i\n"
+    out = out + "  %b = load i8, ptr %p\n"
+    out = out + "  %len = call i64 @xp_llvm_utf8_len(i8 %b)\n"
+    out = out + "  %end = add i64 %i, %len\n"
+    out = out + "  %fits = icmp sle i64 %end, %n\n"
+    out = out + "  %r = select i1 %fits, i64 %len, i64 1\n"
+    out = out + "  ret i64 %r\n"
+    out = out + "}\n\n"
+    out = out + "define private i32 @xp_llvm_str_char_at(ptr %s, i64 %i) {\n"
+    out = out + "entry:\n"
+    out = out + "  %n = call i64 @xp_llvm_str_len(ptr %s)\n"
+    out = out + "  %neg = icmp slt i64 %i, 0\n"
+    out = out + "  %big = icmp sge i64 %i, %n\n"
+    out = out + "  %bad = or i1 %neg, %big\n"
+    out = out + "  br i1 %bad, label %oob, label %ok\n"
+    out = out + "oob:\n"
+    out = out + "  call void @xp_llvm_str_oob(ptr @xp_llvm_what_char_at, i64 %i, i64 %n)\n"
+    out = out + "  unreachable\n"
+    out = out + "ok:\n"
+    out = out + "  %p0 = getelementptr i8, ptr %s, i64 %i\n"
+    out = out + "  %b0 = load i8, ptr %p0\n"
+    out = out + "  %w0 = zext i8 %b0 to i64\n"
+    out = out + "  %len = call i64 @xp_llvm_utf8_len(i8 %b0)\n"
+    out = out + "  %one = icmp eq i64 %len, 1\n"
+    out = out + "  %ascii = icmp ult i64 %w0, 128\n"
+    out = out + "  %single = select i1 %ascii, i64 %w0, i64 65533\n"
+    out = out + "  %end = add i64 %i, %len\n"
+    out = out + "  %fits = icmp sle i64 %end, %n\n"
+    out = out + "  %mask = select i1 %one, i64 127, i64 31\n"
+    out = out + "  %mask3 = icmp eq i64 %len, 3\n"
+    out = out + "  %mask2 = select i1 %mask3, i64 15, i64 %mask\n"
+    out = out + "  %mask4 = icmp eq i64 %len, 4\n"
+    out = out + "  %maskf = select i1 %mask4, i64 7, i64 %mask2\n"
+    out = out + "  %cp0 = and i64 %w0, %maskf\n"
+    out = out + "  br label %loop\n"
+    out = out + "loop:\n"
+    out = out + "  %k = phi i64 [ 1, %ok ], [ %knext, %loop ]\n"
+    out = out + "  %cp = phi i64 [ %cp0, %ok ], [ %cpnext, %loop ]\n"
+    out = out + "  %valid = phi i1 [ true, %ok ], [ %validnext, %loop ]\n"
+    out = out + "  %more = icmp slt i64 %k, %len\n"
+    out = out + "  %idx = add i64 %i, %k\n"
+    out = out + "  %idxc = select i1 %more, i64 %idx, i64 %i\n"
+    out = out + "  %pk = getelementptr i8, ptr %s, i64 %idxc\n"
+    out = out + "  %bk = load i8, ptr %pk\n"
+    out = out + "  %wk = zext i8 %bk to i64\n"
+    out = out + "  %tag = and i64 %wk, 192\n"
+    out = out + "  %tagok = icmp eq i64 %tag, 128\n"
+    out = out + "  %validnext = and i1 %valid, %tagok\n"
+    out = out + "  %shifted = shl i64 %cp, 6\n"
+    out = out + "  %low = and i64 %wk, 63\n"
+    out = out + "  %cpnext = or i64 %shifted, %low\n"
+    out = out + "  %knext = add i64 %k, 1\n"
+    out = out + "  br i1 %more, label %loop, label %done\n"
+    out = out + "done:\n"
+    out = out + "  %min2 = select i1 %mask3, i64 2048, i64 128\n"
+    out = out + "  %min = select i1 %mask4, i64 65536, i64 %min2\n"
+    out = out + "  %toosmall = icmp ult i64 %cp, %min\n"
+    out = out + "  %toobig = icmp ugt i64 %cp, 1114111\n"
+    out = out + "  %gesurr = icmp uge i64 %cp, 55296\n"
+    out = out + "  %lesurr = icmp ule i64 %cp, 57343\n"
+    out = out + "  %surr = and i1 %gesurr, %lesurr\n"
+    out = out + "  %badcp = or i1 %toosmall, %toobig\n"
+    out = out + "  %badcp2 = or i1 %badcp, %surr\n"
+    out = out + "  %good = and i1 %fits, %valid\n"
+    out = out + "  %notbad = xor i1 %badcp2, true\n"
+    out = out + "  %good2 = and i1 %good, %notbad\n"
+    out = out + "  %multi = select i1 %good2, i64 %cp, i64 65533\n"
+    out = out + "  %result = select i1 %one, i64 %single, i64 %multi\n"
+    out = out + "  %r = trunc i64 %result to i32\n"
+    out = out + "  ret i32 %r\n"
+    out = out + "}\n\n"
+    out = out + "define private ptr @xp_llvm_str_slice(ptr %s, i64 %a, i64 %b) {\n"
+    out = out + "entry:\n"
+    out = out + "  %n = call i64 @xp_llvm_str_len(ptr %s)\n"
+    out = out + "  %neg = icmp slt i64 %a, 0\n"
+    out = out + "  %rev = icmp slt i64 %b, %a\n"
+    out = out + "  %big = icmp sgt i64 %b, %n\n"
+    out = out + "  %bad1 = or i1 %neg, %rev\n"
+    out = out + "  %bad = or i1 %bad1, %big\n"
+    out = out + "  br i1 %bad, label %oob, label %ok\n"
+    out = out + "oob:\n"
+    out = out + "  %which = select i1 %bad1, i64 %a, i64 %b\n"
+    out = out + "  call void @xp_llvm_str_oob(ptr @xp_llvm_what_slice, i64 %which, i64 %n)\n"
+    out = out + "  unreachable\n"
+    out = out + "ok:\n"
+    out = out + "  %len = sub i64 %b, %a\n"
+    out = out + "  %buf = call ptr @xp_llvm_str_alloc(i64 %len)\n"
+    out = out + "  %src = getelementptr i8, ptr %s, i64 %a\n"
+    out = out + "  call ptr @memcpy(ptr %buf, ptr %src, i64 %len)\n"
+    out = out + "  ret ptr %buf\n"
+    out = out + "}\n\n"
     return out
 }
 
@@ -639,8 +895,10 @@ pulse llvm_char_helpers() -> str {
     shadow out: str = ""
     out = out + "define private ptr @xp_llvm_char_to_str(i32 %cp) {\n"
     out = out + "entry:\n"
-    out = out + "  %buf = call ptr @malloc(i64 5)\n"
+    out = out + "  %buf = call ptr @xp_llvm_str_alloc(i64 4)\n"
     out = out + "  %len = call i64 @xp_llvm_encode_char(i32 %cp, ptr %buf)\n"
+    out = out + "  %hdr = getelementptr i8, ptr %buf, i64 -8\n"
+    out = out + "  store i64 %len, ptr %hdr\n"
     out = out + "  %end = getelementptr i8, ptr %buf, i64 %len\n"
     out = out + "  store i8 0, ptr %end\n"
     out = out + "  ret ptr %buf\n"
@@ -648,7 +906,7 @@ pulse llvm_char_helpers() -> str {
     out = out + "define private void @xp_llvm_beam_char(i32 %cp) {\n"
     out = out + "entry:\n"
     out = out + "  %s = call ptr @xp_llvm_char_to_str(i32 %cp)\n"
-    out = out + "  call i32 @puts(ptr %s)\n"
+    out = out + "  call void @xp_llvm_beam_str(ptr %s)\n"
     out = out + "  ret void\n"
     out = out + "}\n\n"
     out = out + "define private i64 @xp_llvm_encode_char(i32 %cp, ptr %buf) {\n"
@@ -731,11 +989,10 @@ pulse llvm_register_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, item: int)
         return 0
     }
     if node.b < 0 {
-        if ast_is_extern_pulse(node) {
-            llvm_fail(ctx, f"extern pulse {node.text}")
-        } else {
-            llvm_fail(ctx, f"declared-only pulse {node.text}")
+        if ast_is_extern_pulse(node) || llvm_is_libm(node.text) {
+            return llvm_register_extern(ctx, nodes, item)
         }
+        llvm_fail(ctx, f"declared-only pulse {node.text}")
         return 0
     }
     shadow ret: str = "void"
@@ -782,6 +1039,7 @@ pulse llvm_register_pulse(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, item: int)
     ctx.sig_rets.push(ret)
     ctx.sig_params.push(params)
     ctx.sig_nodes.push(item)
+    ctx.sig_extern.push(0)
     return 0
 }
 
@@ -1020,7 +1278,7 @@ pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult
             if ctx.sig_nodes.get(k) == items.get(i) { sig = k }
             k += 1
         }
-        if sig >= 0 {
+        if sig >= 0 && ctx.sig_extern.get(sig) == 0 {
             bodies = f"{bodies}{llvm_emit_pulse(ctx, nodes, sig)}"
             if ctx.error != "" {
                 result.error = ctx.error
@@ -1067,7 +1325,7 @@ pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult
     }
     i = 0
     while i < ctx.str_texts.len() {
-        code = f"{code}@.str.{i} = private unnamed_addr constant [{ctx.str_lens.get(i)} x i8] {ctx.str_lits.get(i)}\n"
+        code = code + "@.str." + f"{i} = private unnamed_addr constant " + "{ i64, [" + f"{ctx.str_lens.get(i)} x i8] " + "} { i64 " + f"{ctx.str_lens.get(i) - 1}, [{ctx.str_lens.get(i)} x i8] {ctx.str_lits.get(i)} " + "}\n"
         i += 1
     }
     if ctx.str_texts.len() > 0 { code = f"{code}\n" }
@@ -1080,10 +1338,18 @@ pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult
         i += 1
     }
     if ctx.glob_names.len() > 0 { code = f"{code}\n" }
-    code = f"{code}{llvm_preamble()}{bodies}{implicit}{helpers}{closures}"
-    code = code + "define i32 @main() {\nentry:\n"
+    atom extern_decls: str = llvm_extern_decls(ctx)
+    if ctx.error != "" {
+        result.error = ctx.error
+        return result
+    }
+    code = f"{code}{llvm_preamble()}{extern_decls}{bodies}{implicit}{helpers}{closures}"
+    code = code + "define i32 @main(i32 %argc, ptr %argv) {\nentry:\n"
+    if ctx.need_args_init == 1 {
+        code = code + "  call void @xprt_args_init(i32 %argc, ptr %argv)\n"
+    }
     if implicit != "" {
-        code = code + "  call void @xp_llvm_implicit()\n"
+        code = code + "  %implicit_exit = call i64 @xp_llvm_implicit()\n"
     }
     atom main_sig: int = llvm_sig_index(ctx, "main")
     if has_main == 1 && main_sig >= 0 {
@@ -1111,6 +1377,9 @@ pulse llvm_emit_concrete_module(nodes: ref Vec<Node>, module: int) -> LlvmResult
             result.error = f"type {ret} (return of main)"
             return result
         }
+    } elif implicit != "" {
+        code = code + "  %exit_code = trunc i64 %implicit_exit to i32\n"
+        code = code + "  ret i32 %exit_code\n"
     } else {
         code = code + "  ret i32 0\n"
     }
