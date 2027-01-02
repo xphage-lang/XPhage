@@ -243,13 +243,13 @@ pulse lys_vec_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, method:
     lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, index_slot, 0, elem_ty)
     if ctx.error != "" { return "" }
     atom result_slot: int = lys_new_slot(ctx)
-    if elem_ty == "float" {
+    if elem_ty == "float" || elem_ty == "f32" {
         lys_movsd_store_rbp(ctx, 0, lys_slot_disp(result_slot))
     } else {
         lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
     }
     lys_cont_remove_at(ctx, ty, recv_slot, index_slot)
-    if elem_ty == "float" {
+    if elem_ty == "float" || elem_ty == "f32" {
         lys_movsd_load_rbp(ctx, 0, lys_slot_disp(result_slot))
     } else {
         lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
@@ -325,7 +325,7 @@ pulse lys_map_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, method:
         lys_jcc(ctx, 12, default_label)
         lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, found_slot, 1, value_ty)
         if ctx.error != "" { return "" }
-        if value_ty == "float" {
+        if value_ty == "float" || value_ty == "f32" {
             lys_movsd_store_rbp(ctx, 0, lys_slot_disp(result_slot))
         } else {
             lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
@@ -338,13 +338,13 @@ pulse lys_map_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, method:
             lys_copy_value(ctx, nodes, value_ty)
             if ctx.error != "" { return "" }
         }
-        if value_ty == "float" {
+        if value_ty == "float" || value_ty == "f32" {
             lys_movsd_store_rbp(ctx, 0, lys_slot_disp(result_slot))
         } else {
             lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
         }
         lys_bind_label(ctx, done_label)
-        if value_ty == "float" {
+        if value_ty == "float" || value_ty == "f32" {
             lys_movsd_load_rbp(ctx, 0, lys_slot_disp(result_slot))
         } else {
             lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
