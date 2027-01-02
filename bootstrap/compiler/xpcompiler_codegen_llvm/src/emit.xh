@@ -48,8 +48,35 @@ pulse llvm_collect_refs(nodes: ref Vec<Node>, idx: int, refs: mut_ref Vec<str>, 
     if node.kind == ND_IDENT || node.kind == ND_FIELD {
         if llvm_index_of(refs, node.text) < 0 { refs.push(node.text) }
     }
+    if node.kind == ND_FIELD && node.assoc == 1 {
+        // A realm pulse call reaches the qualified name.
+        atom qualified: str = llvm_assoc_name(nodes, idx)
+        if qualified != "" && llvm_index_of(refs, qualified) < 0 { refs.push(qualified) }
+    }
     if node.kind == ND_STR {
         llvm_collect_words(node.text, refs)
+        // A realm pulse call inside an interpolation
+        // reaches its qualified name (Geo::area), which
+        // the word scan alone would split apart.
+        shadow si: int = 0
+        while si < node.text.len() {
+            atom word: str = str_take_ident(node.text, si)
+            if word != "" {
+                shadow chain: str = word
+                shadow sj: int = si + word.len()
+                while sj + 2 < node.text.len() && node.text.slice(sj, sj + 2) == "::" {
+                    atom next_word: str = str_take_ident(node.text, sj + 2)
+                    if next_word == "" { sj = node.text.len() } else {
+                        chain = f"{chain}::{next_word}"
+                        sj = sj + 2 + next_word.len()
+                        if llvm_index_of(refs, chain) < 0 { refs.push(chain) }
+                    }
+                }
+                si = si + word.len()
+            } else {
+                si += 1
+            }
+        }
     }
     // Type names a subtree mentions (annotations, spawn
     // targets, field/payload types): a forge named here
@@ -96,6 +123,11 @@ pulse llvm_begin_function(ctx: mut_ref LlvmCtx, ret_ty: str) -> int {
         ctx.loop_break.pop()
         ctx.loop_cont.pop()
     }
+    ctx.vor_finally.clear()
+    ctx.vor_scope.clear()
+    ctx.vor_loop.clear()
+    ctx.vor_frame.clear()
+    ctx.in_finally = 0
     return 0
 }
 
@@ -314,16 +346,24 @@ pulse llvm_stmt(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
         return llvm_local_decl(ctx, nodes, idx)
     }
     if node.kind == ND_RETURN {
+        if ctx.in_finally > 0 {
+            llvm_fail(ctx, "return escaping a finally block (XP2079)")
+            return 0
+        }
         if ctx.ret_ty == "void" {
             if node.a >= 0 {
                 llvm_expr(ctx, nodes, node.a)
                 if ctx.error != "" { return 0 }
             }
+            llvm_exit_finallys(ctx, nodes, 1)
+            if ctx.error != "" { return 0 }
             llvm_branch(ctx, "ret void")
             return 0
         }
         if node.a < 0 {
             atom value_default: LlvmVal = llvm_default_value(ctx, nodes, ctx.ret_ty)
+            if ctx.error != "" { return 0 }
+            llvm_exit_finallys(ctx, nodes, 1)
             if ctx.error != "" { return 0 }
             llvm_branch(ctx, f"ret {llvm_ir_type_ctx(ctx, ctx.ret_ty)} {value_default.reg}")
             return 0
@@ -332,7 +372,24 @@ pulse llvm_stmt(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
         if ctx.error != "" { return 0 }
         atom coerced: LlvmVal = llvm_coerce(ctx, value, ctx.ret_ty)
         if ctx.error != "" { return 0 }
-        llvm_branch(ctx, f"ret {llvm_ir_type_ctx(ctx, ctx.ret_ty)} {coerced.reg}")
+        // The return value is computed before finally
+        // runs, so mutating the returned variable inside
+        // finally does not change a scalar result. A bare
+        // heap/str name is the exception stage 0 shows:
+        // its transpiler return aliases the variable
+        // (shared container storage, NRVO for str), so a
+        // finally mutation or reassignment of that name
+        // is visible in the result -- reload it after
+        // the finally blocks to match byte for byte.
+        shadow result_reg: str = coerced.reg
+        llvm_exit_finallys(ctx, nodes, 1)
+        if ctx.error != "" { return 0 }
+        if ctx.vor_finally.len() > 0 && nodes.get(node.a).kind == ND_IDENT && (llvm_is_heap(ctx, ctx.ret_ty) || ctx.ret_ty == "str") {
+            atom reloaded: LlvmVal = llvm_load_name(ctx, nodes.get(node.a).text)
+            if ctx.error != "" { return 0 }
+            if reloaded.ty == ctx.ret_ty { result_reg = reloaded.reg }
+        }
+        llvm_branch(ctx, f"ret {llvm_ir_type_ctx(ctx, ctx.ret_ty)} {result_reg}")
         return 0
     }
     if node.kind == ND_IF { return llvm_if(ctx, nodes, idx) }
@@ -340,6 +397,7 @@ pulse llvm_stmt(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
     if node.kind == ND_FOR { return llvm_for(ctx, nodes, idx) }
     if node.kind == ND_ASSIGN { return llvm_assign(ctx, nodes, idx) }
     if node.kind == ND_PROBE { return llvm_probe(ctx, nodes, idx) }
+    if node.kind == ND_VORTEX { return llvm_vortex_stmt(ctx, nodes, idx) }
     if node.kind == ND_EXPR_STMT {
         if node.text == "beam" {
             return llvm_beam(ctx, nodes, node.a)
@@ -353,6 +411,8 @@ pulse llvm_stmt(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
             if node.text == "continue" {
                 target = ctx.loop_cont.get(ctx.loop_cont.len() - 1)
             }
+            llvm_exit_finallys(ctx, nodes, 0)
+            if ctx.error != "" { return 0 }
             llvm_branch(ctx, f"br label %{target}")
             return 0
         }
@@ -569,6 +629,7 @@ pulse llvm_preamble() -> str {
     out = out + "  ret i32 %r\n"
     out = out + "}\n\n"
     out = out + llvm_char_helpers()
+    out = out + llvm_vortex_preamble()
     return out
 }
 
@@ -1198,6 +1259,11 @@ pulse llvm_emit_helpers(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>) -> str {
         ctx.scope_refs.clear()
         ctx.loop_break.clear()
         ctx.loop_cont.clear()
+        ctx.vor_finally.clear()
+        ctx.vor_scope.clear()
+        ctx.vor_loop.clear()
+        ctx.vor_frame.clear()
+        ctx.in_finally = 0
         shadow signature: str = ""
         shadow ret: str = ""
         if kind == "copy" {
