@@ -610,6 +610,40 @@ pulse lys_probe(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
             lys_e(ctx, 61)
             lys_e32(ctx, variant_index)
             lys_setcc_rax(ctx, 4)
+        } elif lys_is_extended(scrutinee_ty) && !lys_is_simd(scrutinee_ty) {
+            shadow body: str = pattern
+            shadow negative: int = 0
+            if body.len() > 0 && body.byte_at(0) == 45u8 {
+                negative = 1
+                body = body.slice(1, body.len())
+            }
+            if lys_has_suffix(body, scrutinee_ty) {
+                if str_contains(body, ".") || str_contains(body, "e") || str_contains(body, "E") {
+                    lys_numeric_literal(ctx, body, 1)
+                } else {
+                    lys_numeric_literal(ctx, body, 0)
+                }
+            } elif body.len() > 0 && cast(body.byte_at(0), int) >= 48 && cast(body.byte_at(0), int) <= 57 {
+                if str_contains(body, ".") || str_contains(body, "e") || str_contains(body, "E") {
+                    lys_numeric_parse(ctx, scrutinee_ty, lys_literal_body(body))
+                } else {
+                    lys_numeric_parse(ctx, scrutinee_ty, lys_literal_decimal_value(body))
+                }
+            } else {
+                lys_fail(ctx, f"probe pattern {pattern} on {scrutinee_ty}")
+                return 0
+            }
+            if ctx.error != "" { return 0 }
+            if negative == 1 {
+                lys_numeric_unary(ctx, "-", scrutinee_ty)
+                if ctx.error != "" { return 0 }
+            }
+            lys_push_rax(ctx)
+            lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+            lys_push_rax(ctx)
+            lys_compare_values_stack(ctx, nodes, "==", scrutinee_ty)
+            if ctx.error != "" { return 0 }
+            lys_drop_stack(ctx, 16)
         } else {
             if lys_is_heap(ctx, scrutinee_ty) {
                 lys_fail(ctx, f"probe pattern {pattern} on {scrutinee_ty}")
