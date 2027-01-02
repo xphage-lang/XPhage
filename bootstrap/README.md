@@ -113,12 +113,16 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/numeric_decimal.xh \
        bootstrap/compiler/xpcompiler_codegen_xil/src/numeric_simd.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/types.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/forge.xh \
+       bootstrap/compiler/xpcompiler_codegen_llvm/src/enum.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/expr.xh \
        bootstrap/compiler/xpcompiler_codegen_llvm/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/bytes.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/literal.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/x86.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/elf.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/forge.xh \
+       bootstrap/compiler/xpcompiler_codegen_lysogen/src/enum.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/emit.xh \
        bootstrap/compiler/xpcompiler_codegen_lysogen/src/expr.xh \
        bootstrap/compiler/xpcompiler_metadata/src/module_metadata.xh \
@@ -238,10 +242,14 @@ emitted C++ compiles through `--emit=xil` + a C++ compiler
 (linking `xprt/libxprt.a -pthread -ldl` when a runtime
 pulse is reached, the same link stage 0 performs) to
 binaries whose output, stderr and exit code match stage 0
-exactly -- but xpcompiler cannot yet compile itself to a
-binary: that is the stage-2 goal, gated on the remaining
-MIR operand lowering, driver parity and the Lysogen/LLVM
-backends.
+exactly. xpcompiler is self-hosting: stage 1 compiles
+this same source to a stage-2 binary with byte-identical
+generated C++. The LLVM (`--backend=llvm`) and Lysogen
+(`--backend=lysogen`, own x86_64 ELF emitter) backends
+cover the scalar/char/str subset plus forge/enum values
+with probe/diverge, gated byte-identical against stage 0;
+Vec/Map/Set, closures, vortex/catch, `?` and extern
+aggregates fail loudly by name there until ported.
 [PARITY.md](PARITY.md) is the scoreboard and the
 phase order to full production parity with the current compiler.
 
