@@ -460,10 +460,9 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    MIR dump). `--target=<triple>` follows stage 0 per
    backend: check/XIL record and ignore it (even an
    unknown triple builds, as stage 0), Lysogen accepts
-   x86_64 triples (a cross platform without
-   `$XPHAGE_CROSS_XPRT` gets stage 0's exact error; an
-   AArch64 triple fails loudly -- the emitter is not
-   ported; any other triple gets stage 0's exact
+   x86_64 and AArch64 triples (a cross platform without
+   `$XPHAGE_CROSS_XPRT` gets stage 0's exact error; any
+   other triple gets stage 0's exact
    unsupported-target error), and LLVM stamps the triple
    into the module and passes it to clang (an aarch64
    module assembles to an AArch64 object; an unknown
@@ -560,13 +559,25 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    front-end gap.
 3. **Backends**: `xpcompiler_codegen_llvm` emits LLVM IR
    text (`--emit=llvm`, `build --backend=llvm` via clang)
-   and `xpcompiler_codegen_lysogen` is an own x86_64
-   machine-code emitter writing ELF64 and XCU
+   and `xpcompiler_codegen_lysogen` is an own machine-code
+   emitter for x86_64 and AArch64 writing ELF64 and XCU
    relocatable objects directly (`--emit=obj`,
    `--emit=xcu`; a Linux `build --backend=lysogen`
    links the XCU object with the own linker) -- no
    assembler, LLVM or C++
-   intermediate in the Lysogen path. Both cover the scalar
+   intermediate in the Lysogen path. The AArch64 emitter
+   (`arm64.xh` under the shared construct emitter, so the
+   coverage below is the same by construction) follows
+   AAPCS64: x0-x7/v0-v7 arguments then the stack, HFA
+   composites one v register per member, composites
+   over 16 bytes by reference with the return buffer in
+   x8, adrp+lo12 section addressing, CALL26 external
+   calls and GOT_PAGE/GOT_LO12 libc globals; ELF objects
+   stamp EM_AARCH64 and XCU objects the AArch64 arch
+   field, and `--target=aarch64-...` builds link with
+   the own linker on Linux glibc/musl, Android and the
+   BSDs (a cross build needs a target-architecture xprt
+   archive in `XPHAGE_CROSS_XPRT`, as stage 0 does). Both cover the scalar
    subset (int/float/bool/char/str, pulses, globals,
    if/while/for-range, calls, beam, f-strings, generic
    monomorphisation, div-by-zero panic contract), forge
@@ -823,11 +834,23 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    `INT_MIN / -1` wraps here (stage 0 traps), and
    binary/construction operands evaluate left before
    right here (stage 0 inherits C++'s unspecified order).
-   Still to port: the AArch64 Lysogen emitter
-   (`--backend=lysogen --target=aarch64-...` and
-   `--emit=xcu --target=aarch64-...` fail loudly; the
-   linker already links AArch64 XCU/ELF inputs, and
-   LLVM AArch64 works through clang).
+   AArch64 gate (qemu-aarch64 user emulation on an
+   x86_64 host, cross xprt archive, own-linker
+   executables): the native case list byte-identical
+   stdout/exit against the x86_64 Lysogen build for
+   every case that builds there (51 of 59; five stop
+   in the front end or fail loudly identically on
+   x86_64, and crypt/websocket/gfx need target
+   OpenSSL/display libraries the emulation sysroot
+   lacks), examples 01-10 byte-identical except 06
+   (the same missing target libcrypto), the golden
+   vortex/finally and `?` programs, struct-by-value
+   FFI (div/ldiv returns, the cabs HFA), many-argument
+   integer/float calls past the register file, and the
+   division-by-zero panic (exit 101) -- all run, not
+   just emitted. An HFA extern argument that does not
+   fit the remaining v registers fails loudly by name
+   rather than mis-stacking.
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
    The quadratics that blocked self-emission are fixed
    (trail-based inference snapshot/rollback, sparse
