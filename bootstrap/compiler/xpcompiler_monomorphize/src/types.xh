@@ -212,14 +212,52 @@ pulse mono_closure_type_text(params: ref Vec<str>, ret: str) -> str {
     return f"{out}) -> {mono_canon_type(ret)}"
 }
 
+// Element types of a tuple type text, in bracket form.
+// `(int)` is grouping, not a tuple, and `()` is the unit
+// tuple (no elements; mono_is_tuple_type tells it apart
+// from a non-tuple): a tuple text carries a top-level
+// comma, `(int,)` included.
 pulse mono_tuple_elems(ty: str) -> Vec<str> {
     shadow out: Vec<str> = spawn Vec<str> {}
     atom bare: str = mono_bare_type(ty)
     if bare.len() >= 2 && str_starts_with(bare, "(") && str_ends_with(bare, ")") {
         if mono_is_closure_type(bare) { return out }
-        return mono_split_top(bare.slice(1, bare.len() - 1))
+        atom inner: str = bare.slice(1, bare.len() - 1)
+        shadow depth: int = 0
+        shadow saw_comma: bool = false
+        shadow i: int = 0
+        while i < inner.len() {
+            atom b: int = cast(inner.byte_at(i), int)
+            if b == 60 || b == 40 || b == 91 { depth += 1 }
+            if b == 41 || b == 93 { depth -= 1 }
+            if b == 62 && (i == 0 || cast(inner.byte_at(i - 1), int) != 45) { depth -= 1 }
+            if b == 44 && depth == 0 { saw_comma = true }
+            i += 1
+        }
+        if !saw_comma { return out }
+        return mono_split_top(inner)
     }
     return out
+}
+
+pulse mono_is_tuple_type(ty: str) -> bool {
+    atom bare: str = mono_bare_type(ty)
+    if bare == "()" { return true }
+    return mono_tuple_elems(bare).len() > 0
+}
+
+// Bracket text of a tuple type from its element types:
+// `(int,str)`, `(int,)` for one element, `()` for unit.
+pulse mono_tuple_bracket(elems: ref Vec<str>) -> str {
+    shadow out: str = "("
+    shadow i: int = 0
+    while i < elems.len() {
+        if i > 0 { out = f"{out}," }
+        out = f"{out}{mono_canon_type(elems.get(i))}"
+        i += 1
+    }
+    if elems.len() == 1 { out = f"{out}," }
+    return f"{out})"
 }
 
 // Base name of a generic instantiation text ("Box<int>" ->
