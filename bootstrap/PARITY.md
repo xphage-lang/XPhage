@@ -449,19 +449,78 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
 
 1. **MIR transforms**: optimisation passes over the lowered
    operands; deepen capsule/loan summary shapes above.
-2. **Driver parity** (partly done): `build` (with `-o`,
+2. **Driver parity** (mostly done): `build` (with `-o`,
    `$CXX`, xprt runtime linking), `--emit=xil`, `--explain`
    (79 codes, byte-identical to stage 0), `--libs`,
    `--version`/`-vV` and `--help` match stage 0's spelling
-   and output shape; unknown options fail loudly. Still
-   to port: `--backend=`, `--target=`, the other `--emit=`
-   forms, `fmt`, `doc`, `split`, `repl` and `lsp` are ported (
-   formatter, /// doc HTML + index.json, tri-modular
-   split with --dry-run/--out, REPL with history
-   rollback, LSP initialize/diagnostics/shutdown over
-   stdio JSON-RPC); `--emit=cpp`, `--emit=ast`,
-   `--backend=xil` and `--message-format=json` match
-   stage 0, other backends fail loudly by name.
+   and output shape; unknown options fail loudly.
+   `--backend=xil|llvm|lysogen`, `--emit=cpp|ast|llvm|obj`
+   and `--message-format=json|human` match stage 0
+   (`--emit=ir` fails loudly by name; `--dump-mir` is the
+   MIR dump). `--target=<triple>` follows stage 0 per
+   backend: check/XIL record and ignore it (even an
+   unknown triple builds, as stage 0), Lysogen accepts
+   x86_64 triples (a cross platform without
+   `$XPHAGE_CROSS_XPRT` gets stage 0's exact error; an
+   AArch64 triple fails loudly -- the emitter is not
+   ported; any other triple gets stage 0's exact
+   unsupported-target error), and LLVM stamps the triple
+   into the module and passes it to clang (an aarch64
+   module assembles to an AArch64 object; an unknown
+   arch gets stage 0's target-lookup error shape, a
+   32-bit triple fails loudly -- the IR model is
+   64-bit-pointer today -- and wasm64-wasi needs the
+   wasi SDK plus a wasm xprt archive, stage 0's exact
+   archive error otherwise). `link -o <out> <objs...>`
+   links host x86_64 ELF with the system cc
+   (`--needed=`/`--interp=`/`--entry=`/`-l`/`-L` honoured,
+   stage 0's usage/platform/cannot-read errors and
+   `[ok] <out> (lysogen link)` line); XCU inputs,
+   non-host `--platform=` values and AArch64 objects
+   fail loudly until the Lysogen own linker is ported.
+   `--allocation-report`, `--unsafe-report` and
+   `--layout-report` print stage 0's headings and line
+   shapes from a real AST walk (byte-identical on the
+   gate program; known divergences: the layout report
+   lists the program's own forges/enums, not stage 0's
+   stdlib/monomorphised IR types, and the allocation
+   report does not yet emit stores/returns-closure/
+   calls-unknown annotations, thread/ffi-escape classes
+   or automatic-capsule placement lines).
+   `--pgo-generate=<file>` instruments the source
+   (pulse/arm/Vec-spawn/Vec-push sites, stage 0's
+   profile v2 format and site keys byte-identical on
+   the gate program, on all three backends) and
+   `--pgo-use=<file>` applies hot-pulse layout and Vec
+   presizing with stage 0's summary wording and errors;
+   probe-arm reordering is not reproduced and
+   multi-file PGO fails loudly. `-O`/`-O3`, `-v`,
+   `--zone=warn|strict|off` (invalid values get stage
+   0's exact error), `--export=`, `--needed=`, `-l`/`-L`,
+   `.a`/`.so` link inputs and `--library-path=` are
+   honoured; `--no-auto-capsule` is accepted (this
+   codegen performs no automatic capsule placement to
+   disable). `fmt`, `doc`, `split`, `repl` and `lsp` are
+   ported (formatter, /// doc HTML + index.json,
+   tri-modular split with --dry-run/--out, REPL with
+   history rollback, and an LSP server over stdio
+   JSON-RPC with byte-exact Content-Length framing:
+   initialize with stage 0's exact capabilities,
+   diagnostics from the real front end, incremental
+   didChange, hover signatures, completion (keywords,
+   stdlib modules after `~link`, document declarations),
+   definition, document/workspace symbols and
+   formatting, searching current document, other open
+   documents, tri-modular siblings and `~link` stdlib
+   modules in stage 0's order; unknown requests get
+   -32601 and exit is 0 after shutdown, 1 without --
+   gated byte-identical against stage 0 on the protocol
+   probe). Operator precedence now matches stage 0's
+   Pratt levels exactly (`&`/`^`/`|` bind tighter than
+   `==`, shifts looser than `+`), so the golden
+   `bitwise_precedence` program passes on all three
+   backends; the `|>` pipeline operator is still a
+   front-end gap.
 3. **Backends**: `xpcompiler_codegen_llvm` emits LLVM IR
    text (`--emit=llvm`, `build --backend=llvm` via clang)
    and `xpcompiler_codegen_lysogen` is an own x86_64
@@ -727,7 +786,9 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    right here (stage 0 inherits C++'s unspecified order).
    Still to port: the Lysogen
    XCU format and own linker (`--emit=xcu` fails
-   loudly), AArch64, and `--target=`.
+   loudly) and the AArch64 Lysogen emitter
+   (`--backend=lysogen --target=aarch64-...` fails
+   loudly; LLVM AArch64 works through clang).
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
    The quadratics that blocked self-emission are fixed
    (trail-based inference snapshot/rollback, sparse
