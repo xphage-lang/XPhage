@@ -27,6 +27,71 @@ pulse lex_push(toks: mut_ref Vec<Token>, kind: int, source: str, lo: int, hi: in
     return toks.len()
 }
 
+pulse lex_is_punct(b: int) -> bool {
+    // Stage 0's punctuation switch, plus ~ for ~link.
+    if b == 43 || b == 45 || b == 42 || b == 47 || b == 37 { return true }
+    if b == 61 || b == 33 || b == 60 || b == 62 || b == 38 { return true }
+    if b == 94 || b == 124 || b == 46 || b == 58 || b == 63 { return true }
+    if b == 40 || b == 41 || b == 123 || b == 125 || b == 91 { return true }
+    if b == 93 || b == 44 || b == 59 || b == 64 || b == 126 { return true }
+    return false
+}
+
+pulse lex_is_hex(b: int) -> bool {
+    if b >= 48 && b <= 57 { return true }
+    if b >= 97 && b <= 102 { return true }
+    if b >= 65 && b <= 70 { return true }
+    return false
+}
+
+pulse lex_hex_value(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    return b - 55
+}
+
+// End offset of the escape sequence starting at i (the
+// backslash already consumed), stage 0's lex_escape grammar:
+// n r t 0 \ ' " {, \xNN (<= 0x7F), \u{H...} a Unicode
+// scalar. Negative: invalid, and the negation is where
+// stage 0's scanner stopped.
+pulse lex_escape_end(source: str, i: int) -> int {
+    atom n: int = source.len()
+    if i >= n { return 0 - i }
+    atom esc: int = lex_byte(source, i)
+    if esc == 110 || esc == 114 || esc == 116 || esc == 48 { return i + 1 }
+    if esc == 92 || esc == 39 || esc == 34 || esc == 123 { return i + 1 }
+    if esc == 120 {
+        shadow j: int = i + 1
+        shadow value: int = 0
+        shadow count: int = 0
+        while count < 2 && j < n && lex_is_hex(lex_byte(source, j)) {
+            value = value * 16 + lex_hex_value(lex_byte(source, j))
+            j += 1
+            count += 1
+        }
+        if count != 2 || value > 127 { return 0 - j }
+        return j
+    }
+    if esc == 117 {
+        shadow j: int = i + 1
+        if j >= n || lex_byte(source, j) != 123 { return 0 - j }
+        j += 1
+        shadow value: int = 0
+        shadow count: int = 0
+        while j < n && lex_is_hex(lex_byte(source, j)) && count < 8 {
+            value = value * 16 + lex_hex_value(lex_byte(source, j))
+            j += 1
+            count += 1
+        }
+        if j >= n || lex_byte(source, j) != 125 || count == 0 { return 0 - j }
+        j += 1
+        if value > 1114111 || (value >= 55296 && value <= 57343) { return 0 - j }
+        return j
+    }
+    return 0 - (i + 1)
+}
+
 // Scan the whole source. Returns the number of diagnostics added.
 pulse lex(source: str, toks: mut_ref Vec<Token>, diags: mut_ref Vec<Diag>) -> int {
     shadow i: int = 0
@@ -38,6 +103,23 @@ pulse lex(source: str, toks: mut_ref Vec<Token>, diags: mut_ref Vec<Diag>) -> in
             i += 1
         } else { if b == 47 && lex_byte(source, i + 1) == 47 {
             while i < n && lex_byte(source, i) != 10 { i += 1 }
+        } else { if b == 47 && lex_byte(source, i + 1) == 42 {
+            // Block comment /* ... */, not nested (stage 0).
+            atom lo: int = i
+            i += 2
+            shadow closed: bool = false
+            while i < n {
+                if lex_byte(source, i) == 42 && lex_byte(source, i + 1) == 47 {
+                    i += 2
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                diag_emit_lex(diags, "Unterminated block comment (missing closing '*/')", lo, lo + 2)
+                errors += 1
+            }
         } else { if lex_is_alpha(b) {
             atom lo: int = i
             // f-string: f"..." lexes as one string token.
@@ -47,7 +129,12 @@ pulse lex(source: str, toks: mut_ref Vec<Token>, diags: mut_ref Vec<Diag>) -> in
                     if lex_byte(source, i) == 92 { i += 1 }
                     i += 1
                 }
-                if i < n { i += 1 }
+                if i < n {
+                    i += 1
+                } else {
+                    diag_emit_lex(diags, "Unterminated f-string literal (missing closing '\"')", lo + 1, i)
+                    errors += 1
+                }
                 lex_push(toks, TK_STR, source, lo, i)
             } else {
                 while i < n && (lex_is_alpha(lex_byte(source, i)) || lex_is_digit(lex_byte(source, i))) {
@@ -110,7 +197,9 @@ pulse lex(source: str, toks: mut_ref Vec<Token>, diags: mut_ref Vec<Diag>) -> in
         } else { if b == 34 {
             atom lo: int = i
             i += 1
-            while i < n && lex_byte(source, i) != 34 && lex_byte(source, i) != 10 {
+            // A string may span lines (stage 0 scans to the
+            // closing quote or end of file).
+            while i < n && lex_byte(source, i) != 34 {
                 if lex_byte(source, i) == 92 { i += 1 }
                 i += 1
             }
@@ -118,21 +207,67 @@ pulse lex(source: str, toks: mut_ref Vec<Token>, diags: mut_ref Vec<Diag>) -> in
                 i += 1
                 lex_push(toks, TK_STR, source, lo, i)
             } else {
-                diag_emit(diags, "XP1001", "unterminated string literal", lo, i)
+                diag_emit_lex(diags, "Unterminated string literal (missing closing '\"')", lo, i)
                 errors += 1
                 lex_push(toks, TK_STR, source, lo, i)
             }
         } else { if b == 39 {
+            // One character (or one escape) between quotes,
+            // consumed exactly as stage 0's lex_char: a bad
+            // literal stops after the character, so '' and
+            // 'ab' each earn their second diagnostic from the
+            // stray closing quote.
             atom lo: int = i
             i += 1
-            while i < n && lex_byte(source, i) != 39 && lex_byte(source, i) != 10 {
-                if lex_byte(source, i) == 92 { i += 1 }
+            shadow ok: bool = true
+            if i >= n {
+                ok = false
+            } else { if lex_byte(source, i) == 92 {
                 i += 1
+                atom esc_end: int = lex_escape_end(source, i)
+                if esc_end < 0 {
+                    diag_emit_lex(diags, "Invalid escape in char literal", lo, i)
+                    errors += 1
+                    i = 0 - esc_end
+                } else {
+                    i = esc_end
+                }
+            } else { if lex_byte(source, i) == 39 || lex_byte(source, i) == 10 {
+                ok = false
+            } else {
+                atom b0: int = lex_byte(source, i)
+                i += 1
+                shadow extra: int = 0
+                if b0 >= 128 {
+                    if b0 / 32 == 6 { extra = 1 } else { if b0 / 16 == 14 { extra = 2 } else { if b0 / 8 == 30 { extra = 3 } else { extra = -1 } } }
+                }
+                if extra < 0 {
+                    diag_emit_lex(diags, "Invalid UTF-8 in char literal", lo, i)
+                    errors += 1
+                } else {
+                    shadow ei: int = 0
+                    while ei < extra && i < n {
+                        i += 1
+                        ei += 1
+                    }
+                }
+            } } }
+            if ok && i < n && lex_byte(source, i) == 39 {
+                i += 1
+            } else {
+                diag_emit_lex(diags, "Unterminated or empty char literal (expected a single character between '...')", lo, i)
+                errors += 1
             }
-            if i < n && lex_byte(source, i) == 39 { i += 1 }
             lex_push(toks, TK_CHAR, source, lo, i)
         } else {
             atom lo: int = i
+            // A character outside the language's punctuation
+            // is a lexer error (stage 0), tokenised anyway so
+            // scanning continues.
+            if !lex_is_punct(b) {
+                diag_emit_lex(diags, f"Unexpected character '{source.slice(i, i + 1)}'", lo, lo + 1)
+                errors += 1
+            }
             atom c2: int = lex_byte(source, i + 1)
             atom c3: int = lex_byte(source, i + 2)
             if b == 46 && c2 == 46 && c3 == 61 {
@@ -153,7 +288,7 @@ pulse lex(source: str, toks: mut_ref Vec<Token>, diags: mut_ref Vec<Diag>) -> in
                 i += 1
             } } } } } }
             lex_push(toks, TK_PUNCT, source, lo, i)
-        } } } } } }
+        } } } } } } }
     }
     toks.push(spawn Token { kind: TK_EOF text: "" lo: n hi: n })
     return errors
