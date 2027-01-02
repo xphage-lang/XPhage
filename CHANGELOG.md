@@ -998,8 +998,36 @@ of the release notes, not an afterthought.
   error; `--help` now says PhageUI instead of the old Fusion
   name.
 
+### Added
+
+- xpcompiler now compiles the `|>` pipeline operator and
+  tuple types/literals/destructuring on all three
+  backends (XIL, LLVM, Lysogen), infers a generic method
+  parameter bound only by its closure argument, and
+  rejects beaming a tuple/forge/enum (XP2073) or closure
+  (XP2067) as the main compiler does; the golden
+  `closures_big`, `closures_tuple`,
+  `generic_method_closure_infer` and `closures_sized`
+  programs pass byte-identical against the main compiler
+  on every backend.
+- xpcompiler `--emit=ir` writes the XPIR text dump to
+  `<out>.xpir` for the core language surface (pulses over
+  int/float/bool/char/str, locals, assignment, operators,
+  named calls, beam, if/elif/else, while, return,
+  top-level scalar globals), byte-identical to the main
+  compiler's dump; constructs outside that surface fail
+  loudly by name instead of dumping an approximation.
+
 ### Fixed
 
+- xpcompiler's XIL backend no longer rejects a method
+  call on an inferred binding inside an f-string
+  interpolation (example 10's SIMD `dot`): binding and
+  declaration types are read from the module arena while
+  an interpolation arena is emitted. The Lysogen backend
+  likewise types a closure body that calls through a
+  closure parameter instead of defaulting its return to
+  void.
 - xpcompiler operator precedence now matches the main
   compiler's Pratt levels: `&`, `^` and `|` bind tighter
   than `==` and shifts bind looser than `+`, so
