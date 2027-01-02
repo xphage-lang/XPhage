@@ -1,0 +1,408 @@
+// xpcompiler_codegen_lysogen/vortex -- vortex/catch/
+// finally for the Lysogen backend, with stage 0's
+// semantics exact (the XIL backend's vortex.xh is the
+// reference): the finally block runs on every exit path
+// -- fallthrough, catch, return (value computed first,
+// so mutating the returned variable inside finally does
+// not change it), break, continue and `?` propagation --
+// after the catch block, in the enclosing scope (try/
+// catch locals are not visible in it, XP2001 in the
+// front end), and `panic` exits the process without
+// running it. A transfer escaping finally is XP2079 in
+// the front end; this emitter also fails loudly on one
+// rather than emitting a silently wrong exit.
+//
+// Mechanism: an own handler stack of setjmp-style frames
+// plus compile-time finally inlining, no libc setjmp.
+// A frame is nine words in the function's own frame
+// slots: previous frame, the callee-saved registers
+// (rbx, rbp, r12-r15), the stack pointer and the resume
+// address. Entering a vortex with a catch or finally
+// clause pushes a frame and records the resume point
+// (__xp_lysogen_vortex_setjmp); a throw pops the
+// innermost frame, records the message and restores the
+// saved registers/stack, resuming at the landing block
+// -- the catch block, or, for a finally-only vortex, a
+// cleanup landing that runs the finally block and
+// rethrows to the next frame. Normal exits never throw:
+// return/break/continue/`?` and fallthrough pop the
+// frames they cross and inline the finally blocks they
+// cross, innermost first, before branching -- so a
+// throw inside a finally block reaches the outer
+// handler, exactly as stage 0's RAII guard unwinds.
+// Catch therefore catches what the runtime throws
+// through __xp_lysogen_vortex_throw; today no operation
+// in this backend's subset throws (panic and the
+// container/division/empty-closure failures exit 101,
+// `?` returns), so a catch block is reached only once a
+// throwing source lands (extern is the next chunk) --
+// the handler mechanism itself is complete, not a stub.
+
+// The finally block of a vortex node, or -1.
+pulse lys_vortex_finally(nodes: ref Vec<Node>, idx: int) -> int {
+    shadow part: int = nodes.get(idx).b
+    while part >= 0 {
+        if nodes.get(part).kind == ND_FINALLY {
+            return nodes.get(part).a
+        }
+        part = nodes.get(part).c
+    }
+    return -1
+}
+
+// The catch block of a vortex node, or -1.
+pulse lys_vortex_catch(nodes: ref Vec<Node>, idx: int) -> int {
+    shadow part: int = nodes.get(idx).b
+    while part >= 0 {
+        if nodes.get(part).kind != ND_FINALLY {
+            return part
+        }
+        part = nodes.get(part).c
+    }
+    return -1
+}
+
+// A fresh function body: no enclosing vortex, not in a
+// finally block.
+pulse lys_vortex_reset(ctx: mut_ref LysCtx) -> int {
+    ctx.vor_finally.clear()
+    ctx.vor_scope.clear()
+    ctx.vor_loop.clear()
+    ctx.vor_frame.clear()
+    ctx.in_finally = 0
+    return 0
+}
+
+// lea reg, [rbp+disp].
+pulse lys_lea_rbp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 141)
+    lys_rbp_operand(ctx, reg, disp)
+    return ctx.text.len()
+}
+
+// mov [base+disp], reg / mov reg, [base+disp], disp8.
+pulse lys_store_mem8(ctx: mut_ref LysCtx, reg: int, base: int, disp: int) -> int {
+    lys_rex(ctx, reg, base)
+    lys_e(ctx, 137)
+    lys_modrm(ctx, 1, reg, base)
+    lys_e(ctx, disp)
+    return ctx.text.len()
+}
+
+pulse lys_load_mem8(ctx: mut_ref LysCtx, reg: int, base: int, disp: int) -> int {
+    lys_rex(ctx, reg, base)
+    lys_e(ctx, 139)
+    lys_modrm(ctx, 1, reg, base)
+    lys_e(ctx, disp)
+    return ctx.text.len()
+}
+
+// Push the handler frame whose first slot is
+// `frame_slot` and record the resume point: the call
+// returns 0 on entry and 1 when a throw lands here.
+// Result in rax.
+pulse lys_handler_enter(ctx: mut_ref LysCtx, frame_slot: int) -> int {
+    ctx.need_vortex = 1
+    lys_lea_rbp(ctx, LYS_RDI, lys_slot_disp(frame_slot + 8))
+    lys_call_helper(ctx, ctx.fn_vortex_push)
+    lys_lea_rbp(ctx, LYS_RDI, lys_slot_disp(frame_slot + 8))
+    lys_call_helper(ctx, ctx.fn_vortex_setjmp)
+    return 0
+}
+
+pulse lys_handler_pop(ctx: mut_ref LysCtx, frame_slot: int) -> int {
+    ctx.need_vortex = 1
+    lys_lea_rbp(ctx, LYS_RDI, lys_slot_disp(frame_slot + 8))
+    lys_call_helper(ctx, ctx.fn_vortex_pop)
+    return 0
+}
+
+// Emit the finally block of the vortex entry at stack
+// index `entry`, in the enclosing scope: names resolve
+// as they did where the vortex statement stands, never
+// to a try/catch-local shadow, and the loop/vortex
+// stacks restart empty inside it (a loop or closure in
+// finally is a transfer boundary; escaping transfers
+// are XP2079 and fail loudly here). The caller owns
+// popping the runtime frame and the stack entry.
+pulse lys_emit_finally(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, entry: int) -> int {
+    atom finally_block: int = ctx.vor_finally.get(entry)
+    if finally_block < 0 { return 0 }
+    atom scope_mark: int = ctx.vor_scope.get(entry)
+    shadow tail_names: Vec<str> = spawn Vec<str> {}
+    shadow tail_tys: Vec<str> = spawn Vec<str> {}
+    shadow tail_slots: Vec<int> = spawn Vec<int> {}
+    shadow tail_refs: Vec<int> = spawn Vec<int> {}
+    shadow i: int = scope_mark
+    while i < ctx.loc_name.len() {
+        tail_names.push(ctx.loc_name.get(i))
+        tail_tys.push(ctx.loc_ty.get(i))
+        tail_slots.push(ctx.loc_slot.get(i))
+        tail_refs.push(ctx.loc_ref.get(i))
+        i += 1
+    }
+    shadow saved_break: Vec<int> = ctx.loop_break
+    shadow saved_cont: Vec<int> = ctx.loop_cont
+    shadow saved_finally: Vec<int> = ctx.vor_finally
+    shadow saved_scope: Vec<int> = ctx.vor_scope
+    shadow saved_loop: Vec<int> = ctx.vor_loop
+    shadow saved_frame: Vec<int> = ctx.vor_frame
+    atom saved_in_finally: int = ctx.in_finally
+    lys_scope_truncate(ctx, scope_mark)
+    ctx.loop_break.clear()
+    ctx.loop_cont.clear()
+    lys_vortex_reset(ctx)
+    ctx.in_finally = saved_in_finally + 1
+    lys_emit_block(ctx, nodes, finally_block)
+    ctx.in_finally = saved_in_finally
+    ctx.loop_break = saved_break
+    ctx.loop_cont = saved_cont
+    ctx.vor_finally = saved_finally
+    ctx.vor_scope = saved_scope
+    ctx.vor_loop = saved_loop
+    ctx.vor_frame = saved_frame
+    lys_scope_truncate(ctx, scope_mark)
+    i = 0
+    while i < tail_names.len() {
+        ctx.loc_name.push(tail_names.get(i))
+        ctx.loc_ty.push(tail_tys.get(i))
+        ctx.loc_slot.push(tail_slots.get(i))
+        ctx.loc_ref.push(tail_refs.get(i))
+        i += 1
+    }
+    return 0
+}
+
+// Pop and inline the finally blocks an exit crosses,
+// innermost first. `all` (return, `?`) crosses every
+// enclosing vortex; otherwise (break/continue) only the
+// vortexes entered inside the innermost loop, which are
+// the stack suffix at the current loop depth. Emission
+// only: the compile-time stack stays whole, because
+// statements after the transfer are still inside the
+// vortex; the runtime pops are in the emitted code, on
+// this exit path only.
+pulse lys_exit_finallys(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, all: int) -> int {
+    shadow entry: int = ctx.vor_finally.len() - 1
+    while entry >= 0 {
+        if all == 0 && ctx.vor_loop.get(entry) != ctx.loop_break.len() {
+            return 0
+        }
+        lys_handler_pop(ctx, ctx.vor_frame.get(entry))
+        lys_emit_finally(ctx, nodes, entry)
+        if ctx.error != "" { return 0 }
+        entry -= 1
+    }
+    return 0
+}
+
+// Rethrow the in-flight message to the next handler
+// (cleanup landing, after finally has run).
+pulse lys_vortex_rethrow(ctx: mut_ref LysCtx) -> int {
+    ctx.need_vortex = 1
+    lys_load_section(ctx, LYS_RDI, ".data", ctx.vor_msg_off)
+    lys_call_helper(ctx, ctx.fn_vortex_throw)
+    return 0
+}
+
+// One vortex statement. A bare vortex is just its block.
+// Otherwise: push the handler frame and record the
+// resume point, the landing block (catch, with a
+// cleanup frame guarding the catch body when a finally
+// clause follows; or the cleanup landing alone), the
+// try block, and the join. Fallthrough and catch
+// completion pop the frame, run finally and join;
+// transfers out of try/catch are handled at the
+// transfer site by lys_exit_finallys.
+pulse lys_vortex_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom catch_block: int = lys_vortex_catch(nodes, idx)
+    atom finally_block: int = lys_vortex_finally(nodes, idx)
+    if catch_block < 0 && finally_block < 0 {
+        return lys_emit_block(ctx, nodes, node.a)
+    }
+    atom frame_slot: int = ctx.next_slot
+    ctx.next_slot += 9
+    atom entry: int = ctx.vor_finally.len()
+    ctx.vor_finally.push(finally_block)
+    ctx.vor_scope.push(ctx.loc_name.len())
+    ctx.vor_loop.push(ctx.loop_break.len())
+    ctx.vor_frame.push(frame_slot)
+    atom try_label: int = lys_new_label(ctx)
+    atom join_label: int = lys_new_label(ctx)
+    lys_handler_enter(ctx, frame_slot)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    lys_jcc(ctx, 4, try_label)
+    // Landing: the throw already popped this frame.
+    if catch_block >= 0 {
+        atom scope_mark: int = ctx.loc_name.len()
+        if node.text != "" {
+            atom slot: int = ctx.next_slot
+            ctx.next_slot += 1
+            ctx.loc_name.push(node.text)
+            ctx.loc_ty.push("str")
+            ctx.loc_slot.push(slot)
+            ctx.loc_ref.push(0)
+            lys_load_section(ctx, LYS_RAX, ".data", ctx.vor_msg_off)
+            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+        }
+        if finally_block >= 0 {
+            // Guard the catch body with a cleanup frame:
+            // a throw inside catch runs finally, then
+            // rethrows; completion pops it below.
+            atom catch_label: int = lys_new_label(ctx)
+            lys_handler_enter(ctx, frame_slot)
+            lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+            lys_jcc(ctx, 4, catch_label)
+            lys_emit_finally(ctx, nodes, entry)
+            if ctx.error != "" { return 0 }
+            lys_vortex_rethrow(ctx)
+            lys_bind_label(ctx, catch_label)
+        }
+        lys_emit_block(ctx, nodes, catch_block)
+        if ctx.error != "" { return 0 }
+        lys_scope_truncate(ctx, scope_mark)
+        if finally_block >= 0 {
+            lys_handler_pop(ctx, frame_slot)
+            lys_emit_finally(ctx, nodes, entry)
+            if ctx.error != "" { return 0 }
+        }
+        lys_jmp(ctx, join_label)
+    } else {
+        // Finally-only cleanup landing: run finally,
+        // then rethrow to the next handler.
+        lys_emit_finally(ctx, nodes, entry)
+        if ctx.error != "" { return 0 }
+        lys_vortex_rethrow(ctx)
+    }
+    // Try body, then fallthrough: pop, finally, join.
+    lys_bind_label(ctx, try_label)
+    lys_emit_block(ctx, nodes, node.a)
+    if ctx.error != "" { return 0 }
+    lys_handler_pop(ctx, frame_slot)
+    if finally_block >= 0 {
+        lys_emit_finally(ctx, nodes, entry)
+        if ctx.error != "" { return 0 }
+    }
+    lys_jmp(ctx, join_label)
+    lys_bind_label(ctx, join_label)
+    ctx.vor_finally.pop()
+    ctx.vor_scope.pop()
+    ctx.vor_loop.pop()
+    ctx.vor_frame.pop()
+    return 0
+}
+
+// ---- handler-stack runtime helpers ---------------------
+// Hand-emitted, only when a vortex clause is reached.
+// Frame layout (byte offsets): 0 previous frame, 8 rbx,
+// 16 rbp, 24 r12, 32 r13, 40 r14, 48 r15, 56 rsp (the
+// caller's, past the return address), 64 resume address.
+
+// __xp_lysogen_vortex_push(frame): frame->prev = top,
+// top = frame.
+pulse lys_emit_vortex_push_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_vortex_push)
+    lys_load_section(ctx, LYS_RAX, ".data", ctx.vor_top_off)
+    lys_store_mem8(ctx, LYS_RAX, LYS_RDI, 0)
+    lys_store_section(ctx, LYS_RDI, ".data", ctx.vor_top_off)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_vortex_push)
+    return 0
+}
+
+// __xp_lysogen_vortex_pop(frame): top = frame->prev.
+pulse lys_emit_vortex_pop_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_vortex_pop)
+    lys_load_mem8(ctx, LYS_RAX, LYS_RDI, 0)
+    lys_store_section(ctx, LYS_RAX, ".data", ctx.vor_top_off)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_vortex_pop)
+    return 0
+}
+
+// __xp_lysogen_vortex_setjmp(frame) -> 0 now, 1 when a
+// throw resumes here: save the callee-saved registers,
+// the caller's stack pointer and the return address.
+pulse lys_emit_vortex_setjmp_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_vortex_setjmp)
+    lys_store_mem8(ctx, LYS_RBX, LYS_RDI, 8)
+    lys_store_mem8(ctx, LYS_RBP, LYS_RDI, 16)
+    lys_store_mem8(ctx, 12, LYS_RDI, 24)
+    lys_store_mem8(ctx, 13, LYS_RDI, 32)
+    lys_store_mem8(ctx, 14, LYS_RDI, 40)
+    lys_store_mem8(ctx, 15, LYS_RDI, 48)
+    // lea rax, [rsp+8]; mov [rdi+56], rax
+    lys_rex(ctx, LYS_RAX, 0)
+    lys_e(ctx, 141)
+    lys_rsp_operand(ctx, LYS_RAX, 8)
+    lys_store_mem8(ctx, LYS_RAX, LYS_RDI, 56)
+    // mov rax, [rsp]; mov [rdi+64], rax
+    lys_rex(ctx, LYS_RAX, 0)
+    lys_e(ctx, 139)
+    lys_rsp_operand(ctx, LYS_RAX, 0)
+    lys_store_mem8(ctx, LYS_RAX, LYS_RDI, 64)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_vortex_setjmp)
+    return 0
+}
+
+// __xp_lysogen_vortex_throw(msg): pop the innermost
+// frame, record the message, restore its registers and
+// stack and resume at its landing with rax = 1. No
+// frame is an uncaught exception: report it and abort,
+// as stage 0's std::terminate does.
+pulse lys_emit_vortex_throw_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_vortex_throw)
+    lys_load_section(ctx, LYS_RAX, ".data", ctx.vor_top_off)
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    atom uncaught_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, uncaught_label)
+    lys_store_section(ctx, LYS_RDI, ".data", ctx.vor_msg_off)
+    lys_load_mem8(ctx, LYS_RCX, LYS_RAX, 0)
+    lys_store_section(ctx, LYS_RCX, ".data", ctx.vor_top_off)
+    lys_load_mem8(ctx, LYS_RBX, LYS_RAX, 8)
+    lys_load_mem8(ctx, LYS_RBP, LYS_RAX, 16)
+    lys_load_mem8(ctx, 12, LYS_RAX, 24)
+    lys_load_mem8(ctx, 13, LYS_RAX, 32)
+    lys_load_mem8(ctx, 14, LYS_RAX, 40)
+    lys_load_mem8(ctx, 15, LYS_RAX, 48)
+    lys_load_mem8(ctx, LYS_RDX, LYS_RAX, 64)
+    lys_load_mem8(ctx, LYS_RSP, LYS_RAX, 56)
+    lys_mov_imm32(ctx, LYS_RAX, 1)
+    // jmp rdx
+    lys_e(ctx, 255)
+    lys_modrm(ctx, 3, 4, LYS_RDX)
+    lys_bind_label(ctx, uncaught_label)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_sub_rsp(ctx, 8)
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_load_got(ctx, LYS_RDI, "stdout")
+    lys_call_extern(ctx, "fflush")
+    lys_load_got(ctx, LYS_RDI, "stderr")
+    lys_lea_section(ctx, LYS_RSI, ".rodata", lys_pool_text(ctx, "uncaught exception: %s\n"))
+    lys_mov_rr(ctx, LYS_RDX, LYS_RBX)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_call_extern(ctx, "fprintf")
+    lys_call_extern(ctx, "abort")
+    lys_add_rsp(ctx, 8)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_vortex_throw)
+    return 0
+}
+
+pulse lys_emit_vortex_helpers(ctx: mut_ref LysCtx) -> int {
+    lys_emit_vortex_push_helper(ctx)
+    lys_emit_vortex_pop_helper(ctx)
+    lys_emit_vortex_setjmp_helper(ctx)
+    lys_emit_vortex_throw_helper(ctx)
+    return 0
+}
