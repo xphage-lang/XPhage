@@ -368,7 +368,7 @@ install(TARGETS xphage      DESTINATION bin)
 install(TARGETS xprt        DESTINATION xprt)
 install(DIRECTORY library/  DESTINATION library)
 install(DIRECTORY include/  DESTINATION include)
-install(FILES xprt/xprt.h   DESTINATION xprt)
+install(FILES xprt/xprt.h xprt/xprt_numeric.h DESTINATION xprt)
 install(FILES LICENSE README.md VERSION DESTINATION .)
 
 # ── Tests ────────────────────────────────────────────────────
