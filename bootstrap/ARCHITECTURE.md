@@ -16,7 +16,7 @@ source
   -> xpcompiler_hir_typeck   typed HIR      (xpcompiler_middle::ty,
                                              xpcompiler_infer,
                                              xpcompiler_trait_selection)
-  -> xpcompiler_borrowck     ownership (XP3001-XP3008)
+  -> xpcompiler_borrowck     ownership + capsule/zone/task/FFI/loans (XP3001-XP3021)
   -> xpcompiler_lint         warnings
   -> xpcompiler_mir_build    MIR CFG (xpcompiler_mir)
   -> xpcompiler_mir_dataflow reachability + liveness
@@ -47,7 +47,7 @@ source
 | `xpcompiler_trait_selection` | `rustc_trait_selection` | obligations, method selection |
 | `xpcompiler_hir_typeck` | `rustc_hir_typeck` | inference-driving checker |
 | `xpcompiler_lint` | `rustc_lint` | unused-binding lint |
-| `xpcompiler_borrowck` | `rustc_borrowck` | ownership, XP3001-XP3008 |
+| `xpcompiler_borrowck` | `rustc_borrowck` | ownership, XP3001-XP3021 |
 | `xpcompiler_mir` | `rustc_middle::mir` | blocks, terminators, locals |
 | `xpcompiler_mir_build` | `rustc_mir_build` | structured flow -> CFG |
 | `xpcompiler_mir_dataflow` | `rustc_mir_dataflow` | reachability, liveness |
