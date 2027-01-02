@@ -685,6 +685,10 @@ pulse llvm_pulse_value(ctx: mut_ref LlvmCtx, name: str, expected: str) -> LlvmVa
         llvm_fail(ctx, f"pulse {name} as a value (closure)")
         return llvm_val("int", "0")
     }
+    if ctx.sig_extern.get(sig) == 1 {
+        llvm_fail(ctx, f"extern pulse {name} as a value (closure)")
+        return llvm_val("int", "0")
+    }
     shadow ty: str = ""
     if llvm_is_closure_type(expected) {
         ty = llvm_closure_canon(ctx, expected, "")
