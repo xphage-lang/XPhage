@@ -1026,6 +1026,7 @@ pulse lys_emit_closure_fn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, index: int)
     lys_scope_truncate(ctx, 0)
     ctx.loop_break.clear()
     ctx.loop_cont.clear()
+    lys_vortex_reset(ctx)
     if ctx.clo_wrap.get(index) != "" {
         // Wrapper: spill the declared parameters, then
         // re-marshal them into the pulse call (the
@@ -1176,7 +1177,7 @@ pulse lys_emit_closure_fn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, index: int)
         if ret_ty != "void" {
             lys_cont_panic(ctx, "reached the end of a closure without returning a value")
         }
-    } else { if node.b >= 0 && (nodes.get(node.b).kind == ND_EXPR_STMT || nodes.get(node.b).kind == ND_RETURN || nodes.get(node.b).kind == ND_IF || nodes.get(node.b).kind == ND_WHILE || nodes.get(node.b).kind == ND_FOR || nodes.get(node.b).kind == ND_PROBE || nodes.get(node.b).kind == ND_ASSIGN) {
+    } else { if node.b >= 0 && (nodes.get(node.b).kind == ND_EXPR_STMT || nodes.get(node.b).kind == ND_RETURN || nodes.get(node.b).kind == ND_IF || nodes.get(node.b).kind == ND_WHILE || nodes.get(node.b).kind == ND_FOR || nodes.get(node.b).kind == ND_PROBE || nodes.get(node.b).kind == ND_ASSIGN || nodes.get(node.b).kind == ND_VORTEX) {
         lys_emit_stmt(ctx, nodes, node.b)
         if ctx.error != "" { return 0 }
         if ret_ty != "void" {
