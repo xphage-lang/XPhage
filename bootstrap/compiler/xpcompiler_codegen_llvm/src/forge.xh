@@ -1,0 +1,653 @@
+// xpcompiler_codegen_llvm/forge -- forge (struct-like)
+// values and the shared aggregate machinery enum.xh builds
+// on: the declaration registry, lazy validation, layout,
+// default construction, deep copy, structural equality /
+// ordering, spawn literals, field access and assignment
+// places.
+//
+// Representation: a forge/enum value is a ptr to a heap
+// allocation of its named struct type (%xp.<Name>), leaked
+// like this backend's heap strings (no owner tracking in
+// this subset; the allocation is real, the free is simply
+// never emitted yet). Every value store -- local/global
+// binding, whole assignment, spawn field, enum payload,
+// probe binding -- deep-copies the aggregate, and a value
+// parameter is copied in the callee prologue, so copy
+// semantics match stage 0 exactly: mutating a copy never
+// touches the original, nested aggregates included. A
+// ref/mut_ref parameter instead aliases the caller's
+// aggregate ptr, so field mutation (a desugared nexus
+// method's mut_ref self included) is visible to the
+// caller, and a whole-value assignment to it copies into
+// the caller's aggregate. Returning an aggregate hands
+// back the ptr; the caller's store copies it, as every
+// store does.
+//
+// Field defaults evaluate at each construction, in
+// declaration order, before spawn's named fields overwrite
+// in source order -- stage 0's member-initialiser shape.
+// A by-value cycle (forge Node { next: Node }, an enum
+// wrapping itself) has no finite layout and fails loudly
+// with the cycle named, as the XIL backend does; recursion
+// through Vec/Map/Set or a closure type names that
+// unsupported field/payload type instead.
+
+forge LlvmPlace {
+    slot: str = ""
+    ty: str = ""
+    is_ref: int = 0
+}
+
+// Collect the concrete module's forge/enum declarations.
+// Generic templates (generics != "") are not concrete
+// types: monomorphisation has already specialised every
+// reachable instantiation under its own name (Box__int),
+// and a template name reaching codegen is a loud type
+// error at the use site, never a layout.
+pulse llvm_collect_decls(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, module: int) -> int {
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if (node.kind == ND_FORGE || node.kind == ND_ENUM) && node.generics == "" {
+            ctx.decl_names.push(node.text)
+            if node.kind == ND_FORGE {
+                ctx.decl_kinds.push("forge")
+            } else {
+                ctx.decl_kinds.push("enum")
+            }
+            ctx.decl_nodes.push(item)
+            ctx.decl_valid.push(0)
+        }
+        item = node.c
+    }
+    return ctx.decl_names.len()
+}
+
+pulse llvm_decl_index(ctx: ref LlvmCtx, name: str) -> int {
+    return llvm_index_of(ctx.decl_names, name)
+}
+
+pulse llvm_is_aggregate(ctx: ref LlvmCtx, ty: str) -> bool {
+    return llvm_decl_index(ctx, ty) >= 0
+}
+
+pulse llvm_is_forge(ctx: ref LlvmCtx, ty: str) -> bool {
+    atom index: int = llvm_decl_index(ctx, ty)
+    if index < 0 { return false }
+    return ctx.decl_kinds.get(index) == "forge"
+}
+
+pulse llvm_is_enum(ctx: ref LlvmCtx, ty: str) -> bool {
+    atom index: int = llvm_decl_index(ctx, ty)
+    if index < 0 { return false }
+    return ctx.decl_kinds.get(index) == "enum"
+}
+
+// 1 when a declared type text is ref/mut_ref qualified.
+pulse llvm_type_is_ref(ty: str) -> int {
+    atom bare: str = str_trim(ty)
+    if str_starts_with(bare, "ref ") { return 1 }
+    if str_starts_with(bare, "mut_ref ") { return 1 }
+    return 0
+}
+
+// Split a payload type list ("int,str", "Vec<int>,str") on
+// top-level commas only.
+pulse llvm_split_types(text: str) -> Vec<str> {
+    shadow out: Vec<str> = spawn Vec<str> {}
+    if str_trim(text) == "" { return out }
+    shadow depth: int = 0
+    shadow start: int = 0
+    shadow i: int = 0
+    while i < text.len() {
+        atom b: int = cast(text.byte_at(i), int)
+        if b == 60 || b == 40 { depth += 1 }
+        if b == 41 { depth -= 1 }
+        if b == 62 && (i == 0 || cast(text.byte_at(i - 1), int) != 45) { depth -= 1 }
+        if b == 44 && depth == 0 {
+            out.push(str_trim(text.slice(start, i)))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(str_trim(text.slice(start, text.len())))
+    return out
+}
+
+// The canonical type a declared type text names in this
+// backend: a scalar, a forge/enum declaration name, or ""
+// when unsupported (the caller fails loudly with the
+// original text). Using an aggregate validates its
+// declaration, so an unsupported field/payload type or a
+// by-value cycle fails at the first reachable use site.
+pulse llvm_canon_type_ctx(ctx: mut_ref LlvmCtx, ty: str) -> str {
+    atom scalar: str = llvm_canon_type(ty)
+    if scalar != "" { return scalar }
+    atom bare: str = llvm_bare_type(ty)
+    if llvm_is_aggregate(ctx, bare) {
+        llvm_validate_decl(ctx, bare, "")
+        if ctx.error != "" { return "" }
+        return bare
+    }
+    return ""
+}
+
+pulse llvm_ir_type_ctx(ctx: ref LlvmCtx, canon: str) -> str {
+    if llvm_is_aggregate(ctx, canon) { return "ptr" }
+    return llvm_ir_type(canon)
+}
+
+// Declared type of a forge field, canonical; "" when the
+// field is absent. An untyped field takes its default
+// expression's type, as the XIL backend reads it.
+pulse llvm_forge_field_type(ctx: mut_ref LlvmCtx, forge_name: str, field: str) -> str {
+    atom decl: int = llvm_decl_index(ctx, forge_name)
+    if decl < 0 { return "" }
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    while item >= 0 {
+        atom fnode = ctx.module_nodes.get(item)
+        if fnode.text == field {
+            if fnode.aux != "" {
+                return llvm_canon_type_ctx(ctx, fnode.aux)
+            }
+            if fnode.a >= 0 {
+                atom inferred: str = llvm_expr_type(ctx, ctx.module_nodes, fnode.a)
+                return llvm_canon_type_ctx(ctx, inferred)
+            }
+            return ""
+        }
+        item = fnode.c
+    }
+    return ""
+}
+
+pulse llvm_forge_field_index(ctx: ref LlvmCtx, forge_name: str, field: str) -> int {
+    atom decl: int = llvm_decl_index(ctx, forge_name)
+    if decl < 0 { return -1 }
+    shadow index: int = 0
+    shadow item: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    while item >= 0 {
+        if ctx.module_nodes.get(item).text == field { return index }
+        index += 1
+        item = ctx.module_nodes.get(item).c
+    }
+    return -1
+}
+
+// Validate one aggregate declaration for this backend:
+// every field/payload type supported, no enum
+// discriminants, no by-value cycle through forge fields
+// or enum payloads. `path` is the newline-joined chain of
+// declarations currently being validated.
+pulse llvm_validate_decl(ctx: mut_ref LlvmCtx, name: str, path: str) -> int {
+    if ctx.error != "" { return 0 }
+    atom decl: int = llvm_decl_index(ctx, name)
+    if decl < 0 {
+        llvm_fail(ctx, f"type {name}")
+        return 0
+    }
+    if ctx.decl_valid.get(decl) == 1 { return 0 }
+    shadow seen: Vec<str> = spawn Vec<str> {}
+    if path != "" { seen = str_split(path, "\n") }
+    shadow i: int = 0
+    while i < seen.len() {
+        if seen.get(i) == name {
+            shadow chain: str = ""
+            shadow k: int = 0
+            while k < seen.len() {
+                if chain != "" { chain = f"{chain} -> " }
+                chain = f"{chain}{seen.get(k)}"
+                k += 1
+            }
+            llvm_fail(ctx, f"by-value recursive type {chain} -> {name}")
+            return 0
+        }
+        i += 1
+    }
+    shadow next_path: str = name
+    if path != "" { next_path = f"{path}\n{name}" }
+    atom node = ctx.module_nodes.get(ctx.decl_nodes.get(decl))
+    if ctx.decl_kinds.get(decl) == "forge" {
+        shadow field: int = node.a
+        while field >= 0 {
+            atom fnode = ctx.module_nodes.get(field)
+            shadow raw: str = fnode.aux
+            if raw == "" && fnode.a >= 0 {
+                raw = llvm_expr_type(ctx, ctx.module_nodes, fnode.a)
+            }
+            if raw == "" {
+                llvm_fail(ctx, f"forge field {name}.{fnode.text} without a type")
+                return 0
+            }
+            atom canon: str = llvm_canon_type(raw)
+            if canon == "" || canon == "void" {
+                atom bare: str = llvm_bare_type(raw)
+                if llvm_is_aggregate(ctx, bare) {
+                    llvm_validate_decl(ctx, bare, next_path)
+                    if ctx.error != "" { return 0 }
+                } else {
+                    llvm_fail(ctx, f"type {raw} (field {name}.{fnode.text})")
+                    return 0
+                }
+            }
+            field = fnode.c
+        }
+    } else {
+        if node.a < 0 {
+            llvm_fail(ctx, f"enum {name} with no variants")
+            return 0
+        }
+        shadow variant: int = node.a
+        while variant >= 0 {
+            atom vnode = ctx.module_nodes.get(variant)
+            if vnode.a >= 0 {
+                llvm_fail(ctx, f"enum discriminant values ({name}.{vnode.text})")
+                return 0
+            }
+            atom payload: Vec<str> = llvm_split_types(vnode.aux)
+            shadow pi: int = 0
+            while pi < payload.len() {
+                atom raw: str = payload.get(pi)
+                atom canon: str = llvm_canon_type(raw)
+                if canon == "" || canon == "void" {
+                    atom bare: str = llvm_bare_type(raw)
+                    if llvm_is_aggregate(ctx, bare) {
+                        llvm_validate_decl(ctx, bare, next_path)
+                        if ctx.error != "" { return 0 }
+                    } else {
+                        llvm_fail(ctx, f"type {raw} (payload of {name}.{vnode.text})")
+                        return 0
+                    }
+                }
+                pi += 1
+            }
+            variant = vnode.c
+        }
+    }
+    ctx.decl_valid.set(decl, 1)
+    return 0
+}
+
+// Named struct type definitions for every validated
+// (reachable) declaration. Aggregate fields are ptr, so
+// definition order never matters; an empty forge gets a
+// dummy word so its allocation is never zero-sized; an
+// enum is { tag, payload slots } with one i64 slot per
+// payload position of its widest variant (enum.xh encodes
+// every payload value into that word).
+pulse llvm_struct_defs(ctx: mut_ref LlvmCtx) -> str {
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < ctx.decl_names.len() {
+        if ctx.decl_valid.get(i) == 1 {
+            atom name: str = ctx.decl_names.get(i)
+            atom node = ctx.module_nodes.get(ctx.decl_nodes.get(i))
+            shadow fields: str = ""
+            if ctx.decl_kinds.get(i) == "forge" {
+                shadow field: int = node.a
+                while field >= 0 {
+                    atom fnode = ctx.module_nodes.get(field)
+                    atom ty: str = llvm_forge_field_type(ctx, name, fnode.text)
+                    if fields != "" { fields = f"{fields}, " }
+                    fields = f"{fields}{llvm_ir_type_ctx(ctx, ty)}"
+                    field = fnode.c
+                }
+                if fields == "" { fields = "i64" }
+            } else {
+                fields = "i64"
+                shadow slots: int = 0
+                shadow variant: int = node.a
+                while variant >= 0 {
+                    atom payload: Vec<str> = llvm_split_types(ctx.module_nodes.get(variant).aux)
+                    if payload.len() > slots { slots = payload.len() }
+                    variant = ctx.module_nodes.get(variant).c
+                }
+                shadow k: int = 0
+                while k < slots {
+                    fields = f"{fields}, i64"
+                    k += 1
+                }
+            }
+            out = f"{out}%xp.{llvm_mangle(name)} = type " + "{ " + fields + " }\n"
+        }
+        i += 1
+    }
+    if out != "" { out = f"{out}\n" }
+    return out
+}
+
+// Allocate one aggregate value: malloc of the struct size,
+// measured through a null getelementptr so the layout the
+// IR type declares is the layout allocated.
+pulse llvm_alloc(ctx: mut_ref LlvmCtx, ty: str) -> str {
+    atom struct_name: str = f"%xp.{llvm_mangle(ty)}"
+    atom end: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{end} = getelementptr {struct_name}, ptr null, i64 1")
+    atom size: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{size} = ptrtoint ptr {end} to i64")
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = call ptr @malloc(i64 {size})")
+    return reg
+}
+
+// Address of struct member `index` of the aggregate at
+// `base` (forge field index, or enum tag 0 / payload
+// slot 1+i).
+pulse llvm_member_ptr(ctx: mut_ref LlvmCtx, ty: str, base: str, index: int) -> str {
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = getelementptr %xp.{llvm_mangle(ty)}, ptr {base}, i32 0, i32 {index}")
+    return reg
+}
+
+pulse llvm_load_slot(ctx: mut_ref LlvmCtx, slot: str, ty: str) -> LlvmVal {
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = load {llvm_ir_type_ctx(ctx, ty)}, ptr {slot}")
+    return llvm_val(ty, reg)
+}
+
+// Store a value into a slot of type `ty`, deep-copying an
+// aggregate so the slot owns its value (copy semantics).
+pulse llvm_store_slot(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, slot: str, ty: str, value: LlvmVal) -> int {
+    if ctx.error != "" { return 0 }
+    if llvm_is_aggregate(ctx, ty) {
+        if value.ty != ty {
+            llvm_fail(ctx, f"conversion from {value.ty} to {ty}")
+            return 0
+        }
+        atom copied: str = llvm_copy_value(ctx, nodes, ty, value.reg)
+        if ctx.error != "" { return 0 }
+        llvm_insn(ctx, f"store ptr {copied}, ptr {slot}")
+        return 0
+    }
+    atom coerced: LlvmVal = llvm_coerce(ctx, value, ty)
+    if ctx.error != "" { return 0 }
+    llvm_insn(ctx, f"store {llvm_ir_type(ty)} {coerced.reg}, ptr {slot}")
+    return 0
+}
+
+// Store a freshly constructed/copied aggregate ptr (or a
+// scalar) without copying again: the slot takes ownership
+// of the value as it stands.
+pulse llvm_store_slot_owned(ctx: mut_ref LlvmCtx, slot: str, ty: str, value: LlvmVal) -> int {
+    if ctx.error != "" { return 0 }
+    if llvm_is_aggregate(ctx, ty) {
+        if value.ty != ty {
+            llvm_fail(ctx, f"conversion from {value.ty} to {ty}")
+            return 0
+        }
+        llvm_insn(ctx, f"store ptr {value.reg}, ptr {slot}")
+        return 0
+    }
+    atom coerced: LlvmVal = llvm_coerce(ctx, value, ty)
+    if ctx.error != "" { return 0 }
+    llvm_insn(ctx, f"store {llvm_ir_type(ty)} {coerced.reg}, ptr {slot}")
+    return 0
+}
+
+// The default value of a canonical type: scalars as their
+// zero operand, a forge default-constructed field by
+// field (declared defaults evaluated, the rest recursive
+// defaults), an enum at its first variant with that
+// variant's payload defaults (enum.xh).
+pulse llvm_default_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str) -> LlvmVal {
+    if !llvm_is_aggregate(ctx, ty) {
+        return llvm_val(ty, llvm_default_reg(ty))
+    }
+    llvm_validate_decl(ctx, ty, "")
+    if ctx.error != "" { return llvm_val(ty, "null") }
+    atom reg: str = llvm_alloc(ctx, ty)
+    if llvm_is_enum(ctx, ty) {
+        llvm_enum_default_init(ctx, nodes, ty, reg)
+        return llvm_val(ty, reg)
+    }
+    atom decl: int = llvm_decl_index(ctx, ty)
+    shadow field: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    shadow index: int = 0
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = llvm_forge_field_type(ctx, ty, fnode.text)
+        atom slot: str = llvm_member_ptr(ctx, ty, reg, index)
+        if fnode.a >= 0 {
+            // Field defaults live in the module arena even
+            // when the construction site was parsed into an
+            // f-string interpolation arena.
+            shadow module_arena: Vec<Node> = ctx.module_nodes
+            atom value: LlvmVal = llvm_expr(ctx, module_arena, fnode.a)
+            if ctx.error != "" { return llvm_val(ty, reg) }
+            llvm_store_slot(ctx, nodes, slot, field_ty, value)
+        } else {
+            atom value: LlvmVal = llvm_default_value(ctx, nodes, field_ty)
+            if ctx.error != "" { return llvm_val(ty, reg) }
+            llvm_store_slot_owned(ctx, slot, field_ty, value)
+        }
+        if ctx.error != "" { return llvm_val(ty, reg) }
+        index += 1
+        field = fnode.c
+    }
+    return llvm_val(ty, reg)
+}
+
+// Deep-copy an aggregate value (a scalar copies as
+// itself). Enum payloads copy only the active variant's
+// slots, under a tag switch (enum.xh).
+pulse llvm_copy_value(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, reg: str) -> str {
+    if !llvm_is_aggregate(ctx, ty) { return reg }
+    llvm_validate_decl(ctx, ty, "")
+    if ctx.error != "" { return reg }
+    atom copied: str = llvm_alloc(ctx, ty)
+    llvm_assign_contents(ctx, nodes, ty, copied, reg)
+    return copied
+}
+
+// Copy the contents of the aggregate at `src` into the
+// existing aggregate at `dst`, field/payload by field,
+// deep-copying nested aggregates. This is whole-value
+// assignment through a ref/mut_ref parameter and the
+// second half of llvm_copy_value.
+pulse llvm_assign_contents(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, dst: str, src: str) -> int {
+    if ctx.error != "" { return 0 }
+    if llvm_is_enum(ctx, ty) {
+        return llvm_enum_assign_contents(ctx, nodes, ty, dst, src)
+    }
+    atom decl: int = llvm_decl_index(ctx, ty)
+    shadow field: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    shadow index: int = 0
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = llvm_forge_field_type(ctx, ty, fnode.text)
+        atom src_slot: str = llvm_member_ptr(ctx, ty, src, index)
+        atom value: LlvmVal = llvm_load_slot(ctx, src_slot, field_ty)
+        atom dst_slot: str = llvm_member_ptr(ctx, ty, dst, index)
+        llvm_store_slot(ctx, nodes, dst_slot, field_ty, value)
+        if ctx.error != "" { return 0 }
+        index += 1
+        field = fnode.c
+    }
+    return 0
+}
+
+// Structural comparison of two aggregate values: op is
+// "==" or "<" (the caller derives !=, >, <=, >= exactly
+// as stage 0's operators do: != is not ==, > is swapped
+// <, <= is not swapped <, >= is not <). Forge ordering is
+// lexicographic over fields -- the first field that is
+// not == decides by <, so a NaN field makes < false and
+// <= true, as stage 0's C++ operator shape does. Enum
+// comparison is tag first, then the active payload
+// (enum.xh).
+pulse llvm_agg_compare(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, ty: str, lhs: str, rhs: str) -> LlvmVal {
+    if llvm_is_enum(ctx, ty) {
+        return llvm_enum_compare(ctx, nodes, op, ty, lhs, rhs)
+    }
+    atom slot: str = f"%v{ctx.slot}"
+    ctx.slot += 1
+    ctx.entry = f"{ctx.entry}  {slot} = alloca i1\n"
+    if op == "==" {
+        llvm_insn(ctx, f"store i1 true, ptr {slot}")
+    } else {
+        llvm_insn(ctx, f"store i1 false, ptr {slot}")
+    }
+    atom merge_label: str = llvm_new_label(ctx)
+    atom decl: int = llvm_decl_index(ctx, ty)
+    shadow field: int = ctx.module_nodes.get(ctx.decl_nodes.get(decl)).a
+    shadow index: int = 0
+    while field >= 0 {
+        atom fnode = ctx.module_nodes.get(field)
+        atom field_ty: str = llvm_forge_field_type(ctx, ty, fnode.text)
+        atom lhs_slot: str = llvm_member_ptr(ctx, ty, lhs, index)
+        atom lhs_value: LlvmVal = llvm_load_slot(ctx, lhs_slot, field_ty)
+        atom rhs_slot: str = llvm_member_ptr(ctx, ty, rhs, index)
+        atom rhs_value: LlvmVal = llvm_load_slot(ctx, rhs_slot, field_ty)
+        atom eq: LlvmVal = llvm_compare_values(ctx, nodes, "==", lhs_value, rhs_value)
+        if ctx.error != "" { return llvm_val("bool", "false") }
+        atom next_label: str = llvm_new_label(ctx)
+        atom decide_label: str = llvm_new_label(ctx)
+        llvm_branch(ctx, f"br i1 {eq.reg}, label %{next_label}, label %{decide_label}")
+        llvm_emit_label(ctx, decide_label)
+        if op == "==" {
+            llvm_insn(ctx, f"store i1 false, ptr {slot}")
+        } else {
+            atom lt: LlvmVal = llvm_compare_values(ctx, nodes, "<", lhs_value, rhs_value)
+            if ctx.error != "" { return llvm_val("bool", "false") }
+            llvm_insn(ctx, f"store i1 {lt.reg}, ptr {slot}")
+        }
+        llvm_branch(ctx, f"br label %{merge_label}")
+        llvm_emit_label(ctx, next_label)
+        index += 1
+        field = fnode.c
+    }
+    llvm_branch(ctx, f"br label %{merge_label}")
+    llvm_emit_label(ctx, merge_label)
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = load i1, ptr {slot}")
+    return llvm_val("bool", reg)
+}
+
+// Compare two already-emitted values of one type with
+// "==" or "<": scalars through the binary emitter (str by
+// strcmp, float unordered-aware), aggregates structural.
+pulse llvm_compare_values(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lhs: LlvmVal, rhs: LlvmVal) -> LlvmVal {
+    if llvm_is_aggregate(ctx, lhs.ty) {
+        if lhs.ty != rhs.ty {
+            llvm_fail(ctx, f"operator {op} on {lhs.ty} and {rhs.ty}")
+            return llvm_val("bool", "false")
+        }
+        return llvm_agg_compare(ctx, nodes, op, lhs.ty, lhs.reg, rhs.reg)
+    }
+    return llvm_binary_values(ctx, nodes, op, lhs, rhs)
+}
+
+// spawn Forge { field: value, ... }: default-construct,
+// then overwrite the named fields in source order. Vec /
+// Map / Set spawn, tuple/list spawn and a generic type
+// monomorphisation did not specialise fail loudly by name.
+pulse llvm_spawn(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal {
+    atom node = nodes.get(idx)
+    if node.text == "()" {
+        llvm_fail(ctx, "tuple spawn")
+        return llvm_val("int", "0")
+    }
+    if node.text == "[]" {
+        llvm_fail(ctx, "list literal spawn")
+        return llvm_val("int", "0")
+    }
+    if !llvm_is_forge(ctx, node.text) {
+        llvm_fail(ctx, f"spawn {node.text}")
+        return llvm_val("int", "0")
+    }
+    atom value: LlvmVal = llvm_default_value(ctx, nodes, node.text)
+    if ctx.error != "" { return value }
+    shadow field: int = node.a
+    while field >= 0 {
+        atom fnode = nodes.get(field)
+        if fnode.text == "" {
+            llvm_fail(ctx, f"positional spawn field in {node.text}")
+            return value
+        }
+        atom index: int = llvm_forge_field_index(ctx, node.text, fnode.text)
+        if index < 0 {
+            llvm_fail(ctx, f"spawn field {node.text}.{fnode.text}")
+            return value
+        }
+        atom field_ty: str = llvm_forge_field_type(ctx, node.text, fnode.text)
+        atom field_value: LlvmVal = llvm_expr(ctx, nodes, fnode.a)
+        if ctx.error != "" { return value }
+        atom slot: str = llvm_member_ptr(ctx, node.text, value.reg, index)
+        llvm_store_slot(ctx, nodes, slot, field_ty, field_value)
+        if ctx.error != "" { return value }
+        field = fnode.c
+    }
+    return value
+}
+
+// Field access on a forge value (a unit enum variant
+// construction is enum.xh's, checked first by the
+// caller): evaluate the base, load the field.
+pulse llvm_field_access(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal {
+    atom node = nodes.get(idx)
+    atom base_ty: str = llvm_expr_type(ctx, nodes, node.a)
+    if !llvm_is_forge(ctx, base_ty) {
+        llvm_fail(ctx, f"field access {node.text} on {base_ty}")
+        return llvm_val("int", "0")
+    }
+    atom index: int = llvm_forge_field_index(ctx, base_ty, node.text)
+    if index < 0 {
+        llvm_fail(ctx, f"field {base_ty}.{node.text}")
+        return llvm_val("int", "0")
+    }
+    atom base: LlvmVal = llvm_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return base }
+    atom field_ty: str = llvm_forge_field_type(ctx, base_ty, node.text)
+    atom slot: str = llvm_member_ptr(ctx, base_ty, base.reg, index)
+    return llvm_load_slot(ctx, slot, field_ty)
+}
+
+// The place an assignment targets: a binding slot (with
+// its ref flag) or a forge field slot reached through
+// the evaluated base aggregate. Anything else fails
+// loudly by name.
+pulse llvm_place(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmPlace {
+    shadow place: LlvmPlace = spawn LlvmPlace {}
+    if idx < 0 {
+        llvm_fail(ctx, "assignment target")
+        return place
+    }
+    atom node = nodes.get(idx)
+    if node.kind == ND_IDENT {
+        atom slot: str = llvm_place_slot(ctx, node.text)
+        if slot == "" {
+            llvm_fail(ctx, f"assignment to unknown name {llvm_display_name(node.text)}")
+            return place
+        }
+        place.slot = slot
+        place.ty = llvm_place_type(ctx, node.text)
+        atom scoped: int = llvm_scope_index(ctx, node.text)
+        if scoped >= 0 && scoped < ctx.scope_refs.len() {
+            place.is_ref = ctx.scope_refs.get(scoped)
+        }
+        return place
+    }
+    if node.kind == ND_FIELD {
+        atom base_ty: str = llvm_expr_type(ctx, nodes, node.a)
+        if !llvm_is_forge(ctx, base_ty) {
+            llvm_fail(ctx, f"assignment to field {node.text} on {base_ty}")
+            return place
+        }
+        atom index: int = llvm_forge_field_index(ctx, base_ty, node.text)
+        if index < 0 {
+            llvm_fail(ctx, f"field {base_ty}.{node.text}")
+            return place
+        }
+        atom base: LlvmVal = llvm_expr(ctx, nodes, node.a)
+        if ctx.error != "" { return place }
+        place.slot = llvm_member_ptr(ctx, base_ty, base.reg, index)
+        place.ty = llvm_forge_field_type(ctx, base_ty, node.text)
+        return place
+    }
+    if node.kind == ND_INDEX {
+        llvm_fail(ctx, "assignment to indexing")
+        return place
+    }
+    llvm_fail(ctx, f"assignment to {ast_kind_name(node.kind)}")
+    return place
+}
