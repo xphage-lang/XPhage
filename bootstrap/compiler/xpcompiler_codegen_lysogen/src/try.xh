@@ -1,0 +1,167 @@
+// xpcompiler_codegen_lysogen/try -- the `?` propagate
+// operator for the Lysogen backend, mirroring the LLVM
+// backend's try.xh and the XIL backend's semantics (the
+// reference).
+//
+// Stage 0 decides which enums `?` accepts purely by
+// variant structure: a Result-like enum has Ok(T) and
+// Err(E), one field each; an Option-like enum has
+// Some(T) and a fieldless None. The name never matters.
+// `expr?` unwraps the success payload, or returns the
+// failure from the enclosing pulse or closure at once,
+// rebuilt in that return enum so the error payload
+// crosses unchanged; Result and Option never convert
+// into each other and there is no implicit error
+// conversion (XP2040-XP2045 in the front end).
+//
+// Emission is a conditional branch in the current
+// function: the operand evaluates exactly once and is
+// parked in a frame slot, the failure block constructs
+// the return enum and jumps to the return label, the
+// success block continues with the payload. That is
+// sound mid-expression because this emitter never wraps
+// a subexpression in a nested function, and
+// short-circuit evaluation is preserved. A closure is
+// its own function with its own return label, so `?`
+// inside one returns from the closure first. Inside an
+// f-string interpolation `?` is rejected loudly, as
+// stage 0 rejects it there (XP2045).
+
+// 1 = Result-like, 2 = Option-like, 0 = neither.
+pulse lys_try_kind(ctx: ref LysCtx, name: str) -> int {
+    atom bare: str = lys_bare_type(name)
+    if !lys_is_enum(ctx, bare) { return 0 }
+    shadow ok: int = -1
+    shadow err: int = -1
+    shadow some: int = -1
+    shadow none: int = -1
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(lys_decl_index(ctx, bare))).a
+    while item >= 0 {
+        atom vnode = ctx.module_nodes.get(item)
+        atom payload: Vec<str> = lys_split_types(vnode.aux)
+        if vnode.text == "Ok" && payload.len() == 1 { ok = item }
+        if vnode.text == "Err" && payload.len() == 1 { err = item }
+        if vnode.text == "Some" && payload.len() == 1 { some = item }
+        if vnode.text == "None" && payload.len() == 0 { none = item }
+        item = vnode.c
+    }
+    if ok >= 0 && err >= 0 { return 1 }
+    if some >= 0 && none >= 0 { return 2 }
+    return 0
+}
+
+// Success payload type of a try-shaped enum ("" if
+// neither), canonical.
+pulse lys_try_ok_type(ctx: ref LysCtx, name: str) -> str {
+    atom kind: int = lys_try_kind(ctx, name)
+    if kind == 0 { return "" }
+    shadow variant: str = "Ok"
+    if kind == 2 { variant = "Some" }
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(lys_decl_index(ctx, lys_bare_type(name)))).a
+    while item >= 0 {
+        atom vnode = ctx.module_nodes.get(item)
+        if vnode.text == variant {
+            atom payload: Vec<str> = lys_split_types(vnode.aux)
+            if payload.len() == 1 { return lys_normalize_type(payload.get(0)) }
+            return ""
+        }
+        item = vnode.c
+    }
+    return ""
+}
+
+// Failure payload type of a Result-like enum (""
+// otherwise), canonical.
+pulse lys_try_err_type(ctx: ref LysCtx, name: str) -> str {
+    if lys_try_kind(ctx, name) != 1 { return "" }
+    shadow item: int = ctx.module_nodes.get(ctx.decl_node.get(lys_decl_index(ctx, lys_bare_type(name)))).a
+    while item >= 0 {
+        atom vnode = ctx.module_nodes.get(item)
+        if vnode.text == "Err" {
+            atom payload: Vec<str> = lys_split_types(vnode.aux)
+            if payload.len() == 1 { return lys_normalize_type(payload.get(0)) }
+            return ""
+        }
+        item = vnode.c
+    }
+    return ""
+}
+
+// Emit `operand?`; returns the success payload type.
+pulse lys_try_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    if ctx.in_fstring > 0 {
+        lys_fail(ctx, "try operator (?) in f-string interpolation")
+        return ""
+    }
+    atom operand_ty: str = lys_expr_type(ctx, nodes, node.a)
+    atom ret_ty: str = ctx.ret_ty
+    atom op_kind: int = lys_try_kind(ctx, operand_ty)
+    atom ret_kind: int = lys_try_kind(ctx, ret_ty)
+    if op_kind == 0 {
+        lys_fail(ctx, f"try operator (?) on {operand_ty}")
+        return ""
+    }
+    if ret_kind == 0 {
+        lys_fail(ctx, f"try operator (?) in a pulse returning {ret_ty}")
+        return ""
+    }
+    if op_kind != ret_kind {
+        lys_fail(ctx, f"try operator (?) on {operand_ty} in a pulse returning {ret_ty}")
+        return ""
+    }
+    if op_kind == 1 && lys_try_err_type(ctx, operand_ty) != lys_try_err_type(ctx, ret_ty) {
+        lys_fail(ctx, f"try operator (?) error type {lys_try_err_type(ctx, operand_ty)} does not match {lys_try_err_type(ctx, ret_ty)}")
+        return ""
+    }
+    lys_validate_decl(ctx, lys_bare_type(operand_ty), "")
+    lys_validate_decl(ctx, lys_bare_type(ret_ty), "")
+    if ctx.error != "" { return "" }
+    atom ok_ty: str = lys_try_ok_type(ctx, operand_ty)
+    shadow fail: str = "Err"
+    if op_kind == 2 { fail = "None" }
+    atom emitted_ty: str = lys_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return "" }
+    lys_convert(ctx, emitted_ty, operand_ty)
+    if ctx.error != "" { return "" }
+    atom operand_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(operand_slot))
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(operand_slot))
+    lys_load_mem(ctx, LYS_RAX, LYS_RAX, 0)
+    lys_cmp_rax_imm32(ctx, lys_variant_index(ctx, lys_bare_type(operand_ty), fail))
+    atom fail_label: int = lys_new_label(ctx)
+    atom ok_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 4, fail_label)
+    lys_jmp(ctx, ok_label)
+    lys_bind_label(ctx, fail_label)
+    // Rebuild the failure in the return enum, the error
+    // payload copied across unchanged (the payload store
+    // deep-copies a heap payload, so the operand value
+    // the caller still holds is never aliased).
+    lys_alloc(ctx, lys_enum_slots(ctx, lys_bare_type(ret_ty)) + 1)
+    lys_push_rax(ctx)
+    lys_load_rsp(ctx, LYS_RCX, 0)
+    lys_mov_imm32(ctx, LYS_RAX, lys_variant_index(ctx, lys_bare_type(ret_ty), fail))
+    lys_store_mem(ctx, LYS_RAX, LYS_RCX, 0)
+    shadow i: int = 0
+    while i < lys_enum_slots(ctx, lys_bare_type(ret_ty)) {
+        lys_load_rsp(ctx, LYS_RCX, 0)
+        lys_e(ctx, 49)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_store_mem(ctx, LYS_RAX, LYS_RCX, (i + 1) * 8)
+        i += 1
+    }
+    if op_kind == 1 {
+        atom err_ty: str = lys_try_err_type(ctx, operand_ty)
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(operand_slot))
+        lys_load_payload(ctx, err_ty, 0)
+        lys_store_payload_stack(ctx, nodes, err_ty, 0)
+        if ctx.error != "" { return "" }
+    }
+    lys_pop_into(ctx, LYS_RAX)
+    lys_jmp(ctx, ctx.ret_label)
+    lys_bind_label(ctx, ok_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(operand_slot))
+    lys_load_payload(ctx, ok_ty, 0)
+    return ok_ty
+}
