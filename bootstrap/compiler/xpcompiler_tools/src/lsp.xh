@@ -1,59 +1,259 @@
 // xpcompiler_tools/lsp -- language server over stdio
 // JSON-RPC 2.0 with Content-Length framing, ported from
-// stage 0's tools: initialize handshake, diagnostics from
-// the real front end on open/change, hover/completion
-// over the document's own declarations, shutdown/exit.
+// stage 0's tools (compiler/xphage_driver/src/tools.cpp):
+// initialize handshake with stage 0's exact capabilities,
+// diagnostics from the real front end on open/change
+// (incremental sync, change: 2), completion (keywords,
+// stdlib modules after ~link, the document's own
+// declarations), hover (declaration signature), definition,
+// document/workspace symbols and formatting. Hover,
+// definition and workspace symbols search, in order: the
+// current document, other open documents, tri-modular
+// siblings on disk, and the stdlib modules the document
+// ~links -- stage 0's workspace order. Unknown requests
+// get stage 0's -32601 error; exit returns 0 after
+// shutdown, 1 without, as stage 0.
+//
+// The JSON reader is a small arena parser (the AST's own
+// index-addressed shape), so whitespace, key order and
+// nested params from any client parse the same.
 
-pulse lsp_json_str(body: str, key: str) -> str {
-    atom needle: str = f"\"{key}\":\""
-    shadow i: int = 0
-    while i + needle.len() <= body.len() {
-        if body.slice(i, i + needle.len()) == needle {
-            shadow start: int = i + needle.len()
-            shadow j: int = start
-            shadow out: str = ""
-            while j < body.len() && cast(body.byte_at(j), int) != 34 {
-                if cast(body.byte_at(j), int) == 92 && j + 1 < body.len() {
-                    atom esc: int = cast(body.byte_at(j + 1), int)
-                    if esc == 110 { out = f"{out}\n" } else { if esc == 116 {
-                        out = f"{out}\t"
-                    } else { if esc == 114 {
-                        out = f"{out}\r"
-                    } else {
-                        out = f"{out}{body.slice(j + 1, j + 2)}"
-                    } } }
-                    j += 2
-                } else {
-                    out = f"{out}{body.slice(j, j + 1)}"
-                    j += 1
-                }
-            }
-            return out
+// ---- JSON ---------------------------------------------------
+
+forge LspJson {
+    kind: str = "null"
+    text: str = ""
+    num: int = 0
+    keys: Vec<str>
+    children: Vec<int>
+}
+
+pulse lsp_json_skip_ws(body: str, pos: mut_ref Vec<int>) -> int {
+    while pos.get(0) < body.len() {
+        atom c: int = cast(body.byte_at(pos.get(0)), int)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            pos.set(0, pos.get(0) + 1)
+        } else {
+            return pos.get(0)
         }
+    }
+    return pos.get(0)
+}
+
+pulse lsp_json_string(body: str, pos: mut_ref Vec<int>) -> str {
+    shadow out: str = ""
+    if pos.get(0) < body.len() && cast(body.byte_at(pos.get(0)), int) == 34 {
+        pos.set(0, pos.get(0) + 1)
+    }
+    while pos.get(0) < body.len() && cast(body.byte_at(pos.get(0)), int) != 34 {
+        atom c: int = cast(body.byte_at(pos.get(0)), int)
+        if c == 92 && pos.get(0) + 1 < body.len() {
+            atom esc: int = cast(body.byte_at(pos.get(0) + 1), int)
+            if esc == 110 { out = f"{out}\n" } else { if esc == 116 {
+                out = f"{out}\t"
+            } else { if esc == 114 {
+                out = f"{out}\r"
+            } else { if esc == 98 {
+                out = f"{out}\x08"
+            } else { if esc == 102 {
+                out = f"{out}\x0c"
+            } else { if esc == 117 && pos.get(0) + 5 < body.len() {
+                shadow cp: int = 0
+                shadow hi: int = 0
+                while hi < 4 {
+                    atom h: int = cast(body.byte_at(pos.get(0) + 2 + hi), int)
+                    cp = cp * 16
+                    if h >= 48 && h <= 57 { cp += h - 48 }
+                    if h >= 97 && h <= 102 { cp += h - 87 }
+                    if h >= 65 && h <= 70 { cp += h - 55 }
+                    hi += 1
+                }
+                pos.set(0, pos.get(0) + 4)
+                // A surrogate pair combines into one scalar.
+                if cp >= 55296 && cp <= 56319 && pos.get(0) + 7 < body.len() && cast(body.byte_at(pos.get(0) + 2), int) == 92 && cast(body.byte_at(pos.get(0) + 3), int) == 117 {
+                    shadow lo: int = 0
+                    shadow li: int = 0
+                    while li < 4 {
+                        atom h2: int = cast(body.byte_at(pos.get(0) + 4 + li), int)
+                        lo = lo * 16
+                        if h2 >= 48 && h2 <= 57 { lo += h2 - 48 }
+                        if h2 >= 97 && h2 <= 102 { lo += h2 - 87 }
+                        if h2 >= 65 && h2 <= 70 { lo += h2 - 55 }
+                        li += 1
+                    }
+                    if lo >= 56320 && lo <= 57343 {
+                        cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                        pos.set(0, pos.get(0) + 6)
+                    }
+                }
+                out = f"{out}{lsp_utf8(cp)}"
+            } else {
+                out = f"{out}{body.slice(pos.get(0) + 1, pos.get(0) + 2)}"
+            } } } } } }
+            pos.set(0, pos.get(0) + 2)
+        } else {
+            out = f"{out}{body.slice(pos.get(0), pos.get(0) + 1)}"
+            pos.set(0, pos.get(0) + 1)
+        }
+    }
+    if pos.get(0) < body.len() { pos.set(0, pos.get(0) + 1) }
+    return out
+}
+
+pulse lsp_utf8(cp: int) -> str {
+    if cp < 128 { return str_from_byte(cp) }
+    if cp < 2048 {
+        return str_from_byte(192 + cp / 64) + str_from_byte(128 + cp % 64)
+    }
+    if cp < 65536 {
+        return str_from_byte(224 + cp / 4096) + str_from_byte(128 + (cp / 64) % 64) + str_from_byte(128 + cp % 64)
+    }
+    return str_from_byte(240 + cp / 262144) + str_from_byte(128 + (cp / 4096) % 64) + str_from_byte(128 + (cp / 64) % 64) + str_from_byte(128 + cp % 64)
+}
+
+pulse lsp_json_parse(body: str, pos: mut_ref Vec<int>, vals: mut_ref Vec<LspJson>) -> int {
+    lsp_json_skip_ws(body, pos)
+    shadow node: LspJson = spawn LspJson {}
+    if pos.get(0) >= body.len() {
+        vals.push(node)
+        return vals.len() - 1
+    }
+    atom c: int = cast(body.byte_at(pos.get(0)), int)
+    if c == 123 {
+        node.kind = "obj"
+        pos.set(0, pos.get(0) + 1)
+        lsp_json_skip_ws(body, pos)
+        if pos.get(0) < body.len() && cast(body.byte_at(pos.get(0)), int) == 125 {
+            pos.set(0, pos.get(0) + 1)
+            vals.push(node)
+            return vals.len() - 1
+        }
+        shadow done: bool = false
+        while !done && pos.get(0) < body.len() {
+            lsp_json_skip_ws(body, pos)
+            atom key: str = lsp_json_string(body, pos)
+            lsp_json_skip_ws(body, pos)
+            if pos.get(0) < body.len() && cast(body.byte_at(pos.get(0)), int) == 58 {
+                pos.set(0, pos.get(0) + 1)
+            }
+            atom child: int = lsp_json_parse(body, pos, vals)
+            node.keys.push(key)
+            node.children.push(child)
+            lsp_json_skip_ws(body, pos)
+            if pos.get(0) < body.len() && cast(body.byte_at(pos.get(0)), int) == 44 {
+                pos.set(0, pos.get(0) + 1)
+            } else {
+                if pos.get(0) < body.len() && cast(body.byte_at(pos.get(0)), int) == 125 {
+                    pos.set(0, pos.get(0) + 1)
+                }
+                done = true
+            }
+        }
+        vals.push(node)
+        return vals.len() - 1
+    }
+    if c == 91 {
+        node.kind = "arr"
+        pos.set(0, pos.get(0) + 1)
+        lsp_json_skip_ws(body, pos)
+        if pos.get(0) < body.len() && cast(body.byte_at(pos.get(0)), int) == 93 {
+            pos.set(0, pos.get(0) + 1)
+            vals.push(node)
+            return vals.len() - 1
+        }
+        shadow done: bool = false
+        while !done && pos.get(0) < body.len() {
+            atom child: int = lsp_json_parse(body, pos, vals)
+            node.children.push(child)
+            lsp_json_skip_ws(body, pos)
+            if pos.get(0) < body.len() && cast(body.byte_at(pos.get(0)), int) == 44 {
+                pos.set(0, pos.get(0) + 1)
+            } else {
+                if pos.get(0) < body.len() && cast(body.byte_at(pos.get(0)), int) == 93 {
+                    pos.set(0, pos.get(0) + 1)
+                }
+                done = true
+            }
+        }
+        vals.push(node)
+        return vals.len() - 1
+    }
+    if c == 34 {
+        node.kind = "str"
+        node.text = lsp_json_string(body, pos)
+        vals.push(node)
+        return vals.len() - 1
+    }
+    if str_starts_with(body.slice(pos.get(0), body.len()), "true") {
+        node.kind = "bool"
+        node.text = "true"
+        pos.set(0, pos.get(0) + 4)
+        vals.push(node)
+        return vals.len() - 1
+    }
+    if str_starts_with(body.slice(pos.get(0), body.len()), "false") {
+        node.kind = "bool"
+        node.text = "false"
+        pos.set(0, pos.get(0) + 5)
+        vals.push(node)
+        return vals.len() - 1
+    }
+    if str_starts_with(body.slice(pos.get(0), body.len()), "null") {
+        pos.set(0, pos.get(0) + 4)
+        vals.push(node)
+        return vals.len() - 1
+    }
+    shadow start: int = pos.get(0)
+    while pos.get(0) < body.len() {
+        atom d: int = cast(body.byte_at(pos.get(0)), int)
+        if (d >= 48 && d <= 57) || d == 45 || d == 43 || d == 46 || d == 101 || d == 69 {
+            pos.set(0, pos.get(0) + 1)
+        } else {
+            node.kind = "num"
+            node.text = body.slice(start, pos.get(0))
+            node.num = str_to_int(node.text)
+            vals.push(node)
+            return vals.len() - 1
+        }
+    }
+    node.kind = "num"
+    node.text = body.slice(start, pos.get(0))
+    node.num = str_to_int(node.text)
+    vals.push(node)
+    return vals.len() - 1
+}
+
+pulse lsp_json_get(vals: ref Vec<LspJson>, idx: int, key: str) -> int {
+    if idx < 0 || idx >= vals.len() { return -1 }
+    atom node = vals.get(idx)
+    if node.kind != "obj" { return -1 }
+    shadow i: int = 0
+    while i < node.keys.len() {
+        if node.keys.get(i) == key { return node.children.get(i) }
         i += 1
     }
+    return -1
+}
+
+pulse lsp_json_str(vals: ref Vec<LspJson>, idx: int, key: str) -> str {
+    atom child: int = lsp_json_get(vals, idx, key)
+    if child < 0 { return "" }
+    if vals.get(child).kind == "str" { return vals.get(child).text }
     return ""
 }
 
-pulse lsp_json_id(body: str) -> str {
-    atom needle: str = "\"id\":"
-    shadow i: int = 0
-    while i + needle.len() <= body.len() {
-        if body.slice(i, i + needle.len()) == needle {
-            shadow start: int = i + needle.len()
-            while start < body.len() && cast(body.byte_at(start), int) == 32 {
-                start += 1
-            }
-            shadow j: int = start
-            while j < body.len() {
-                atom c: int = cast(body.byte_at(j), int)
-                if c == 44 || c == 125 { return body.slice(start, j) }
-                j += 1
-            }
-            return body.slice(start, j)
-        }
-        i += 1
-    }
+pulse lsp_json_int(vals: ref Vec<LspJson>, idx: int, key: str) -> int {
+    atom child: int = lsp_json_get(vals, idx, key)
+    if child < 0 { return 0 }
+    return vals.get(child).num
+}
+
+pulse lsp_json_id(vals: ref Vec<LspJson>, root: int) -> str {
+    atom id: int = lsp_json_get(vals, root, "id")
+    if id < 0 { return "null" }
+    atom node = vals.get(id)
+    if node.kind == "str" { return f"\"{diag_json_escape(node.text)}\"" }
+    if node.kind == "num" { return node.text }
     return "null"
 }
 
@@ -62,61 +262,622 @@ pulse lsp_send(body: str) -> int {
     return body.len()
 }
 
-pulse lsp_diagnostics(uri: str, text: str) -> str {
+// ---- declarations -------------------------------------------
+
+forge LspDecl {
+    uri: str = ""
+    name: str = ""
+    kind: str = ""
+    signature: str = ""
+    line: int = 0
+    col: int = 0
+}
+
+pulse lsp_signature(nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    if node.kind == ND_PULSE {
+        shadow sig: str = f"pulse {node.text}("
+        shadow param: int = node.a
+        shadow first: bool = true
+        while param >= 0 {
+            atom pnode = nodes.get(param)
+            if !first { sig = f"{sig}, " }
+            first = false
+            sig = f"{sig}{pnode.text}"
+            if pnode.aux != "" { sig = f"{sig}: {pnode.aux}" }
+            param = pnode.c
+        }
+        sig = f"{sig})"
+        if node.aux != "" { sig = f"{sig} -> {node.aux}" }
+        return sig
+    }
+    if node.kind == ND_FORGE { return f"forge {node.text}" }
+    if node.kind == ND_ENUM { return f"enum {node.text}" }
+    if node.kind == ND_NEXUS { return f"nexus {node.text}" }
+    if node.kind == ND_REALM { return f"realm {node.text}" }
+    shadow sig: str = node.text
+    if node.aux != "" { sig = f"{sig}: {node.aux}" }
+    return sig
+}
+
+pulse lsp_decl_kind(node: Node) -> str {
+    if node.kind == ND_PULSE { return "pulse" }
+    if node.kind == ND_FORGE { return "forge" }
+    if node.kind == ND_ENUM { return "enum" }
+    if node.kind == ND_NEXUS { return "nexus" }
+    if node.kind == ND_REALM { return "realm" }
+    if node.kind == ND_ATOM { return "atom" }
+    if node.kind == ND_SHADOW && node.value == 1 { return "flux" }
+    if node.kind == ND_SHADOW { return "shadow" }
+    return ""
+}
+
+pulse lsp_collect_decls(source: str, uri: str, decls: mut_ref Vec<LspDecl>) -> int {
     shadow toks: Vec<Token> = spawn Vec<Token> {}
     shadow nodes: Vec<Node> = spawn Vec<Node> {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
-    lex(text, toks, diags)
-    parse_module(toks, nodes, diags)
-    shadow out: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
-    out = f"{out}{diag_json_escape(uri)}\",\"diagnostics\":["
-    shadow i: int = 0
-    while i < diags.len() {
-        atom d = diags.get(i)
-        atom lc = span_line_col(text, d.lo)
-        atom lc_end = span_line_col(text, d.hi)
-        if i > 0 { out = f"{out}," }
-        out = out + "{\"range\":{\"start\":{\"line\":" + f"{lc.line - 1}" + ",\"character\":" + f"{lc.col - 1}" + "},\"end\":{\"line\":" + f"{lc_end.line - 1}" + ",\"character\":" + f"{lc_end.col - 1}" + "}},\"severity\":1,\"code\":\"" + d.code + "\",\"source\":\"xphage\",\"message\":\"" + diag_json_escape(d.message) + "\"}"
-        i += 1
+    lex(source, toks, diags)
+    atom module: int = parse_module(toks, nodes, diags)
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        atom kind: str = lsp_decl_kind(node)
+        if kind != "" && node.text != "" {
+            atom lc = span_line_col(source, node.lo)
+            decls.push(spawn LspDecl { uri: uri name: node.text kind: kind signature: lsp_signature(nodes, item) line: lc.line - 1 col: lc.col - 1 })
+        }
+        if node.kind == ND_REALM {
+            lsp_collect_realm_decls(nodes, source, uri, node.a, decls)
+        }
+        item = node.c
     }
-    out = f"{out}]}}" + "}"
+    return decls.len()
+}
+
+pulse lsp_collect_realm_decls(nodes: ref Vec<Node>, source: str, uri: str, idx: int, decls: mut_ref Vec<LspDecl>) -> int {
+    shadow item: int = idx
+    while item >= 0 {
+        atom node = nodes.get(item)
+        atom kind: str = lsp_decl_kind(node)
+        if kind != "" && node.text != "" {
+            atom lc = span_line_col(source, node.lo)
+            decls.push(spawn LspDecl { uri: uri name: node.text kind: kind signature: lsp_signature(nodes, item) line: lc.line - 1 col: lc.col - 1 })
+        }
+        if node.kind == ND_REALM {
+            lsp_collect_realm_decls(nodes, source, uri, node.a, decls)
+        }
+        item = node.c
+    }
+    return decls.len()
+}
+
+pulse lsp_uri_to_path(uri: str) -> str {
+    shadow path: str = uri
+    if str_starts_with(path, "file://") { path = path.slice(7, path.len()) }
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < path.len() {
+        if cast(path.byte_at(i), int) == 37 && i + 2 < path.len() {
+            shadow value: int = 0
+            shadow hi: int = 0
+            while hi < 2 {
+                atom h: int = cast(path.byte_at(i + 1 + hi), int)
+                value = value * 16
+                if h >= 48 && h <= 57 { value += h - 48 }
+                if h >= 97 && h <= 102 { value += h - 87 }
+                if h >= 65 && h <= 70 { value += h - 55 }
+                hi += 1
+            }
+            out = f"{out}{str_from_byte(value)}"
+            i += 3
+        } else {
+            out = f"{out}{path.slice(i, i + 1)}"
+            i += 1
+        }
+    }
     return out
 }
 
+pulse lsp_path_to_uri(path: str) -> str {
+    return f"file://{str_replace(path, \" \", \"%20\")}"
+}
+
+pulse lsp_read_file(path: str) -> str {
+    shadow text: str = ""
+    probe io_read(path) {
+        diverge Result.Ok(t) -> { text = t }
+        diverge Result.Err(e) -> { text = "" }
+    }
+    return text
+}
+
+pulse lsp_library_root(doc_path: str) -> str {
+    shadow home: str = ""
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(v) -> { home = v }
+        diverge Option.None -> { home = "" }
+    }
+    if home != "" && io_is_dir(f"{home}/library") { return f"{home}/library" }
+    if io_is_dir("library") { return "library" }
+    shadow dir: str = doc_path
+    shadow i: int = 0
+    while i < 6 {
+        atom slash: int = str_find_last(dir, "/")
+        if slash <= 0 { return "" }
+        dir = dir.slice(0, slash)
+        if io_is_dir(f"{dir}/library") { return f"{dir}/library" }
+        i += 1
+    }
+    return ""
+}
+
+// Workspace declarations in stage 0's search order.
+pulse lsp_workspace_decls(uris: ref Vec<str>, texts: ref Vec<str>, cur_uri: str, decls: mut_ref Vec<LspDecl>) -> int {
+    shadow cur: int = -1
+    shadow i: int = 0
+    while i < uris.len() {
+        if uris.get(i) == cur_uri { cur = i }
+        i += 1
+    }
+    if cur >= 0 { lsp_collect_decls(texts.get(cur), cur_uri, decls) }
+    i = 0
+    while i < uris.len() {
+        if i != cur { lsp_collect_decls(texts.get(i), uris.get(i), decls) }
+        i += 1
+    }
+    if cur < 0 { return decls.len() }
+    atom cur_path: str = lsp_uri_to_path(cur_uri)
+    // Tri-modular siblings on disk.
+    shadow stem: str = cur_path
+    atom dot: int = str_find_last(cur_path, ".")
+    if dot > 0 { stem = cur_path.slice(0, dot) }
+    shadow exts: Vec<str> = spawn Vec<str> {}
+    exts.push(".xh") exts.push(".xui") exts.push(".xp0") exts.push(".xp")
+    shadow ei: int = 0
+    while ei < exts.len() {
+        atom sib: str = f"{stem}{exts.get(ei)}"
+        if sib != cur_path && io_is_file(sib) {
+            atom sib_uri: str = lsp_path_to_uri(sib)
+            if !vec_contains(uris, sib_uri) {
+                lsp_collect_decls(lsp_read_file(sib), sib_uri, decls)
+            }
+        }
+        ei += 1
+    }
+    // ~link stdlib modules.
+    atom root: str = lsp_library_root(cur_path)
+    if root != "" {
+        atom lines: Vec<str> = str_split_lines(texts.get(cur))
+        shadow li: int = 0
+        while li < lines.len() {
+            atom line: str = str_trim(lines.get(li))
+            if str_starts_with(line, "~link") {
+                atom open: int = str_find(line, "\"")
+                atom close: int = str_find_last(line, "\"")
+                if open >= 0 && close > open {
+                    atom mod: str = line.slice(open + 1, close)
+                    atom file: str = f"{root}/{mod}/{mod}.xh"
+                    if io_is_file(file) {
+                        lsp_collect_decls(lsp_read_file(file), lsp_path_to_uri(file), decls)
+                    }
+                }
+            }
+            li += 1
+        }
+    }
+    return decls.len()
+}
+
+pulse lsp_word_at(text: str, line0: int, col0: int) -> str {
+    atom lines: Vec<str> = str_split_lines(text)
+    if line0 < 0 || line0 >= lines.len() { return "" }
+    atom line: str = lines.get(line0)
+    shadow col: int = col0
+    if col > line.len() { col = line.len() }
+    if col < 0 { col = 0 }
+    shadow start: int = col
+    while start > 0 && fmt_is_word_byte(cast(line.byte_at(start - 1), int)) {
+        start -= 1
+    }
+    shadow end: int = col
+    while end < line.len() && fmt_is_word_byte(cast(line.byte_at(end), int)) {
+        end += 1
+    }
+    if start == end { return "" }
+    return line.slice(start, end)
+}
+
+pulse lsp_range_json(line0: int, col0: int, len: int) -> str {
+    shadow line: int = line0
+    shadow col: int = col0
+    if line < 0 { line = 0 }
+    if col < 0 { col = 0 }
+    return "{\"start\":{\"line\":" + f"{line}" + ",\"character\":" + f"{col}" + "},\"end\":{\"line\":" + f"{line}" + ",\"character\":" + f"{col + len}" + "}}"
+}
+
+pulse lsp_symbol_kind(kind: str) -> int {
+    if kind == "pulse" { return 12 }
+    if kind == "forge" { return 23 }
+    if kind == "enum" { return 10 }
+    if kind == "nexus" { return 11 }
+    if kind == "const" || kind == "atom" { return 14 }
+    return 13
+}
+
+// Diagnostics from the real front end, with the document's
+// ~link closure merged as the driver merges it. Lint
+// (XP4xxx) findings stay out, as stage 0's analyzer
+// diagnostics do.
+pulse lsp_diagnostics(uri: str, text: str) -> str {
+    shadow lib_sources: Vec<str> = spawn Vec<str> {}
+    shadow loaded: Vec<str> = spawn Vec<str> {}
+    lsp_load_links(text, lsp_uri_to_path(uri), lib_sources, loaded)
+    shadow no_names: Vec<str> = spawn Vec<str> {}
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow body: MirBody = spawn MirBody {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    run_compiler_with_link_sources(text, no_names, lib_sources, toks, nodes, hir, body, diags)
+    shadow out: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
+    out = f"{out}{diag_json_escape(uri)}\",\"diagnostics\":["
+    shadow first: bool = true
+    shadow i: int = 0
+    while i < diags.len() {
+        atom d = diags.get(i)
+        if !str_starts_with(d.code, "XP4") {
+            atom lc = span_line_col(text, d.lo)
+            shadow line: int = lc.line - 1
+            shadow col: int = lc.col - 1
+            if line < 0 { line = 0 }
+            if col < 0 { col = 0 }
+            shadow len: int = d.hi - d.lo
+            if len < 1 { len = 1 }
+            if !first { out = f"{out}," }
+            first = false
+            shadow severity: int = 1
+            if d.severity == "warning" { severity = 2 }
+            out = out + "{\"range\":{\"start\":{\"line\":" + f"{line}" + ",\"character\":" + f"{col}" + "},\"end\":{\"line\":" + f"{line}" + ",\"character\":" + f"{col + len}" + "}},\"severity\":" + f"{severity}" + ",\"code\":\"" + diag_json_escape(d.code) + "\",\"source\":\"xphage\",\"message\":\"" + diag_json_escape(d.message) + "\"}"
+        }
+        i += 1
+    }
+    out = out + "]}" + "}"
+    return out
+}
+
+pulse lsp_load_links(text: str, doc_path: str, lib_sources: mut_ref Vec<str>, loaded: mut_ref Vec<str>) -> int {
+    atom root: str = lsp_library_root(doc_path)
+    if root == "" { return 0 }
+    atom lines: Vec<str> = str_split_lines(text)
+    shadow li: int = 0
+    while li < lines.len() {
+        atom line: str = str_trim(lines.get(li))
+        if str_starts_with(line, "~link") {
+            atom open: int = str_find(line, "\"")
+            atom close: int = str_find_last(line, "\"")
+            if open >= 0 && close > open {
+                atom mod: str = line.slice(open + 1, close)
+                if link_is_stdlib(mod) && !vec_contains(loaded, mod) {
+                    loaded.push(mod)
+                    atom file: str = f"{root}/{mod}/{mod}.xh"
+                    if io_is_file(file) {
+                        atom mod_text: str = lsp_read_file(file)
+                        lsp_load_links(mod_text, doc_path, lib_sources, loaded)
+                        lib_sources.push(mod_text)
+                    }
+                }
+            }
+        }
+        li += 1
+    }
+    return lib_sources.len()
+}
+
+// Apply one incremental change (range + text); a rangeless
+// change replaces the whole document. Columns are treated
+// byte-wise, stage 0's documented approximation.
+pulse lsp_apply_change(text: str, vals: ref Vec<LspJson>, change: int) -> str {
+    atom insert: str = lsp_json_str(vals, change, "text")
+    atom range: int = lsp_json_get(vals, change, "range")
+    if range < 0 { return insert }
+    atom start: int = lsp_json_get(vals, range, "start")
+    atom end: int = lsp_json_get(vals, range, "end")
+    if start < 0 || end < 0 { return insert }
+    atom a: int = lsp_offset_of(text, lsp_json_int(vals, start, "line"), lsp_json_int(vals, start, "character"))
+    atom b: int = lsp_offset_of(text, lsp_json_int(vals, end, "line"), lsp_json_int(vals, end, "character"))
+    shadow lo: int = a
+    shadow hi: int = b
+    if hi < lo {
+        lo = b
+        hi = a
+    }
+    return text.slice(0, lo) + insert + text.slice(hi, text.len())
+}
+
+pulse lsp_offset_of(text: str, line0: int, col0: int) -> int {
+    shadow off: int = 0
+    shadow line: int = 0
+    while line < line0 && off < text.len() {
+        if cast(text.byte_at(off), int) == 10 { line += 1 }
+        off += 1
+    }
+    shadow line_end: int = off
+    while line_end < text.len() && cast(text.byte_at(line_end), int) != 10 {
+        line_end += 1
+    }
+    shadow target: int = off
+    if col0 > 0 { target = off + col0 }
+    if target > line_end { target = line_end }
+    return target
+}
+
+pulse lsp_doc_index(uris: ref Vec<str>, uri: str) -> int {
+    shadow i: int = 0
+    while i < uris.len() {
+        if uris.get(i) == uri { return i }
+        i += 1
+    }
+    return -1
+}
+
 pulse driver_lsp() -> int {
+    shadow uris: Vec<str> = spawn Vec<str> {}
+    shadow texts: Vec<str> = spawn Vec<str> {}
+    shadow shutdown: bool = false
     shadow running: bool = true
     while running {
-        atom header: str = input("")
-        if header == "" {
-            running = false
-        } else {
-            shadow length: int = 0
-            if str_starts_with(header, "Content-Length:") {
-                length = str_to_int(fmt_trim(header.slice(15, header.len())))
-            }
-            atom blank: str = input("")
-            shadow body: str = ""
-            while body.len() < length {
-                atom chunk: str = input("")
-                if chunk == "" { body = f"{body}\n" } else { body = f"{body}{chunk}" }
-                if body.len() < length { body = f"{body}\n" }
-            }
-            atom method: str = lsp_json_str(body, "method")
-            atom id: str = lsp_json_id(body)
+        shadow length: int = -1
+        shadow any_header: bool = false
+        shadow reading_headers: bool = true
+        while reading_headers {
+            shadow eof_flag: Vec<int> = spawn Vec<int> {}
+            atom header: str = lsp_read_header_line(eof_flag)
+            if eof_flag.len() > 0 && !any_header {
+                reading_headers = false
+                running = false
+            } else { if header == "" {
+                reading_headers = false
+            } else {
+                any_header = true
+                if str_starts_with(header, "Content-Length:") {
+                    length = str_to_int(fmt_trim(header.slice(15, header.len())))
+                }
+            } }
+        }
+        if running && length >= 0 {
+            atom body: str = lsp_read_exact(length)
+            shadow vals: Vec<LspJson> = spawn Vec<LspJson> {}
+            shadow pos: Vec<int> = spawn Vec<int> {}
+            pos.push(0)
+            atom root: int = lsp_json_parse(body, pos, vals)
+            atom method: str = lsp_json_str(vals, root, "method")
+            atom id: str = lsp_json_id(vals, root)
+            atom params: int = lsp_json_get(vals, root, "params")
+            shadow is_request: bool = lsp_json_get(vals, root, "id") >= 0
             if method == "initialize" {
-                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"completionProvider\":{},\"definitionProvider\":true},\"serverInfo\":{\"name\":\"xphage-lsp\",\"version\":\"0.3.4\"}}}" )
+                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":2},\"completionProvider\":{\"triggerCharacters\":[\".\",\"~\"]},\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"xphage-lsp\",\"version\":\"0.3.4\"}}}")
             } else { if method == "shutdown" {
+                shutdown = true
                 lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}")
             } else { if method == "exit" {
-                running = false
-            } else { if method == "textDocument/didOpen" || method == "textDocument/didChange" {
-                atom uri: str = lsp_json_str(body, "uri")
-                atom text: str = lsp_json_str(body, "text")
-                lsp_send(lsp_diagnostics(uri, text))
-            } else { if id != "null" {
-                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}")
-            } } } } }
+                if shutdown { return 0 }
+                return 1
+            } else { if method == "textDocument/didOpen" && params >= 0 {
+                atom td: int = lsp_json_get(vals, params, "textDocument")
+                if td >= 0 {
+                    atom uri: str = lsp_json_str(vals, td, "uri")
+                    atom text: str = lsp_json_str(vals, td, "text")
+                    atom at: int = lsp_doc_index(uris, uri)
+                    if at < 0 {
+                        uris.push(uri)
+                        texts.push(text)
+                    } else {
+                        texts.set(at, text)
+                    }
+                    lsp_send(lsp_diagnostics(uri, text))
+                }
+            } else { if method == "textDocument/didChange" && params >= 0 {
+                atom td: int = lsp_json_get(vals, params, "textDocument")
+                atom changes: int = lsp_json_get(vals, params, "contentChanges")
+                if td >= 0 && changes >= 0 && vals.get(changes).children.len() > 0 {
+                    atom uri: str = lsp_json_str(vals, td, "uri")
+                    shadow at: int = lsp_doc_index(uris, uri)
+                    shadow text: str = ""
+                    if at >= 0 { text = texts.get(at) }
+                    shadow ci: int = 0
+                    while ci < vals.get(changes).children.len() {
+                        text = lsp_apply_change(text, vals, vals.get(changes).children.get(ci))
+                        ci += 1
+                    }
+                    if at < 0 {
+                        uris.push(uri)
+                        texts.push(text)
+                    } else {
+                        texts.set(at, text)
+                    }
+                    lsp_send(lsp_diagnostics(uri, text))
+                }
+            } else { if method == "textDocument/didClose" && params >= 0 {
+                atom td: int = lsp_json_get(vals, params, "textDocument")
+                if td >= 0 {
+                    atom uri: str = lsp_json_str(vals, td, "uri")
+                    atom at: int = lsp_doc_index(uris, uri)
+                    if at >= 0 {
+                        uris.remove_at(at)
+                        texts.remove_at(at)
+                    }
+                    lsp_send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" + diag_json_escape(uri) + "\",\"diagnostics\":[]}}")
+                }
+            } else { if method == "textDocument/completion" && params >= 0 {
+                lsp_handle_completion(vals, params, uris, texts, id)
+            } else { if (method == "textDocument/hover" || method == "textDocument/definition") && params >= 0 {
+                lsp_handle_hover_definition(vals, params, uris, texts, id, method)
+            } else { if method == "textDocument/documentSymbol" && params >= 0 {
+                atom td: int = lsp_json_get(vals, params, "textDocument")
+                shadow uri: str = ""
+                if td >= 0 { uri = lsp_json_str(vals, td, "uri") }
+                atom at: int = lsp_doc_index(uris, uri)
+                shadow text: str = ""
+                if at >= 0 { text = texts.get(at) }
+                shadow decls: Vec<LspDecl> = spawn Vec<LspDecl> {}
+                lsp_collect_decls(text, uri, decls)
+                shadow items: str = "["
+                shadow di: int = 0
+                while di < decls.len() {
+                    atom d = decls.get(di)
+                    if di > 0 { items = f"{items}," }
+                    atom range: str = lsp_range_json(d.line, d.col, d.name.len())
+                    items = items + "{\"name\":\"" + diag_json_escape(d.name) + "\",\"detail\":\"" + diag_json_escape(d.signature) + "\",\"kind\":" + f"{lsp_symbol_kind(d.kind)}" + ",\"range\":" + range + ",\"selectionRange\":" + range + "}"
+                    di += 1
+                }
+                items = f"{items}]"
+                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + items + "}")
+            } else { if method == "workspace/symbol" && params >= 0 {
+                atom query: str = lsp_json_str(vals, params, "query")
+                shadow cur_uri: str = ""
+                if uris.len() > 0 { cur_uri = uris.get(0) }
+                shadow decls: Vec<LspDecl> = spawn Vec<LspDecl> {}
+                lsp_workspace_decls(uris, texts, cur_uri, decls)
+                shadow items: str = "["
+                shadow first: bool = true
+                shadow di: int = 0
+                while di < decls.len() {
+                    atom d = decls.get(di)
+                    if query == "" || str_contains(d.name, query) {
+                        if !first { items = f"{items}," }
+                        first = false
+                        items = items + "{\"name\":\"" + diag_json_escape(d.name) + "\",\"kind\":" + f"{lsp_symbol_kind(d.kind)}" + ",\"location\":{\"uri\":\"" + diag_json_escape(d.uri) + "\",\"range\":" + lsp_range_json(d.line, d.col, d.name.len()) + "}}"
+                    }
+                    di += 1
+                }
+                items = f"{items}]"
+                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + items + "}")
+            } else { if method == "textDocument/formatting" && params >= 0 {
+                atom td: int = lsp_json_get(vals, params, "textDocument")
+                shadow uri: str = ""
+                if td >= 0 { uri = lsp_json_str(vals, td, "uri") }
+                atom at: int = lsp_doc_index(uris, uri)
+                shadow text: str = ""
+                if at >= 0 { text = texts.get(at) }
+                atom formatted: str = fmt_format_source(text)
+                shadow last: int = 0
+                shadow last_col: int = 0
+                shadow ti: int = 0
+                while ti < text.len() {
+                    if cast(text.byte_at(ti), int) == 10 {
+                        last += 1
+                        last_col = 0
+                    } else {
+                        last_col += 1
+                    }
+                    ti += 1
+                }
+                shadow edit: str = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":" + f"{last}" + ",\"character\":" + f"{last_col}" + "}},\"newText\":\"" + diag_json_escape(formatted) + "\"}]"
+                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + edit + "}")
+            } else { if is_request {
+                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"error\":{\"code\":-32601,\"message\":\"method not found: " + diag_json_escape(method) + "\"}}")
+            } } } } } } } } } } } }
         }
+    }
+    return 0
+}
+
+pulse lsp_handle_completion(vals: ref Vec<LspJson>, params: int, uris: ref Vec<str>, texts: ref Vec<str>, id: str) -> int {
+    atom td: int = lsp_json_get(vals, params, "textDocument")
+    atom position: int = lsp_json_get(vals, params, "position")
+    shadow uri: str = ""
+    if td >= 0 { uri = lsp_json_str(vals, td, "uri") }
+    atom at: int = lsp_doc_index(uris, uri)
+    shadow text: str = ""
+    if at >= 0 { text = texts.get(at) }
+    shadow line0: int = 0
+    shadow col0: int = 0
+    if position >= 0 {
+        line0 = lsp_json_int(vals, position, "line")
+        col0 = lsp_json_int(vals, position, "character")
+    }
+    atom lines: Vec<str> = str_split_lines(text)
+    shadow prefix_line: str = ""
+    if line0 >= 0 && line0 < lines.len() {
+        shadow upto: int = col0
+        if upto > lines.get(line0).len() { upto = lines.get(line0).len() }
+        if upto < 0 { upto = 0 }
+        prefix_line = lines.get(line0).slice(0, upto)
+    }
+    atom link_ctx: bool = str_contains(prefix_line, "~link")
+    shadow items: str = "["
+    shadow first: bool = true
+    if link_ctx {
+        shadow modules: Vec<str> = spawn Vec<str> {}
+        modules.push("core") modules.push("io") modules.push("math") modules.push("string") modules.push("collections") modules.push("algo") modules.push("net") modules.push("os") modules.push("crypt") modules.push("json") modules.push("task") modules.push("gfx") modules.push("csv") modules.push("regex") modules.push("datetime") modules.push("world") modules.push("ffi") modules.push("process") modules.push("clock") modules.push("filelock") modules.push("signal") modules.push("mmap") modules.push("agent") modules.push("bytes") modules.push("toml") modules.push("semver") modules.push("diagnostics") modules.push("glob") modules.push("proptest")
+        shadow mi: int = 0
+        while mi < modules.len() {
+            if !first { items = f"{items}," }
+            first = false
+            items = items + "{\"label\":\"" + modules.get(mi) + "\",\"kind\":9,\"detail\":\"stdlib module\"}"
+            mi += 1
+        }
+    } else {
+        shadow keywords: Vec<str> = spawn Vec<str> {}
+        keywords.push("pulse") keywords.push("async") keywords.push("shadow") keywords.push("atom") keywords.push("const") keywords.push("global") keywords.push("flux") keywords.push("forge") keywords.push("enum") keywords.push("nexus") keywords.push("impl") keywords.push("realm") keywords.push("beam") keywords.push("return") keywords.push("if") keywords.push("elif") keywords.push("else") keywords.push("while") keywords.push("for") keywords.push("in") keywords.push("probe") keywords.push("diverge") keywords.push("spawn") keywords.push("break") keywords.push("continue") keywords.push("true") keywords.push("false") keywords.push("ref") keywords.push("mut_ref") keywords.push("own") keywords.push("extern") keywords.push("unsafe") keywords.push("yield") keywords.push("await") keywords.push("cast") keywords.push("~link")
+        shadow ki: int = 0
+        while ki < keywords.len() {
+            if !first { items = f"{items}," }
+            first = false
+            items = items + "{\"label\":\"" + diag_json_escape(keywords.get(ki)) + "\",\"kind\":14,\"detail\":\"keyword\"}"
+            ki += 1
+        }
+        shadow decls: Vec<LspDecl> = spawn Vec<LspDecl> {}
+        lsp_collect_decls(text, uri, decls)
+        shadow di: int = 0
+        while di < decls.len() {
+            atom d = decls.get(di)
+            shadow kind: int = 6
+            if d.kind == "pulse" { kind = 3 }
+            if d.kind == "forge" || d.kind == "enum" { kind = 7 }
+            if !first { items = f"{items}," }
+            first = false
+            items = items + "{\"label\":\"" + diag_json_escape(d.name) + "\",\"kind\":" + f"{kind}" + ",\"detail\":\"" + diag_json_escape(d.signature) + "\"}"
+            di += 1
+        }
+    }
+    items = f"{items}]"
+    lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":" + items + "}")
+    return 0
+}
+
+pulse lsp_handle_hover_definition(vals: ref Vec<LspJson>, params: int, uris: ref Vec<str>, texts: ref Vec<str>, id: str, method: str) -> int {
+    atom td: int = lsp_json_get(vals, params, "textDocument")
+    atom position: int = lsp_json_get(vals, params, "position")
+    shadow uri: str = ""
+    if td >= 0 { uri = lsp_json_str(vals, td, "uri") }
+    atom at: int = lsp_doc_index(uris, uri)
+    shadow text: str = ""
+    if at >= 0 { text = texts.get(at) }
+    shadow line0: int = 0
+    shadow col0: int = 0
+    if position >= 0 {
+        line0 = lsp_json_int(vals, position, "line")
+        col0 = lsp_json_int(vals, position, "character")
+    }
+    atom word: str = lsp_word_at(text, line0, col0)
+    shadow decls: Vec<LspDecl> = spawn Vec<LspDecl> {}
+    lsp_workspace_decls(uris, texts, uri, decls)
+    shadow found: int = -1
+    shadow di: int = 0
+    while di < decls.len() && found < 0 {
+        if decls.get(di).name == word { found = di }
+        di += 1
+    }
+    if found < 0 {
+        lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}")
+        return 0
+    }
+    atom d = decls.get(found)
+    if method == "textDocument/hover" {
+        lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```xphage\\n" + diag_json_escape(d.signature) + "\\n```\"}}}")
+    } else {
+        lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"uri\":\"" + diag_json_escape(d.uri) + "\",\"range\":" + lsp_range_json(d.line, d.col, d.name.len()) + "}}")
     }
     return 0
 }
