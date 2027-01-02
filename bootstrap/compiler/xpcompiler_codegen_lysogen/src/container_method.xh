@@ -13,7 +13,7 @@
 // Evaluate one argument and convert it to `to_ty`;
 // result in rax/xmm0.
 pulse lys_cont_arg(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, to_ty: str) -> int {
-    atom value_ty: str = lys_expr(ctx, nodes, idx)
+    atom value_ty: str = lys_expr_exp(ctx, nodes, idx, to_ty)
     if ctx.error != "" { return 0 }
     lys_convert(ctx, value_ty, to_ty)
     return 0
