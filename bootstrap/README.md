@@ -79,6 +79,9 @@ xphage build bootstrap/compiler/xpcompiler_span/span.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/capsule.xh \
        bootstrap/compiler/xpcompiler_borrowck/src/zone.xh \
        bootstrap/compiler/xpcompiler_lint/src/unused.xh \
+       bootstrap/compiler/xpcompiler_tools/src/fmt.xh \
+       bootstrap/compiler/xpcompiler_tools/src/doc.xh \
+       bootstrap/compiler/xpcompiler_tools/src/split.xh \
        bootstrap/compiler/xpcompiler_mir/src/mir.xh \
        bootstrap/compiler/xpcompiler_mir/src/operand.xh \
        bootstrap/compiler/xpcompiler_mir_build/src/build.xh \
