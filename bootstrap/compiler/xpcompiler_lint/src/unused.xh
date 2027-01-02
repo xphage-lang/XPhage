@@ -31,6 +31,14 @@ pulse lint_check_bindings(nodes: ref Vec<Node>, idx: int, uses: ref Set<str>, di
     if idx < 0 || idx >= nodes.len() { return 0 }
     atom node = nodes.get(idx)
     if node.kind == ND_ATOM || node.kind == ND_SHADOW {
+        // Compiler temporaries (tuple destructure) are not
+        // the author's binding to warn about.
+        if str_starts_with(node.text, "__xp") {
+            lint_check_bindings(nodes, node.a, uses, diags)
+            lint_check_bindings(nodes, node.b, uses, diags)
+            lint_check_bindings(nodes, node.c, uses, diags)
+            return 1
+        }
         atom found: bool = uses.has(node.text)
         if !found {
             diag_emit(diags, "XP4001", f"unused binding `{node.text}`", node.lo, node.hi)
