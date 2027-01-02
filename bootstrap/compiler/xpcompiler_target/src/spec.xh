@@ -31,3 +31,61 @@ pulse target_lookup(name: str) -> TargetSpec {
 pulse target_is_known(name: str) -> bool {
     return target_lookup(name).pointer_bits > 0
 }
+
+// The driver accepts stage 0's `--target=<triple>` spelling
+// for every backend. What a triple means depends on the
+// backend, exactly as stage 0:
+//   - lysogen: x86_64 and AArch64 native backends only; any
+//     other triple is stage 0's named error. xpcompiler's
+//     Lysogen emitter is x86_64-only today, so an AArch64
+//     triple fails loudly by name here (never a silently
+//     wrong-architecture object).
+//   - llvm: the triple is handed to clang (`--target=`), and
+//     stamped into emitted IR. The IR this backend emits is
+//     a 64-bit-pointer model, so 32-bit triples (wasm32,
+//     i386) fail loudly by name; wasm linking needs the
+//     wasi-sdk + wasm xprt archive, as stage 0.
+//   - xil/transpiler and plain checks: stage 0 records the
+//     triple and otherwise ignores it (the C++ compiler
+//     decides the real target); xpcompiler does the same.
+
+// The architecture component of a triple: the text before
+// the first '-', with stage 0's arm64 alias folded to
+// aarch64. "" for an empty triple.
+pulse target_arch(triple: str) -> str {
+    if triple == "" { return "" }
+    shadow arch: str = triple
+    atom dash: int = str_find(triple, "-")
+    if dash > 0 { arch = triple.slice(0, dash) }
+    if arch == "arm64" { arch = "aarch64" }
+    return arch
+}
+
+pulse target_is_wasm(triple: str) -> bool {
+    return str_contains(triple, "wasm")
+}
+
+// Stage 0's Lysogen platform parse (parse_link_platform):
+// the platform a triple names, "" when it names none of
+// linux-gnu/linux-musl/android/freebsd/netbsd/openbsd.
+pulse target_platform(triple: str) -> str {
+    if str_contains(triple, "freebsd") { return "freebsd" }
+    if str_contains(triple, "netbsd") { return "netbsd" }
+    if str_contains(triple, "openbsd") { return "openbsd" }
+    if str_contains(triple, "android") { return "android" }
+    if str_contains(triple, "musl") { return "linux-musl" }
+    if str_contains(triple, "linux") || str_contains(triple, "glibc") || str_contains(triple, "gnu") {
+        return "linux-gnu"
+    }
+    return ""
+}
+
+// Pointer width the emitted LLVM IR assumes for a triple:
+// 32 for the 32-bit architectures, 64 otherwise.
+pulse target_pointer_bits(triple: str) -> int {
+    atom arch: str = target_arch(triple)
+    if arch == "wasm32" || arch == "i386" || arch == "i586" || arch == "i686" || arch == "arm" || arch == "riscv32" {
+        return 32
+    }
+    return 64
+}
