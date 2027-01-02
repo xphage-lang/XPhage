@@ -1,0 +1,414 @@
+// xpcompiler_codegen_llvm/container_method -- Vec/Map/Set
+// method calls, Vec indexing and container spawn for the
+// LLVM backend, over container.xh's representation. The
+// receiver evaluates exactly once (Map.set's value first,
+// as stage 0 sequences it), element-returning methods
+// return the owned copy stage 0 returns, and bounds /
+// empty / missing-key failures panic with stage 0's exact
+// messages and exit 101.
+
+// ---- methods, indexing, spawn ------------------------------
+
+pulse llvm_cont_arg_nodes(nodes: ref Vec<Node>, first: int) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = first
+    while arg >= 0 {
+        out.push(arg)
+        arg = nodes.get(arg).c
+    }
+    return out
+}
+
+// One argument evaluated and coerced to its expected
+// type (a heap argument stays the caller's value; the
+// store into the container copies it).
+pulse llvm_cont_arg(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, want: str) -> LlvmVal {
+    atom value: LlvmVal = llvm_expr(ctx, nodes, idx)
+    if ctx.error != "" { return value }
+    if llvm_is_heap(ctx, want) {
+        if value.ty != want {
+            llvm_fail(ctx, f"conversion from {value.ty} to {want}")
+            return value
+        }
+        return value
+    }
+    return llvm_coerce(ctx, value, want)
+}
+
+pulse llvm_cont_method(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, recv_ty: str) -> LlvmVal {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    atom method: str = callee.text
+    atom kind: str = llvm_container_kind(recv_ty)
+    atom elems: Vec<str> = llvm_container_elems(recv_ty)
+    atom args: Vec<int> = llvm_cont_arg_nodes(nodes, node.b)
+    // Map.set evaluates its value before the receiver and
+    // the key, as stage 0's subscript assignment sequences
+    // it; the value copies at that point too.
+    shadow early_value: LlvmVal = llvm_val("int", "0")
+    shadow early_word: str = "0"
+    if kind == "Map" && method == "set" && args.len() == 2 {
+        early_value = llvm_cont_arg(ctx, nodes, args.get(1), elems.get(1))
+        if ctx.error != "" { return early_value }
+        early_word = llvm_value_word(ctx, nodes, elems.get(1), early_value)
+        if ctx.error != "" { return early_value }
+    }
+    atom recv: LlvmVal = llvm_expr(ctx, nodes, callee.a)
+    if ctx.error != "" { return recv }
+    atom base: str = recv.reg
+    if method == "len" || method == "size" {
+        if args.len() != 0 {
+            llvm_fail(ctx, f"{kind} method {method}")
+            return llvm_val("int", "0")
+        }
+        return llvm_val("int", llvm_cont_len(ctx, base))
+    }
+    if method == "is_empty" && args.len() == 0 {
+        atom len: str = llvm_cont_len(ctx, base)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = icmp eq i64 {len}, 0")
+        return llvm_val("bool", reg)
+    }
+    if method == "clear" && args.len() == 0 {
+        llvm_cont_store_word(ctx, base, 0, "0")
+        return llvm_val("void", "")
+    }
+    if kind == "Vec" {
+        atom elem_ty: str = elems.get(0)
+        if method == "push" && args.len() == 1 {
+            atom value: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), elem_ty)
+            if ctx.error != "" { return value }
+            atom word: str = llvm_value_word(ctx, nodes, elem_ty, value)
+            if ctx.error != "" { return value }
+            atom len: str = llvm_cont_len(ctx, base)
+            atom needed: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{needed} = add i64 {len}, 1")
+            llvm_cont_ensure_cap(ctx, recv_ty, base, needed)
+            llvm_cont_store_word_at(ctx, recv_ty, base, len, 0, word)
+            llvm_cont_store_word(ctx, base, 0, needed)
+            return llvm_val("void", "")
+        }
+        if (method == "get" || method == "at") && args.len() == 1 {
+            atom index: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), "int")
+            if ctx.error != "" { return index }
+            llvm_cont_check_index(ctx, base, index.reg, "Vec.get: index out of range")
+            return llvm_cont_load_elem_copy(ctx, nodes, recv_ty, base, index.reg, 0, elem_ty)
+        }
+        if method == "set" && args.len() == 2 {
+            atom index: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), "int")
+            if ctx.error != "" { return index }
+            llvm_cont_check_index(ctx, base, index.reg, "Vec.set: index out of range")
+            atom value: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(1), elem_ty)
+            if ctx.error != "" { return value }
+            atom word: str = llvm_value_word(ctx, nodes, elem_ty, value)
+            if ctx.error != "" { return value }
+            llvm_cont_store_word_at(ctx, recv_ty, base, index.reg, 0, word)
+            return llvm_cont_load_elem_copy(ctx, nodes, recv_ty, base, index.reg, 0, elem_ty)
+        }
+        if method == "pop" && args.len() == 0 {
+            llvm_cont_check_nonempty(ctx, base, "Vec.pop: empty Vec")
+            atom len: str = llvm_cont_len(ctx, base)
+            atom last: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{last} = sub i64 {len}, 1")
+            atom value: LlvmVal = llvm_cont_load_elem_copy(ctx, nodes, recv_ty, base, last, 0, elem_ty)
+            if ctx.error != "" { return value }
+            llvm_cont_store_word(ctx, base, 0, last)
+            return value
+        }
+        if (method == "first" || method == "last") && args.len() == 0 {
+            llvm_cont_check_nonempty(ctx, base, f"Vec.{method}: empty Vec")
+            shadow index: str = "0"
+            if method == "last" {
+                atom len: str = llvm_cont_len(ctx, base)
+                index = llvm_new_tmp(ctx)
+                llvm_insn(ctx, f"{index} = sub i64 {len}, 1")
+            }
+            return llvm_cont_load_elem_copy(ctx, nodes, recv_ty, base, index, 0, elem_ty)
+        }
+        if method == "remove_at" && args.len() == 1 {
+            atom index: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), "int")
+            if ctx.error != "" { return index }
+            llvm_cont_check_index(ctx, base, index.reg, "Vec.remove_at: index out of range")
+            atom value: LlvmVal = llvm_cont_load_elem_copy(ctx, nodes, recv_ty, base, index.reg, 0, elem_ty)
+            if ctx.error != "" { return value }
+            llvm_cont_remove_at(ctx, recv_ty, base, index.reg)
+            return value
+        }
+        if method == "reserve" && args.len() == 1 {
+            atom count: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), "int")
+            if ctx.error != "" { return count }
+            llvm_cont_ensure_cap(ctx, recv_ty, base, count.reg)
+            return llvm_val("void", "")
+        }
+        llvm_fail(ctx, f"Vec method {method}")
+        return llvm_val("int", "0")
+    }
+    if kind == "Map" {
+        atom key_ty: str = elems.get(0)
+        atom value_ty: str = elems.get(1)
+        if method == "set" && args.len() == 2 {
+            atom key: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), key_ty)
+            if ctx.error != "" { return key }
+            atom key_word: str = llvm_value_word(ctx, nodes, key_ty, key)
+            if ctx.error != "" { return key }
+            atom found: str = llvm_cont_find(ctx, nodes, recv_ty, base, 0, key_ty, key)
+            if ctx.error != "" { return key }
+            atom present: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{present} = icmp sge i64 {found}, 0")
+            atom hit_label: str = llvm_new_label(ctx)
+            atom miss_label: str = llvm_new_label(ctx)
+            atom merge_label: str = llvm_new_label(ctx)
+            llvm_branch(ctx, f"br i1 {present}, label %{hit_label}, label %{miss_label}")
+            llvm_emit_label(ctx, hit_label)
+            llvm_cont_store_word_at(ctx, recv_ty, base, found, 1, early_word)
+            llvm_branch(ctx, f"br label %{merge_label}")
+            llvm_emit_label(ctx, miss_label)
+            atom len: str = llvm_cont_len(ctx, base)
+            atom needed: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{needed} = add i64 {len}, 1")
+            llvm_cont_ensure_cap(ctx, recv_ty, base, needed)
+            llvm_cont_store_word_at(ctx, recv_ty, base, len, 0, key_word)
+            llvm_cont_store_word_at(ctx, recv_ty, base, len, 1, early_word)
+            llvm_cont_store_word(ctx, base, 0, needed)
+            llvm_branch(ctx, f"br label %{merge_label}")
+            llvm_emit_label(ctx, merge_label)
+            // The assigned value, as an owned copy.
+            atom stored: LlvmVal = llvm_word_value(ctx, value_ty, early_word)
+            if llvm_is_heap(ctx, value_ty) {
+                atom copied: str = llvm_copy_value(ctx, nodes, value_ty, stored.reg)
+                if ctx.error != "" { return stored }
+                return llvm_val(value_ty, copied)
+            }
+            return stored
+        }
+        if method == "get" && args.len() == 1 {
+            atom key: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), key_ty)
+            if ctx.error != "" { return key }
+            atom found: str = llvm_cont_find(ctx, nodes, recv_ty, base, 0, key_ty, key)
+            if ctx.error != "" { return key }
+            atom present: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{present} = icmp sge i64 {found}, 0")
+            atom ok_label: str = llvm_new_label(ctx)
+            atom panic_label: str = llvm_new_label(ctx)
+            llvm_branch(ctx, f"br i1 {present}, label %{ok_label}, label %{panic_label}")
+            llvm_emit_label(ctx, panic_label)
+            llvm_cont_panic(ctx, "Map.get: key not present")
+            llvm_emit_label(ctx, ok_label)
+            return llvm_cont_load_elem_copy(ctx, nodes, recv_ty, base, found, 1, value_ty)
+        }
+        if method == "get_or" && args.len() == 2 {
+            atom key: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), key_ty)
+            if ctx.error != "" { return key }
+            atom found: str = llvm_cont_find(ctx, nodes, recv_ty, base, 0, key_ty, key)
+            if ctx.error != "" { return key }
+            atom result_slot: str = f"%v{ctx.slot}"
+            ctx.slot += 1
+            ctx.entry = f"{ctx.entry}  {result_slot} = alloca {llvm_ir_type_ctx(ctx, value_ty)}\n"
+            atom present: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{present} = icmp sge i64 {found}, 0")
+            atom hit_label: str = llvm_new_label(ctx)
+            atom miss_label: str = llvm_new_label(ctx)
+            atom merge_label: str = llvm_new_label(ctx)
+            llvm_branch(ctx, f"br i1 {present}, label %{hit_label}, label %{miss_label}")
+            llvm_emit_label(ctx, hit_label)
+            atom stored: LlvmVal = llvm_cont_load_elem(ctx, recv_ty, base, found, 1, value_ty)
+            llvm_store_slot(ctx, nodes, result_slot, value_ty, stored)
+            if ctx.error != "" { return stored }
+            llvm_branch(ctx, f"br label %{merge_label}")
+            llvm_emit_label(ctx, miss_label)
+            // The default evaluates only when absent.
+            atom fallback: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(1), value_ty)
+            if ctx.error != "" { return fallback }
+            llvm_store_slot(ctx, nodes, result_slot, value_ty, fallback)
+            if ctx.error != "" { return fallback }
+            llvm_branch(ctx, f"br label %{merge_label}")
+            llvm_emit_label(ctx, merge_label)
+            return llvm_load_slot(ctx, result_slot, value_ty)
+        }
+        if method == "has" && args.len() == 1 {
+            atom key: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), key_ty)
+            if ctx.error != "" { return key }
+            atom found: str = llvm_cont_find(ctx, nodes, recv_ty, base, 0, key_ty, key)
+            if ctx.error != "" { return key }
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = icmp sge i64 {found}, 0")
+            return llvm_val("bool", reg)
+        }
+        if method == "remove" && args.len() == 1 {
+            atom key: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), key_ty)
+            if ctx.error != "" { return key }
+            atom found: str = llvm_cont_find(ctx, nodes, recv_ty, base, 0, key_ty, key)
+            if ctx.error != "" { return key }
+            atom result_slot: str = f"%v{ctx.slot}"
+            ctx.slot += 1
+            ctx.entry = f"{ctx.entry}  {result_slot} = alloca i64\n"
+            llvm_insn(ctx, f"store i64 0, ptr {result_slot}")
+            atom present: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{present} = icmp sge i64 {found}, 0")
+            atom hit_label: str = llvm_new_label(ctx)
+            atom merge_label: str = llvm_new_label(ctx)
+            llvm_branch(ctx, f"br i1 {present}, label %{hit_label}, label %{merge_label}")
+            llvm_emit_label(ctx, hit_label)
+            llvm_cont_remove_at(ctx, recv_ty, base, found)
+            llvm_insn(ctx, f"store i64 1, ptr {result_slot}")
+            llvm_branch(ctx, f"br label %{merge_label}")
+            llvm_emit_label(ctx, merge_label)
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = load i64, ptr {result_slot}")
+            return llvm_val("int", reg)
+        }
+        if method == "keys" && args.len() == 0 {
+            return llvm_cont_snapshot(ctx, nodes, recv_ty, base, 0, key_ty)
+        }
+        if method == "values" && args.len() == 0 {
+            return llvm_cont_snapshot(ctx, nodes, recv_ty, base, 1, value_ty)
+        }
+        llvm_fail(ctx, f"Map method {method}")
+        return llvm_val("int", "0")
+    }
+    // Set
+    atom elem_ty: str = elems.get(0)
+    if method == "add" && args.len() == 1 {
+        atom value: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), elem_ty)
+        if ctx.error != "" { return value }
+        atom found: str = llvm_cont_find(ctx, nodes, recv_ty, base, 0, elem_ty, value)
+        if ctx.error != "" { return value }
+        atom result_slot: str = f"%v{ctx.slot}"
+        ctx.slot += 1
+        ctx.entry = f"{ctx.entry}  {result_slot} = alloca i1\n"
+        llvm_insn(ctx, f"store i1 false, ptr {result_slot}")
+        atom present: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{present} = icmp sge i64 {found}, 0")
+        atom miss_label: str = llvm_new_label(ctx)
+        atom merge_label: str = llvm_new_label(ctx)
+        llvm_branch(ctx, f"br i1 {present}, label %{merge_label}, label %{miss_label}")
+        llvm_emit_label(ctx, miss_label)
+        atom word: str = llvm_value_word(ctx, nodes, elem_ty, value)
+        if ctx.error != "" { return value }
+        atom len: str = llvm_cont_len(ctx, base)
+        atom needed: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{needed} = add i64 {len}, 1")
+        llvm_cont_ensure_cap(ctx, recv_ty, base, needed)
+        llvm_cont_store_word_at(ctx, recv_ty, base, len, 0, word)
+        llvm_cont_store_word(ctx, base, 0, needed)
+        llvm_insn(ctx, f"store i1 true, ptr {result_slot}")
+        llvm_branch(ctx, f"br label %{merge_label}")
+        llvm_emit_label(ctx, merge_label)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = load i1, ptr {result_slot}")
+        return llvm_val("bool", reg)
+    }
+    if method == "has" && args.len() == 1 {
+        atom value: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), elem_ty)
+        if ctx.error != "" { return value }
+        atom found: str = llvm_cont_find(ctx, nodes, recv_ty, base, 0, elem_ty, value)
+        if ctx.error != "" { return value }
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = icmp sge i64 {found}, 0")
+        return llvm_val("bool", reg)
+    }
+    if method == "remove" && args.len() == 1 {
+        atom value: LlvmVal = llvm_cont_arg(ctx, nodes, args.get(0), elem_ty)
+        if ctx.error != "" { return value }
+        atom found: str = llvm_cont_find(ctx, nodes, recv_ty, base, 0, elem_ty, value)
+        if ctx.error != "" { return value }
+        atom result_slot: str = f"%v{ctx.slot}"
+        ctx.slot += 1
+        ctx.entry = f"{ctx.entry}  {result_slot} = alloca i64\n"
+        llvm_insn(ctx, f"store i64 0, ptr {result_slot}")
+        atom present: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{present} = icmp sge i64 {found}, 0")
+        atom hit_label: str = llvm_new_label(ctx)
+        atom merge_label: str = llvm_new_label(ctx)
+        llvm_branch(ctx, f"br i1 {present}, label %{hit_label}, label %{merge_label}")
+        llvm_emit_label(ctx, hit_label)
+        llvm_cont_remove_at(ctx, recv_ty, base, found)
+        llvm_insn(ctx, f"store i64 1, ptr {result_slot}")
+        llvm_branch(ctx, f"br label %{merge_label}")
+        llvm_emit_label(ctx, merge_label)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = load i64, ptr {result_slot}")
+        return llvm_val("int", reg)
+    }
+    if method == "to_vec" && args.len() == 0 {
+        return llvm_cont_snapshot(ctx, nodes, recv_ty, base, 0, elem_ty)
+    }
+    llvm_fail(ctx, f"Set method {method}")
+    return llvm_val("int", "0")
+}
+
+// The return type of a container method call, "" when the
+// method is not a container builtin (emission then fails
+// loudly naming it).
+pulse llvm_container_method_type(recv_ty: str, method: str) -> str {
+    atom kind: str = llvm_container_kind(recv_ty)
+    if kind == "" { return "" }
+    atom elems: Vec<str> = llvm_container_elems(recv_ty)
+    if elems.len() == 0 { return "" }
+    if method == "len" || method == "size" { return "int" }
+    if method == "is_empty" { return "bool" }
+    if method == "clear" { return "void" }
+    if kind == "Vec" {
+        if method == "push" || method == "reserve" { return "void" }
+        if method == "get" || method == "at" || method == "set" { return elems.get(0) }
+        if method == "pop" || method == "first" || method == "last" || method == "remove_at" {
+            return elems.get(0)
+        }
+        return ""
+    }
+    if kind == "Map" {
+        if method == "set" || method == "get" || method == "get_or" { return elems.get(1) }
+        if method == "has" { return "bool" }
+        if method == "remove" { return "int" }
+        if method == "keys" { return f"Vec<{elems.get(0)}>" }
+        if method == "values" { return f"Vec<{elems.get(1)}>" }
+        return ""
+    }
+    if method == "add" || method == "has" { return "bool" }
+    if method == "remove" { return "int" }
+    if method == "to_vec" { return f"Vec<{elems.get(0)}>" }
+    return ""
+}
+
+// v[i]: Vec.get with its bounds panic, returning the
+// element copy stage 0 returns. Indexing anything else
+// (Map/Set included) is a stage-0 error and fails loudly
+// by type here.
+pulse llvm_cont_index(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal {
+    atom node = nodes.get(idx)
+    atom recv_ty: str = llvm_expr_type(ctx, nodes, node.a)
+    if llvm_container_kind(recv_ty) != "Vec" {
+        llvm_fail(ctx, f"indexing {recv_ty}")
+        return llvm_val("int", "0")
+    }
+    atom recv: LlvmVal = llvm_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return recv }
+    atom index: LlvmVal = llvm_cont_arg(ctx, nodes, node.b, "int")
+    if ctx.error != "" { return index }
+    llvm_cont_check_index(ctx, recv.reg, index.reg, "Vec.get: index out of range")
+    atom elem_ty: str = llvm_container_elems(recv_ty).get(0)
+    return llvm_cont_load_elem_copy(ctx, nodes, recv_ty, recv.reg, index.reg, 0, elem_ty)
+}
+
+// spawn Vec<T> {} / Map<K, V> {} / Set<T> {}: an empty
+// container. Fields on a container spawn fail loudly, as
+// the XIL backend names them.
+pulse llvm_cont_spawn(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> LlvmVal {
+    atom node = nodes.get(idx)
+    atom canon: str = llvm_validate_type(ctx, node.text, "", 0)
+    if canon == "" {
+        if ctx.error == "" {
+            llvm_fail(ctx, f"spawn {node.text}")
+        }
+        return llvm_val("int", "0")
+    }
+    if node.a >= 0 {
+        if llvm_container_kind(canon) == "Vec" {
+            llvm_fail(ctx, f"Vec spawn with fields {node.text}")
+        } else {
+            llvm_fail(ctx, f"container spawn with fields {node.text}")
+        }
+        return llvm_val(canon, "null")
+    }
+    return llvm_val(canon, llvm_cont_new(ctx))
+}
