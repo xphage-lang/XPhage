@@ -286,6 +286,28 @@ pulse driver_link_typo_of(name: str) -> str {
     return ""
 }
 
+
+// The library root the search above would use, spelled as
+// stage 0 spells it in the XP2071 expected path; "" when
+// no root exists.
+pulse driver_library_root() -> str {
+    shadow configured: str = ""
+    probe os_env_get("XPHAGE_LIBRARY_PATH") {
+        diverge Option.Some(v) -> { configured = v }
+        diverge Option.None -> { configured = "" }
+    }
+    if configured != "" && io_exists(configured) { return configured }
+    shadow home: str = ""
+    probe os_env_get("XPHAGE_HOME") {
+        diverge Option.Some(v) -> { home = v }
+        diverge Option.None -> { home = "" }
+    }
+    if home != "" && io_exists(f"{home}/library") { return f"{home}/library" }
+    if io_exists("./library") { return "./library" }
+    if io_exists("../library") { return "../library" }
+    return ""
+}
+
 // Depth-first load of one module and its dependencies:
 // dependencies are appended before the module itself, each
 // module once. Returns "" on success, else the XP2071
@@ -296,7 +318,13 @@ pulse driver_load_module(lib: str, loaded: mut_ref Vec<str>, sources: mut_ref Ve
     loaded.push(lib)
     atom text: str = driver_read_library_module(lib)
     if text == "" {
-        return f"error[XP2071]: ~link \"{lib}\": no such stdlib module (expected library/{lib}/{lib}.xh; set XPHAGE_HOME or run from a directory containing library/)"
+        // Stage 0's two shapes: no library root at all, or
+        // a root that does not hold this module.
+        atom root: str = driver_library_root()
+        if root == "" {
+            return f"error[XP2071]: ~link \"{lib}\": stdlib library/ directory not found (set XPHAGE_HOME or run from a directory containing library/)"
+        }
+        return f"error[XP2071]: ~link \"{lib}\": no such stdlib module (expected {root}/{lib}/{lib}.xh)"
     }
     shadow deps: Vec<str> = spawn Vec<str> {}
     driver_collect_links(text, deps)
@@ -368,7 +396,7 @@ pulse driver_resolve_links(source: str, self_module: str, sources: mut_ref Vec<s
             if str_find(lib, "/") < 0 && str_find(lib, ".") < 0 {
                 atom typo_of: str = driver_link_typo_of(lib)
                 if typo_of != "" {
-                    return f"error[XP2071]: ~link \"{lib}\": no such standard library module; did you mean ~link \"{typo_of}\"? (if \"{lib}\" is a package, this name is too close to the stdlib module to tell apart -- rename the package)"
+                    return f"error[XP2071]: ~link \"{lib}\": no such standard library module; did you mean ~link \"{typo_of}\"? (if \"{lib}\" is a package, this name is too close to the stdlib module to tell apart — rename the package)"
                 }
             }
         }
@@ -408,34 +436,158 @@ pulse driver_self_module(path: str) -> str {
     return ""
 }
 
+// Stage 0's diagnostic order: phase rank (Diag.rank), then
+// source position, stable for ties. Its driver prints
+// warnings before errors in human mode; in JSON mode the
+// structured diagnostics come first in analysis order, then
+// the plain (lexer/parser/zone/link) strings wrapped.
+pulse driver_diag_before(a: Diag, b: Diag) -> bool {
+    if a.rank != b.rank { return a.rank < b.rank }
+    return a.lo < b.lo
+}
+
+pulse driver_sort_diags(diags: mut_ref Vec<Diag>) -> int {
+    shadow i: int = 1
+    while i < diags.len() {
+        shadow j: int = i
+        while j > 0 && driver_diag_before(diags.get(j), diags.get(j - 1)) {
+            atom tmp = diags.get(j)
+            diags.set(j, diags.get(j - 1))
+            diags.set(j - 1, tmp)
+            j -= 1
+        }
+        i += 1
+    }
+    return diags.len()
+}
+
+// Print one file's diagnostics in stage 0's order and
+// return the rendered text (the incremental cache replays
+// it verbatim). `mode` selects the stage-0 early return:
+// "parse" prints only lexer/parser diagnostics (stage 0
+// returns before zone/sema), "zone" only strict zone
+// findings (stage 0 returns before sema), "" everything.
+pulse driver_print_diags(source: str, path: str, diags: ref Vec<Diag>, session: Session, mode: str) -> str {
+    shadow sorted: Vec<Diag> = spawn Vec<Diag> {}
+    shadow i: int = 0
+    while i < diags.len() {
+        atom diag = diags.get(i)
+        shadow keep: bool = true
+        if mode == "parse" && diag.rank != 10 { keep = false }
+        if mode == "lex" && diag.rank != 9 { keep = false }
+        if mode == "realm" && diag.rank != 15 { keep = false }
+        if mode == "zone" && diag.rank != 5 { keep = false }
+        if keep { sorted.push(diag) }
+        i += 1
+    }
+    driver_sort_diags(sorted)
+    shadow rendered: str = ""
+    if session.message_format == "json" {
+        // Structured first, then plain warnings, then plain
+        // errors (stage 0's JSON driver order).
+        shadow pass: int = 0
+        while pass < 3 {
+            i = 0
+            while i < sorted.len() {
+                atom diag = sorted.get(i)
+                shadow in_pass: bool = false
+                if pass == 0 && diag.style == "rich" { in_pass = true }
+                if pass == 1 && diag.style != "rich" && diag.severity == "warning" { in_pass = true }
+                if pass == 2 && diag.style != "rich" && diag.severity != "warning" { in_pass = true }
+                if in_pass {
+                    atom line: str = f"{diag_render_json(source, path, diag)}\n"
+                    rendered = f"{rendered}{line}"
+                    eprint(line)
+                }
+                i += 1
+            }
+            pass += 1
+        }
+        return rendered
+    }
+    shadow pass: int = 0
+    while pass < 2 {
+        i = 0
+        while i < sorted.len() {
+            atom diag = sorted.get(i)
+            shadow in_pass: bool = false
+            if pass == 0 && diag.severity == "warning" { in_pass = true }
+            if pass == 1 && diag.severity != "warning" { in_pass = true }
+            if in_pass {
+                atom line: str = f"{diag_render(source, path, diag)}\n"
+                rendered = f"{rendered}{line}"
+                eprint(line)
+            }
+            i += 1
+        }
+        pass += 1
+    }
+    return rendered
+}
+
+pulse driver_diag_errors(diags: ref Vec<Diag>, mode: str) -> int {
+    shadow errors: int = 0
+    shadow i: int = 0
+    while i < diags.len() {
+        atom diag = diags.get(i)
+        shadow keep: bool = true
+        if mode == "parse" && diag.rank != 10 { keep = false }
+        if mode == "lex" && diag.rank != 9 { keep = false }
+        if mode == "realm" && diag.rank != 15 { keep = false }
+        if mode == "zone" && diag.rank != 5 { keep = false }
+        if keep && diag.severity != "warning" && !str_starts_with(diag.code, "XP4") { errors += 1 }
+        i += 1
+    }
+    return errors
+}
+
+// A plain driver-level error string, stage 0's recorded
+// form: red-wrapped in human mode, the plain JSON wrapper
+// in JSON mode.
+pulse driver_plain_error(session: Session, message: str) -> int {
+    if session.message_format == "json" {
+        shadow plain: Diag = spawn Diag { message: message style: "plain-msg" }
+        eprint(f"{diag_render_json(\"\", \"\", plain)}\n")
+    } else {
+        eprint(f"\x1b[1;31m{message}\x1b[0m\n")
+    }
+    return 1
+}
+
 pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) -> int {
     shadow source: str = ""
     probe io_read(path) {
         diverge Result.Ok(text) -> { source = text }
-        diverge Result.Err(e) -> {
-            beam f"xpcompiler: cannot read {path}: {e.message}"
-            return 2
-        }
+        diverge Result.Err(e) -> { source = "" }
+    }
+    // Stage 0's read_file: an unreadable or empty source is
+    // the same plain error, exit 1.
+    if source == "" {
+        return driver_plain_error(session, f"Cannot open: {path}")
     }
     // PGO (stage 0 --pgo-generate / --pgo-use): instrument
     // or guide the source before anything else reads it, so
     // every backend compiles the same transformed program.
-    if session.pgo_generate != "" && session.pgo_use != "" {
-        eprint("\x1b[1;31m--pgo-generate and --pgo-use are separate builds: train first, then rebuild with the profile\x1b[0m\n")
-        return 1
+    // Stage 0 applies PGO after semantic analysis, so the
+    // allocation and unsafe reports (which return before it)
+    // never see a profile; the layout report appends the
+    // profile summary (build_layout_report's g_pgo_summary).
+    shadow pgo_summary: str = ""
+    shadow pgo_active: bool = session.report != "allocation" && session.report != "unsafe"
+    if pgo_active && session.pgo_generate != "" && session.pgo_use != "" {
+        return driver_plain_error(session, "--pgo-generate and --pgo-use are separate builds: train first, then rebuild with the profile")
     }
-    if session.pgo_generate != "" {
+    if pgo_active && session.pgo_generate != "" {
         atom instrumented: str = pgo_instrument(source, path, session.pgo_generate)
         if instrumented == "" {
-            eprint("\x1b[1;31m--pgo-generate needs a pulse main() entry point to arm the profile counters\x1b[0m\n")
-            return 1
+            return driver_plain_error(session, "--pgo-generate needs a pulse main() entry point to arm the profile counters")
         }
         source = instrumented
         if session.verbose {
             beam f"[pgo] training build: profile -> {session.pgo_generate}"
         }
     }
-    if session.pgo_use != "" {
+    if pgo_active && session.pgo_use != "" {
         shadow profile_text: str = ""
         probe io_read(session.pgo_use) {
             diverge Result.Ok(text) -> { profile_text = text }
@@ -443,11 +595,11 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
         }
         atom prof: PgoProfile = pgo_parse_profile(profile_text, session.pgo_use)
         if prof.error != "" {
-            eprint(f"\x1b[1;31m{prof.error}\x1b[0m\n")
-            return 1
+            return driver_plain_error(session, prof.error)
         }
-        atom guided: PgoGuided = pgo_apply(source, session.pgo_use, prof)
+        atom guided: PgoGuided = pgo_apply(source, path, session.pgo_use, prof)
         source = guided.source
+        pgo_summary = guided.summary
         if guided.matched == 0 && guided.pulse_hits == 0 {
             eprint("\x1b[1;33m[warn] --pgo-use: profile matched no site in this program (stale profile?); building un-guided\x1b[0m\n")
         }
@@ -459,8 +611,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     shadow linked_names: Vec<str> = spawn Vec<str> {}
     atom link_error: str = driver_resolve_links(source, driver_self_module(path), lib_sources, linked_names)
     if link_error != "" {
-        eprint(f"{path}: {link_error}\n")
-        return 1
+        return driver_plain_error(session, link_error)
     }
     // Incremental check: replay a recorded result when source,
     // path, linked module bodies and compiler version all
@@ -469,6 +620,9 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     shadow key: str = ""
     if use_cache {
         shadow key_material: Vec<str> = spawn Vec<str> {}
+        key_material.push(f"format:{session.message_format}")
+        key_material.push(f"zone:{session.zone_mode}")
+        key_material.push(f"backend:{session.backend}")
         shadow ki: int = 0
         while ki < lib_names.len() {
             key_material.push(lib_names.get(ki))
@@ -501,7 +655,13 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     shadow body: MirBody = spawn MirBody {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
     atom summary: CompileSummary = run_compiler_with_link_sources(source, lib_names, lib_sources, toks, nodes, hir, body, diags)
-    borrowck_zone_module(nodes, summary.module, path, session.zone_mode, diags)
+    shadow zone_diags: Vec<Diag> = spawn Vec<Diag> {}
+    borrowck_zone_module(nodes, summary.module, path, session.zone_mode, zone_diags)
+    shadow zi: int = 0
+    while zi < zone_diags.len() {
+        diags.push(zone_diags.get(zi))
+        zi += 1
+    }
     if session.dump_tokens {
         shadow i: int = 0
         while i < toks.len() {
@@ -516,22 +676,48 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
     if session.dump_mir {
         beam mir_dump(body)
     }
-    shadow errors: int = 0
-    shadow rendered: str = ""
-    shadow i: int = 0
-    while i < diags.len() {
-        atom diag = diags.get(i)
-        shadow line: str = f"{diag_render(source, path, diag)}\n"
-        if session.message_format == "json" {
-            line = f"{diag_render_json(source, path, diag)}\n"
-        }
-        rendered = f"{rendered}{line}"
-        eprint(line)
-        // Warnings (XP4xxx lint, zone findings, XP3018)
-        // never fail the build.
-        if diag.severity != "warning" && !str_starts_with(diag.code, "XP4") { errors += 1 }
-        i += 1
+    // Stage 0's early returns, in pipeline order: lexer /
+    // parser diagnostics alone; then the unsafe report
+    // (printed, exit 0, semantic diagnostics suppressed --
+    // stage 0 runs it before semantic analysis, so an
+    // invalid program still gets its report); then strict
+    // zone findings alone (stage 0 returns before sema).
+    shadow has_lex: bool = false
+    shadow has_parse: bool = false
+    shadow has_realm: bool = false
+    shadow has_zone_error: bool = false
+    shadow di: int = 0
+    while di < diags.len() {
+        atom diag = diags.get(di)
+        if diag.rank == 9 && diag.severity != "warning" { has_lex = true }
+        if diag.rank == 10 && diag.severity != "warning" { has_parse = true }
+        if diag.rank == 15 && diag.severity != "warning" { has_realm = true }
+        if diag.rank == 5 && diag.severity != "warning" { has_zone_error = true }
+        di += 1
     }
+    shadow diag_mode: str = ""
+    if has_lex {
+        diag_mode = "lex"
+    } else { if has_parse {
+        diag_mode = "parse"
+    } else { if has_realm {
+        diag_mode = "realm"
+    } else { if has_zone_error {
+        diag_mode = "zone"
+    } } } }
+    shadow errors: int = driver_diag_errors(diags, diag_mode)
+    shadow rendered: str = ""
+    if !has_lex && !has_parse && !has_realm && session.report == "unsafe" {
+        shadow lib_paths: Vec<str> = spawn Vec<str> {}
+        shadow lpi: int = 0
+        while lpi < linked_names.len() {
+            lib_paths.push(driver_library_report_path(linked_names.get(lpi)))
+            lpi += 1
+        }
+        print(report_unsafe(source, path, lib_paths, lib_sources))
+        return 0
+    }
+    rendered = driver_print_diags(source, path, diags, session, diag_mode)
     if use_cache {
         io_mkdir_all(".xpcompiler-cache")
         shadow record: IncrementalRecord = spawn IncrementalRecord {
@@ -560,7 +746,7 @@ pulse driver_check_file(path: str, lib_names: ref Vec<str>, session: Session) ->
                 eprint(f"xpcompiler: --layout-report does not support {dumped.error} yet\n")
                 return 1
             }
-            print(report_layout_merged(nodes, summary.module, dumped))
+            print(f"{report_layout_merged(nodes, summary.module, dumped)}{pgo_summary}")
         } else {
             shadow lib_paths: Vec<str> = spawn Vec<str> {}
             shadow lpi: int = 0
@@ -1106,7 +1292,7 @@ pulse driver_explain(session: Session) -> int {
     if !str_starts_with(code, "XP") { code = f"XP{code}" }
     atom text: str = explain_text(code)
     if text == "" {
-        eprint(f"no explanation for `{code}` (run `xphage --explain` to list known codes)\n")
+        eprint(f"\x1b[1;31m[error]\x1b[0m no explanation for `{code}` (run `xphage --explain` to list known codes)\n")
         return 1
     }
     print(text)
@@ -1430,14 +1616,11 @@ pulse driver_emit_multi(session: Session, lib_names: ref Vec<str>) -> int {
     shadow body: MirBody = spawn MirBody {}
     shadow diags: Vec<Diag> = spawn Vec<Diag> {}
     atom summary: CompileSummary = run_compiler_multi(sources, lib_names, lib_sources, toks, nodes, hir, body, diags)
-    shadow errors: int = 0
-    i = 0
-    while i < diags.len() {
-        atom diag = diags.get(i)
-        eprint(f"{diag_render(sources.get(0), session.inputs.get(0), diag)}\n")
-        if diag.severity != "warning" && !str_starts_with(diag.code, "XP4") { errors += 1 }
-        i += 1
-    }
+    // Merged-program diagnostics render against the first
+    // input (per-file checks above already reported each
+    // file's own; what remains is cross-file).
+    driver_print_diags(sources.get(0), session.inputs.get(0), diags, session, "")
+    shadow errors: int = driver_diag_errors(diags, "")
     if errors > 0 { return 1 }
     atom target_error: str = driver_target_error(session)
     if target_error != "" {
