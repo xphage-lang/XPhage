@@ -588,7 +588,58 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    still crosses an extern boundary as a C string), and
    length, comparison, concatenation, slicing and beam
    all honour it, so embedded NUL bytes behave exactly
-   as stage 0's `std::string` does. Realm pulse calls (Geo::area(...), nested realms,
+   as stage 0's `std::string` does. The extended numeric
+   types emit on both backends (codegen_llvm/numeric.xh,
+   codegen_lysogen/numeric.xh) with the XIL backend's
+   semantics exact: decimal (exact base-10,
+   scale-preserving add/sub/mul, division exact at the
+   preferred scale or half-even to 34 significant
+   digits, truncating remainder, half-even
+   quantize/set_scale), bigint (arbitrary precision,
+   truncating division, infinite two's-complement
+   bitwise, arithmetic right shift) and the
+   f32x4/f64x2/i32x4/i64x2 lane vectors (splat or
+   per-lane construction, lane-wise arithmetic,
+   all-lanes equality, lexicographic ordering with stage
+   0's derived-operator NaN behaviour, lane read/write,
+   sum/dot/lane_min/lane_max), including construction
+   and cast rules, flexible literals parsed at full
+   precision in every context position, methods, forge
+   fields, enum payloads, Vec/Map/Set elements and keys
+   (decimal keys hash-normalised, so 5 and 5.00 are one
+   key), generic arguments, closure captures and
+   f-string/beam values. The representation is a heap
+   object (a ptr in the same slots as aggregates and
+   containers, deep-copied on every store, aliased
+   through ref/mut_ref) over the xprt numeric runtime
+   (`xprt/xprt_numeric.c`): a program using an extended
+   type therefore needs xprt present at build time --
+   the in-tree objects, `$XPHAGE_XPRT`, or an installed
+   `libxprt.a`, which now archives the numeric object --
+   and the driver links it (with its numeric sibling
+   object beside a loose `xprt.o`) or fails loudly,
+   never an undefined symbol. The panic paths (lane
+   index, parse text, negative pow/shift, quantize
+   scale, division by zero, non-finite float
+   conversion) keep stage 0's messages and exit 101 and
+   skip finally uncaught, as stage 0. Gate: example 10
+   and the golden extended_decimal/extended_bigint/
+   extended_simd/wrap_arith programs byte-identical
+   stdout/stderr/exit against stage 0 on both backends,
+   examples 01-09 re-gated, decimal/bigint/SIMD
+   operation, construction, cast, compound-assignment
+   (lane compound and ref-parameter compound included),
+   container, generic, closure and panic probes
+   byte-identical to stage 0, evaluation-order probes
+   (receiver/index/rhs evaluated once) matching except
+   binary/construction operand order, which is left
+   before right here (the
+   .abs()/sized-cast/generic-SIMD shapes byte-identical
+   to the XIL backend, where stage 0 leaks a C++ error),
+   the front-end test suite, and the runtime itself
+   fuzzed against Python int/decimal models and
+   libstdc++ `std::to_chars` for float-to-decimal
+   conversion (value and scale). Realm pulse calls (Geo::area(...), nested realms,
    through `use`) also emit on both backends, and the
    driver's name collection no longer leaks block
    locals into module scope, so a try-local used in
@@ -606,9 +657,9 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    return-value-mutation (scalar/Vec/forge/str/float/
    bool/char) programs byte-identical stdout/stderr/
    exit against stage 0 on both backends, examples
-   01-09 re-gated (05 task spawn/join, 06 crypt, 07
+   01-10 re-gated (05 task spawn/join, 06 crypt, 07
    agent, 08 json, 09 toml/semver opening once extern
-   landed; 10 failing loudly on `decimal`), the task,
+   landed; 10 numeric types), the task,
    ffi, clock, crypt, io, os, bytes, math and string
    golden programs, os-args with a shared argv,
    empty-task spawn/with-lock panics, sized/f32/str-
@@ -668,7 +719,13 @@ the CFG (`xpcompiler_mir_dataflow` move-paths module).
    global with no initialiser default-constructs to the
    empty closure (stage 0 segfaults building it), and
    `?` in a spawn field propagates (stage 0's C++
-   emission breaks there). Still to port: the Lysogen
+   emission breaks there), a decimal/bigint literal
+   probe pattern matches by value here (stage 0 and the
+   XIL backend leak a C++ error), an integer lane
+   `INT_MIN / -1` wraps here (stage 0 traps), and
+   binary/construction operands evaluate left before
+   right here (stage 0 inherits C++'s unspecified order).
+   Still to port: the Lysogen
    XCU format and own linker (`--emit=xcu` fails
    loudly), AArch64, and `--target=`.
 4. **Stage 2 (done)**: xpcompiler compiles xpcompiler.
