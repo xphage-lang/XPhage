@@ -32,7 +32,9 @@
 // on every value store so copy semantics hold) and
 // Vec/Map/Set containers (container.xh /
 // container_method.xh: a heap header over element words,
-// deep-copied the same way); pulses
+// deep-copied the same way) and closures (closure.xh: a
+// heap box { fn, env } over snapshot captures, with the
+// `?` propagate operator in try.xh); pulses
 // with scalar/str parameters and returns under the System V
 // AMD64 ABI, recursion, explicit main() -> int and implicit
 // main, globals with constant initialisers in .data/.rodata
@@ -190,6 +192,30 @@ forge LysCtx {
     // forever at codegen time.
     helper_keys: Vec<str>
     helper_fns: Vec<int>
+    helper_done: int = 0
+    // Flux bindings: live module state inside closures,
+    // never snapshot captures (closure.xh).
+    flux_names: Vec<str>
+    // Inside an f-string interpolation: `?` is rejected
+    // there (stage 0 XP2045), never emitted.
+    in_fstring: int = 0
+    // Queued closure functions (closure.xh): lambda node
+    // index in the module arena (-1 for a wrapper),
+    // canonical closure type, wrapped pulse name (""
+    // for a lambda), capture names/types newline-joined,
+    // function-table index, and how many have emitted.
+    clo_nodes: Vec<int>
+    clo_tys: Vec<str>
+    clo_wrap: Vec<str>
+    clo_cap_names: Vec<str>
+    clo_cap_tys: Vec<str>
+    clo_fn: Vec<int>
+    clo_done: int = 0
+    // Pulses queued for emission because reachable code
+    // named them as a value or called them from a
+    // closure/helper body (closure.xh lys_queue_pulse).
+    pulse_queue: Vec<int>
+    pulse_done: int = 0
     fn_init: int = -1
     fn_wrap: int = -1
     has_main: int = 0
