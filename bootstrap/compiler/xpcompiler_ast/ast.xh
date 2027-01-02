@@ -81,6 +81,9 @@ forge Node {
     // ported (bootstrap/PARITY.md).
     contract: str = ""
     value: int = 0
+    // assoc=1: `::` access on ND_FIELD, a pulse-marked
+    // associated method on ND_PULSE, a const binding on
+    // ND_ATOM, an elif chain link on ND_IF.
     assoc: int = 0
     lo: int = 0
     hi: int = 0
