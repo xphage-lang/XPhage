@@ -129,6 +129,35 @@ of the release notes, not an afterthought.
   clock, crypt, io, os and bytes golden programs,
   os-args, empty-task panics and the catch of a null
   extern `str` return.
+- xpcompiler's LLVM and Lysogen backends now compile the
+  extended numeric types with the main compiler's
+  semantics exact: `decimal` (exact base-10,
+  scale-preserving add/sub/mul, division exact at the
+  preferred scale or half-even to 34 significant digits,
+  truncating remainder, half-even quantize/set_scale),
+  `bigint` (arbitrary precision, truncating division,
+  infinite two's-complement bitwise, arithmetic right
+  shift) and the `f32x4`/`f64x2`/`i32x4`/`i64x2` lane
+  vectors (splat or per-lane construction, lane-wise
+  arithmetic, all-lanes equality, lexicographic ordering,
+  lane read/write, sum/dot/lane_min/lane_max), including
+  construction and cast rules, flexible literals at full
+  precision, methods, forge fields, enum payloads,
+  Vec/Map/Set elements and keys, generic arguments,
+  closure captures and f-string/beam values. Values are
+  heap objects over the new xprt numeric runtime
+  (`xprt/xprt_numeric.c`, archived into `libxprt.a` and
+  linked by the build driver when the emitted code
+  references it, loudly when it is referenced but not
+  found), and the panic paths (lane index, parse text,
+  negative pow/shift, quantize scale, division by zero)
+  keep the main compiler's messages and exit 101. Gated
+  byte-identical against the main compiler on both
+  backends: example 10, examples 01-09 re-gated, the
+  golden extended-decimal/bigint/SIMD and
+  wrap-arithmetic programs, and operation, construction,
+  cast, compound-assignment, container, generic, closure
+  and panic probes.
 
 - xpcompiler gained `repl` and `lsp` commands plus
   `--emit=cpp`, `--emit=ast`, `--backend=xil` and
