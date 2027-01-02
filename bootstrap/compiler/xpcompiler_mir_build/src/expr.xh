@@ -143,6 +143,20 @@ pulse mirb_lower_expr(body: mut_ref MirBody, ctx: ref MirOperandCtx, nodes: ref 
         }
         return mirb_emit_operand(body, ctx, "call", temp, callee_name, receiver, mirb_join_operands(args), idx, node.lo)
     }
+    if node.kind == ND_PIPELINE {
+        // `expr |> target` lowers as the call target(expr),
+        // argument operand first (stage 0's IR order).
+        atom arg: str = mirb_lower_expr(body, ctx, nodes, node.a)
+        atom target = nodes.get(node.b)
+        shadow callee_name: str = ""
+        shadow receiver: str = ""
+        if target.kind == ND_IDENT {
+            callee_name = target.text
+        } else {
+            receiver = mirb_lower_expr(body, ctx, nodes, node.b)
+        }
+        return mirb_emit_operand(body, ctx, "call", temp, callee_name, receiver, arg, idx, node.lo)
+    }
     if node.kind == ND_SPAWN {
         shadow parts: Vec<str> = spawn Vec<str> {}
         shadow elem: int = node.a
