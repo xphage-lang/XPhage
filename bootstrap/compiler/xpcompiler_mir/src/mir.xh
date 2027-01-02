@@ -93,6 +93,10 @@ forge MirBody {
     // evaluation order per block. Empty until
     // mir_lower_operands runs.
     operands: Vec<MirOperand>
+    // "owner\nname" -> locals index, so adding/looking up
+    // a local is not a linear scan over every local in a
+    // merged module (the self-compile quadratic).
+    local_index: Map<str, int>
 }
 
 pulse mir_new_block(body: mut_ref MirBody, pulse_name: str) -> int {
@@ -129,22 +133,17 @@ pulse mir_terminate(body: mut_ref MirBody, block: int, terminator: str, target: 
 }
 
 pulse mir_add_local(body: mut_ref MirBody, name: str, ty: str, pulse_name: str, is_param: int) -> int {
-    shadow i: int = 0
-    while i < body.locals.len() {
-        atom local = body.locals.get(i)
-        if local.owner == pulse_name && local.name == name { return i }
-        i += 1
-    }
+    atom key: str = f"{pulse_name}\n{name}"
+    if body.local_index.has(key) { return body.local_index.get(key) }
     body.locals.push(spawn MirLocal { name: name ty: ty owner: pulse_name is_param: is_param })
+    body.local_index.set(key, body.locals.len() - 1)
     return body.locals.len() - 1
 }
 
 pulse mir_local_ty(body: ref MirBody, pulse_name: str, name: str) -> str {
-    shadow i: int = 0
-    while i < body.locals.len() {
-        atom local = body.locals.get(i)
-        if local.owner == pulse_name && local.name == name { return local.ty }
-        i += 1
+    atom key: str = f"{pulse_name}\n{name}"
+    if body.local_index.has(key) {
+        return body.locals.get(body.local_index.get(key)).ty
     }
     return ""
 }
