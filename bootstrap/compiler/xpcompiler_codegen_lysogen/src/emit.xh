@@ -1,5 +1,6 @@
 // xpcompiler_codegen_lysogen/emit -- module emission: the
-// concrete (monomorphised) AST to x86_64 machine code.
+// concrete (monomorphised) AST to machine code
+// (x86_64, or AArch64 when ctx.arch names it).
 // The shape mirrors xpcompiler_codegen_xil: monomorphise
 // first so generic declarations become concrete
 // specializations, then emit only what is reachable from
@@ -591,10 +592,7 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         lys_bind_label(ctx, inc_label)
         lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
         // add rax, 1
-        lys_e(ctx, 72)
-        lys_e(ctx, 131)
-        lys_modrm(ctx, 3, 0, LYS_RAX)
-        lys_e(ctx, 1)
+        lys_inc_rax(ctx)
         lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
         lys_jmp(ctx, start_label)
         lys_bind_label(ctx, end_label)
@@ -670,13 +668,7 @@ pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int
     // Store incoming parameters to their slots: integer
     // class from rdi/rsi/rdx/rcx/r8/r9, float class from
     // xmm0-xmm7, stack parameters from [rbp+16+8k].
-    shadow int_regs: Vec<int> = spawn Vec<int> {}
-    int_regs.push(7)
-    int_regs.push(6)
-    int_regs.push(2)
-    int_regs.push(1)
-    int_regs.push(8)
-    int_regs.push(9)
+    shadow int_regs: Vec<int> = lys_int_arg_regs(ctx)
     shadow int_count: int = 0
     shadow float_count: int = 0
     shadow stack_count: int = 0
@@ -705,7 +697,7 @@ pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int
                 stack_count += 1
             }
         } else {
-            if int_count < 6 {
+            if int_count < lys_int_arg_limit(ctx) {
                 lys_store_rbp(ctx, int_regs.get(int_count), lys_slot_disp(slot))
                 int_count += 1
             } else {
@@ -800,6 +792,12 @@ pulse lys_emit_wrapper(ctx: mut_ref LysCtx, main_sig: int) -> int {
     lys_begin_fn(ctx, ctx.fn_wrap)
     lys_push_reg(ctx, LYS_RBP)
     lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    if ctx.arch == 1 {
+        // The expression stack starts at the wrapper frame:
+        // mov x28, sp (argc/argv still in x0/x1 for
+        // xprt_args_init below).
+        arm_w(ctx, 0x910003FC)
+    }
     if ctx.need_args_init == 1 {
         // edi/rsi still hold argc/argv from the C runtime.
         lys_call_extern(ctx, "xprt_args_init")
@@ -811,12 +809,11 @@ pulse lys_emit_wrapper(ctx: mut_ref LysCtx, main_sig: int) -> int {
         lys_call_fn(ctx, ctx.sig_fn.get(main_sig))
     } else {
         if ctx.fn_init < 0 {
-            lys_e(ctx, 49)
-            lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+            lys_zero_reg(ctx, LYS_RAX)
         }
     }
     lys_pop_reg(ctx, LYS_RBP)
-    lys_e(ctx, 195)
+    lys_ret(ctx)
     lys_end_fn(ctx, ctx.fn_wrap)
     return 0
 }
@@ -833,14 +830,23 @@ pulse lys_emit_wrapper(ctx: mut_ref LysCtx, main_sig: int) -> int {
 // (--emit=xcu, the Lysogen linker's native input); the
 // machine code is identical, only the container differs.
 pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> LysogenResult {
-    return lysogen_emit_module_format(nodes, module, body, 0)
+    return lysogen_emit_module_format(nodes, module, body, 0, 0)
 }
 
 pulse lysogen_emit_xcu_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) -> LysogenResult {
-    return lysogen_emit_module_format(nodes, module, body, 1)
+    return lysogen_emit_module_format(nodes, module, body, 1, 0)
 }
 
-pulse lysogen_emit_module_format(nodes: ref Vec<Node>, module: int, body: ref MirBody, format: int) -> LysogenResult {
+// arch: 0 = x86_64, 1 = AArch64 (the driver's --target=).
+pulse lysogen_emit_module_arch(nodes: ref Vec<Node>, module: int, body: ref MirBody, arch: int) -> LysogenResult {
+    return lysogen_emit_module_format(nodes, module, body, 0, arch)
+}
+
+pulse lysogen_emit_xcu_module_arch(nodes: ref Vec<Node>, module: int, body: ref MirBody, arch: int) -> LysogenResult {
+    return lysogen_emit_module_format(nodes, module, body, 1, arch)
+}
+
+pulse lysogen_emit_module_format(nodes: ref Vec<Node>, module: int, body: ref MirBody, format: int, arch: int) -> LysogenResult {
     shadow result: LysogenResult = spawn LysogenResult {}
     shadow mono_nodes: Vec<Node> = nodes
     atom mono: MonoResult = monomorphize_module(mono_nodes, module)
@@ -849,6 +855,7 @@ pulse lysogen_emit_module_format(nodes: ref Vec<Node>, module: int, body: ref Mi
         return result
     }
     shadow ctx: LysCtx = spawn LysCtx {}
+    ctx.arch = arch
     ctx.module_nodes = mono_nodes
     lys_collect_decls(ctx, mono_nodes, mono.module)
     shadow top_items: Vec<int> = spawn Vec<int> {}
@@ -965,7 +972,11 @@ pulse lysogen_emit_module_format(nodes: ref Vec<Node>, module: int, body: ref Mi
                     } else { if ty == "str" {
                         atom pool_off: int = lys_pool_str(ctx, konst.bytes)
                         ctx.drel_off.push(off)
-                        ctx.drel_type.push(LYS_R_64)
+                        if ctx.arch == 1 {
+                            ctx.drel_type.push(257)
+                        } else {
+                            ctx.drel_type.push(LYS_R_64)
+                        }
                         ctx.drel_sym.push(".rodata")
                         ctx.drel_add.push(pool_off)
                     } } }
@@ -1259,7 +1270,9 @@ pulse lysogen_emit_module_format(nodes: ref Vec<Node>, module: int, body: ref Mi
         result.error = ctx.error
         return result
     }
-    // Resolve branch and direct-call displacements.
+    // Resolve branch and direct-call displacements. An
+    // AArch64 branch field is word-scaled from the
+    // instruction itself.
     i = 0
     while i < ctx.patch_off.len() {
         atom target: int = ctx.label_off.get(ctx.patch_label.get(i))
@@ -1267,7 +1280,16 @@ pulse lysogen_emit_module_format(nodes: ref Vec<Node>, module: int, body: ref Mi
             result.error = "internal unbound branch label"
             return result
         }
-        lys_set32(ctx.text, ctx.patch_off.get(i), target - (ctx.patch_off.get(i) + 4))
+        atom off: int = ctx.patch_off.get(i)
+        atom kind: int = ctx.patch_kind.get(i)
+        if kind == 1 {
+            lys_set32(ctx.text, off, 0x14000000 | (((target - off) / 4) & 67108863))
+        } elif kind == 2 {
+            atom word: int = ctx.text.get(off) + ctx.text.get(off + 1) * 256 + ctx.text.get(off + 2) * 65536 + ctx.text.get(off + 3) * 16777216
+            lys_set32(ctx.text, off, word | ((((target - off) / 4) & 524287) << 5))
+        } else {
+            lys_set32(ctx.text, off, target - (off + 4))
+        }
         i += 1
     }
     i = 0
@@ -1277,7 +1299,13 @@ pulse lysogen_emit_module_format(nodes: ref Vec<Node>, module: int, body: ref Mi
             result.error = "internal call to an unemitted function"
             return result
         }
-        lys_set32(ctx.text, ctx.call_patch_off.get(i), target - (ctx.call_patch_off.get(i) + 4))
+        atom off: int = ctx.call_patch_off.get(i)
+        atom kind: int = ctx.call_patch_kind.get(i)
+        if kind == 1 {
+            lys_set32(ctx.text, off, 0x94000000 | (((target - off) / 4) & 67108863))
+        } else {
+            lys_set32(ctx.text, off, target - (off + 4))
+        }
         i += 1
     }
     if format == 1 {
