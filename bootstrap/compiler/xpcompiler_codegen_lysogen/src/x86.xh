@@ -1,0 +1,692 @@
+// xpcompiler_codegen_lysogen/x86 -- x86_64 instruction
+// encoding, written from the instruction set architecture
+// (REX prefixes, ModRM/SIB, SSE2 scalar double ops) for the
+// small instruction subset the emitter needs. Every helper
+// appends to ctx.text; branch and call displacements are
+// recorded as patches and resolved once all offsets are
+// known, and references out of the object (libc calls,
+// .rodata/.data, the stderr/stdout globals) are recorded
+// as ELF relocations for elf.xh to write.
+//
+// Register numbers are the hardware encoding: rax 0, rcx 1,
+// rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7, r8-r15 8-15.
+// Expression results live in rax (int/bool/str pointer) or
+// xmm0 (float); the second operand of a binary operation is
+// arranged into rcx / xmm1 by expr.xh.
+
+atom LYS_RAX: int = 0
+atom LYS_RCX: int = 1
+atom LYS_RDX: int = 2
+atom LYS_RBX: int = 3
+atom LYS_RSP: int = 4
+atom LYS_RBP: int = 5
+atom LYS_RSI: int = 6
+atom LYS_RDI: int = 7
+
+// ELF relocation types used by this backend.
+atom LYS_R_64: int = 1
+atom LYS_R_PC32: int = 2
+atom LYS_R_PLT32: int = 4
+atom LYS_R_GOTPCREL: int = 9
+
+pulse lys_e(ctx: mut_ref LysCtx, byte: int) -> int {
+    ctx.text.push(byte & 255)
+    return ctx.text.len()
+}
+
+pulse lys_e32(ctx: mut_ref LysCtx, value: int) -> int {
+    lys_b32(ctx.text, value)
+    return ctx.text.len()
+}
+
+// REX.W with optional reg-field (R) and rm-field (B)
+// extension for r8-r15.
+pulse lys_rex(ctx: mut_ref LysCtx, reg: int, rm: int) -> int {
+    shadow rex: int = 72
+    if reg >= 8 { rex += 4 }
+    if rm >= 8 { rex += 1 }
+    return lys_e(ctx, rex)
+}
+
+pulse lys_modrm(ctx: mut_ref LysCtx, mode: int, reg: int, rm: int) -> int {
+    return lys_e(ctx, mode * 64 + (reg & 7) * 8 + (rm & 7))
+}
+
+// Register-register ALU/move: opcode with ModRM mod=3,
+// reg=src, rm=dst (the 0x89/0x01/0x29/... direction).
+pulse lys_rr(ctx: mut_ref LysCtx, opcode: int, dst: int, src: int) -> int {
+    lys_rex(ctx, src, dst)
+    lys_e(ctx, opcode)
+    lys_modrm(ctx, 3, src, dst)
+    return ctx.text.len()
+}
+
+pulse lys_mov_rr(ctx: mut_ref LysCtx, dst: int, src: int) -> int {
+    if dst == src { return ctx.text.len() }
+    return lys_rr(ctx, 137, dst, src)
+}
+
+// mov dst, imm64 (exact for every i64 pattern).
+pulse lys_mov_imm(ctx: mut_ref LysCtx, dst: int, value: int) -> int {
+    if dst >= 8 {
+        lys_e(ctx, 73)
+        lys_e(ctx, 184 + dst - 8)
+    } else {
+        lys_e(ctx, 72)
+        lys_e(ctx, 184 + dst)
+    }
+    lys_b64(ctx.text, value)
+    return ctx.text.len()
+}
+
+// mov edi/esi, imm32 (small libc arguments: sizes, exit
+// codes). Zero-extends, as the ABI expects for int args.
+pulse lys_mov_imm32(ctx: mut_ref LysCtx, dst: int, value: int) -> int {
+    lys_e(ctx, 184 + dst)
+    lys_e32(ctx, value)
+    return ctx.text.len()
+}
+
+pulse lys_push_reg(ctx: mut_ref LysCtx, reg: int) -> int {
+    if reg >= 8 { lys_e(ctx, 65) }
+    lys_e(ctx, 80 + (reg & 7))
+    return ctx.text.len()
+}
+
+pulse lys_pop_reg(ctx: mut_ref LysCtx, reg: int) -> int {
+    if reg >= 8 { lys_e(ctx, 65) }
+    lys_e(ctx, 88 + (reg & 7))
+    return ctx.text.len()
+}
+
+// Expression-stack push/pop of rax, keeping ctx.depth (the
+// call-alignment accounting) exact.
+pulse lys_push_rax(ctx: mut_ref LysCtx) -> int {
+    lys_push_reg(ctx, LYS_RAX)
+    ctx.depth += 8
+    return ctx.depth
+}
+
+pulse lys_pop_into(ctx: mut_ref LysCtx, reg: int) -> int {
+    lys_pop_reg(ctx, reg)
+    ctx.depth -= 8
+    return ctx.depth
+}
+
+// [rbp+disp] operand tail: ModRM + disp8/disp32. rbp as rm
+// with mod=0 would mean disp32-only, so disp 0 still takes
+// the disp8 form.
+pulse lys_rbp_operand(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    if disp >= -128 && disp <= 127 {
+        lys_modrm(ctx, 1, reg, LYS_RBP)
+        lys_e(ctx, disp)
+    } else {
+        lys_modrm(ctx, 2, reg, LYS_RBP)
+        lys_e32(ctx, disp)
+    }
+    return ctx.text.len()
+}
+
+// mov reg, [rbp+disp] / mov [rbp+disp], reg.
+pulse lys_load_rbp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 139)
+    lys_rbp_operand(ctx, reg, disp)
+    return ctx.text.len()
+}
+
+pulse lys_store_rbp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 137)
+    lys_rbp_operand(ctx, reg, disp)
+    return ctx.text.len()
+}
+
+// [rsp+disp] operand tail (SIB byte 0x24: no index, rsp
+// base).
+pulse lys_rsp_operand(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    if disp == 0 {
+        lys_modrm(ctx, 0, reg, LYS_RSP)
+        lys_e(ctx, 36)
+    } else { if disp >= -128 && disp <= 127 {
+        lys_modrm(ctx, 1, reg, LYS_RSP)
+        lys_e(ctx, 36)
+        lys_e(ctx, disp)
+    } else {
+        lys_modrm(ctx, 2, reg, LYS_RSP)
+        lys_e(ctx, 36)
+        lys_e32(ctx, disp)
+    } }
+    return ctx.text.len()
+}
+
+pulse lys_load_rsp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 139)
+    lys_rsp_operand(ctx, reg, disp)
+    return ctx.text.len()
+}
+
+pulse lys_store_rsp(ctx: mut_ref LysCtx, reg: int, disp: int) -> int {
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 137)
+    lys_rsp_operand(ctx, reg, disp)
+    return ctx.text.len()
+}
+
+// Record a .rela.text entry for the 32-bit field that is
+// about to be emitted at the current offset.
+pulse lys_reloc_here(ctx: mut_ref LysCtx, rel_type: int, sym: str, addend: int) -> int {
+    ctx.rel_off.push(ctx.text.len())
+    ctx.rel_type.push(rel_type)
+    ctx.rel_sym.push(sym)
+    ctx.rel_add.push(addend)
+    return ctx.rel_off.len()
+}
+
+// lea reg, [rip+disp32] against a section symbol: the
+// addend carries the target offset minus 4, because PC32
+// computes S + A - P and the displacement is measured from
+// the end of the field.
+pulse lys_lea_section(ctx: mut_ref LysCtx, reg: int, section: str, off: int) -> int {
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 141)
+    lys_modrm(ctx, 0, reg, LYS_RBP)
+    lys_reloc_here(ctx, LYS_R_PC32, section, off - 4)
+    lys_e32(ctx, 0)
+    return ctx.text.len()
+}
+
+// mov reg, [rip+disp32] / mov [rip+disp32], reg against a
+// section symbol (global load/store).
+pulse lys_load_section(ctx: mut_ref LysCtx, reg: int, section: str, off: int) -> int {
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 139)
+    lys_modrm(ctx, 0, reg, LYS_RBP)
+    lys_reloc_here(ctx, LYS_R_PC32, section, off - 4)
+    lys_e32(ctx, 0)
+    return ctx.text.len()
+}
+
+pulse lys_store_section(ctx: mut_ref LysCtx, reg: int, section: str, off: int) -> int {
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 137)
+    lys_modrm(ctx, 0, reg, LYS_RBP)
+    lys_reloc_here(ctx, LYS_R_PC32, section, off - 4)
+    lys_e32(ctx, 0)
+    return ctx.text.len()
+}
+
+// Load the value of a libc global (stderr/stdout) through
+// the GOT: the executable is position-independent, so the
+// GOT entry holds the global's address and the value (a
+// FILE*) is one dereference further.
+pulse lys_load_got(ctx: mut_ref LysCtx, reg: int, sym: str) -> int {
+    lys_rex(ctx, reg, 0)
+    lys_e(ctx, 139)
+    lys_modrm(ctx, 0, reg, LYS_RBP)
+    lys_reloc_here(ctx, LYS_R_GOTPCREL, sym, -4)
+    lys_e32(ctx, 0)
+    // mov reg, [reg]
+    lys_rex(ctx, reg, reg)
+    lys_e(ctx, 139)
+    lys_modrm(ctx, 0, reg, reg)
+    return ctx.text.len()
+}
+
+// add/sub rsp, imm (frame and call-area adjustment).
+pulse lys_add_rsp(ctx: mut_ref LysCtx, amount: int) -> int {
+    if amount == 0 { return ctx.text.len() }
+    lys_e(ctx, 72)
+    if amount >= -128 && amount <= 127 {
+        lys_e(ctx, 131)
+        lys_modrm(ctx, 3, 0, LYS_RSP)
+        lys_e(ctx, amount)
+    } else {
+        lys_e(ctx, 129)
+        lys_modrm(ctx, 3, 0, LYS_RSP)
+        lys_e32(ctx, amount)
+    }
+    return ctx.text.len()
+}
+
+pulse lys_sub_rsp(ctx: mut_ref LysCtx, amount: int) -> int {
+    if amount == 0 { return ctx.text.len() }
+    lys_e(ctx, 72)
+    if amount >= -128 && amount <= 127 {
+        lys_e(ctx, 131)
+        lys_modrm(ctx, 3, 5, LYS_RSP)
+        lys_e(ctx, amount)
+    } else {
+        lys_e(ctx, 129)
+        lys_modrm(ctx, 3, 5, LYS_RSP)
+        lys_e32(ctx, amount)
+    }
+    return ctx.text.len()
+}
+
+// ---- labels, branches, calls --------------------------------
+
+pulse lys_new_label(ctx: mut_ref LysCtx) -> int {
+    ctx.label_off.push(-1)
+    return ctx.label_off.len() - 1
+}
+
+pulse lys_bind_label(ctx: mut_ref LysCtx, label: int) -> int {
+    ctx.label_off.set(label, ctx.text.len())
+    return label
+}
+
+// jmp label (rel32, patched).
+pulse lys_jmp(ctx: mut_ref LysCtx, label: int) -> int {
+    lys_e(ctx, 233)
+    ctx.patch_off.push(ctx.text.len())
+    ctx.patch_label.push(label)
+    lys_e32(ctx, 0)
+    return ctx.text.len()
+}
+
+// jcc label: condition codes are the low nibble of the
+// 0F 8x opcode (e=4, ne=5, b=2, be=6, a=7, ae=3, l=12,
+// le=14, g=15, ge=13).
+pulse lys_jcc(ctx: mut_ref LysCtx, cond: int, label: int) -> int {
+    lys_e(ctx, 15)
+    lys_e(ctx, 128 + cond)
+    ctx.patch_off.push(ctx.text.len())
+    ctx.patch_label.push(label)
+    lys_e32(ctx, 0)
+    return ctx.text.len()
+}
+
+// call to a function in this object (rel32, patched once
+// its offset is known).
+pulse lys_call_fn(ctx: mut_ref LysCtx, fn_index: int) -> int {
+    lys_e(ctx, 232)
+    ctx.call_patch_off.push(ctx.text.len())
+    ctx.call_patch_fn.push(fn_index)
+    lys_e32(ctx, 0)
+    return ctx.text.len()
+}
+
+// call to an external symbol through the PLT. The caller
+// owns stack alignment (see lys_call_libc for the common
+// case); addend -4 is the PLT32 convention.
+pulse lys_call_extern(ctx: mut_ref LysCtx, sym: str) -> int {
+    lys_e(ctx, 232)
+    lys_reloc_here(ctx, LYS_R_PLT32, sym, -4)
+    lys_e32(ctx, 0)
+    return ctx.text.len()
+}
+
+// Call a libc function with arguments already in registers,
+// fixing rsp alignment for the call: at a pulse body the
+// frame leaves rsp 16-byte aligned, and each expression
+// push beyond it toggles that.
+pulse lys_call_libc(ctx: mut_ref LysCtx, sym: str) -> int {
+    shadow adjust: int = 0
+    if ctx.depth % 16 != 0 {
+        lys_sub_rsp(ctx, 8)
+        adjust = 8
+    }
+    lys_call_extern(ctx, sym)
+    if adjust != 0 { lys_add_rsp(ctx, 8) }
+    return ctx.text.len()
+}
+
+// Call a runtime helper in this object, same alignment
+// rule as lys_call_libc.
+pulse lys_call_helper(ctx: mut_ref LysCtx, fn_index: int) -> int {
+    shadow adjust: int = 0
+    if ctx.depth % 16 != 0 {
+        lys_sub_rsp(ctx, 8)
+        adjust = 8
+    }
+    lys_call_fn(ctx, fn_index)
+    if adjust != 0 { lys_add_rsp(ctx, 8) }
+    return ctx.text.len()
+}
+
+// ---- comparisons --------------------------------------------
+
+// setcc al; movzx eax, al -- materialise the flags as a
+// 0/1 bool in rax. `cond` is the 0F 9x low nibble.
+pulse lys_setcc_rax(ctx: mut_ref LysCtx, cond: int) -> int {
+    lys_e(ctx, 15)
+    lys_e(ctx, 144 + cond)
+    lys_modrm(ctx, 3, 0, LYS_RAX)
+    lys_e(ctx, 15)
+    lys_e(ctx, 182)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    return ctx.text.len()
+}
+
+// cmp rax, rcx then setcc: signed integer comparison of
+// the arranged operands (left in rax, right in rcx).
+pulse lys_cmp_rax_rcx(ctx: mut_ref LysCtx, cond: int) -> int {
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    return lys_setcc_rax(ctx, cond)
+}
+
+// test rax, rax; setne/sete: normalise rax to a bool.
+pulse lys_normalise_bool(ctx: mut_ref LysCtx, invert: int) -> int {
+    lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+    if invert == 1 { return lys_setcc_rax(ctx, 4) }
+    return lys_setcc_rax(ctx, 5)
+}
+
+// ---- SSE2 scalar double --------------------------------------
+
+// movsd xmm_dst, xmm_src.
+pulse lys_movsd_xx(ctx: mut_ref LysCtx, dst: int, src: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 16)
+    lys_modrm(ctx, 3, dst, src)
+    return ctx.text.len()
+}
+
+// movsd xmm, [rbp+disp] / movsd [rbp+disp], xmm.
+pulse lys_movsd_load_rbp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 16)
+    lys_rbp_operand(ctx, xmm, disp)
+    return ctx.text.len()
+}
+
+pulse lys_movsd_store_rbp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 17)
+    lys_rbp_operand(ctx, xmm, disp)
+    return ctx.text.len()
+}
+
+// movsd xmm, [rsp+disp] / movsd [rsp+disp], xmm (call
+// argument slots).
+pulse lys_movsd_load_rsp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 16)
+    lys_rsp_operand(ctx, xmm, disp)
+    return ctx.text.len()
+}
+
+pulse lys_movsd_store_rsp(ctx: mut_ref LysCtx, xmm: int, disp: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 17)
+    lys_rsp_operand(ctx, xmm, disp)
+    return ctx.text.len()
+}
+
+// movsd xmm, [rip+disp32] / movsd [rip+disp32], xmm
+// against a section symbol (float constants, globals).
+pulse lys_movsd_load_section(ctx: mut_ref LysCtx, xmm: int, section: str, off: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 16)
+    lys_modrm(ctx, 0, xmm, LYS_RBP)
+    lys_reloc_here(ctx, LYS_R_PC32, section, off - 4)
+    lys_e32(ctx, 0)
+    return ctx.text.len()
+}
+
+pulse lys_movsd_store_section(ctx: mut_ref LysCtx, xmm: int, section: str, off: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, 17)
+    lys_modrm(ctx, 0, xmm, LYS_RBP)
+    lys_reloc_here(ctx, LYS_R_PC32, section, off - 4)
+    lys_e32(ctx, 0)
+    return ctx.text.len()
+}
+
+// movq rax, xmm0 / movq xmm0, rax (bit-preserving moves
+// for the expression stack and float negation).
+pulse lys_movq_rax_xmm0(ctx: mut_ref LysCtx) -> int {
+    lys_e(ctx, 102)
+    lys_e(ctx, 72)
+    lys_e(ctx, 15)
+    lys_e(ctx, 126)
+    lys_modrm(ctx, 3, 0, LYS_RAX)
+    return ctx.text.len()
+}
+
+pulse lys_movq_xmm0_rax(ctx: mut_ref LysCtx) -> int {
+    lys_e(ctx, 102)
+    lys_e(ctx, 72)
+    lys_e(ctx, 15)
+    lys_e(ctx, 110)
+    lys_modrm(ctx, 3, 0, LYS_RAX)
+    return ctx.text.len()
+}
+
+// addsd/subsd/mulsd/divsd xmm0, xmm1 (opcode 58/5C/59/5E).
+pulse lys_sse_op(ctx: mut_ref LysCtx, opcode: int) -> int {
+    lys_e(ctx, 242)
+    lys_e(ctx, 15)
+    lys_e(ctx, opcode)
+    lys_modrm(ctx, 3, 0, 1)
+    return ctx.text.len()
+}
+
+// ucomisd xmm0, xmm1, then setcc with the unordered (NaN)
+// case masked out through PF: every ordered comparison and
+// == are false for NaN, != is true, exactly as C and stage
+// 0 evaluate them. The second setcc writes cl, which is
+// dead at this point in every caller.
+pulse lys_float_cmp(ctx: mut_ref LysCtx, cond: int, unordered_true: int) -> int {
+    lys_e(ctx, 102)
+    lys_e(ctx, 15)
+    lys_e(ctx, 46)
+    lys_modrm(ctx, 3, 0, 1)
+    lys_e(ctx, 15)
+    lys_e(ctx, 144 + cond)
+    lys_modrm(ctx, 3, 0, LYS_RAX)
+    lys_e(ctx, 15)
+    if unordered_true == 1 {
+        // setp cl; or al, cl
+        lys_e(ctx, 154)
+        lys_modrm(ctx, 3, 0, LYS_RCX)
+        lys_e(ctx, 8)
+        lys_modrm(ctx, 3, LYS_RCX, LYS_RAX)
+    } else {
+        // setnp cl; and al, cl
+        lys_e(ctx, 155)
+        lys_modrm(ctx, 3, 0, LYS_RCX)
+        lys_e(ctx, 32)
+        lys_modrm(ctx, 3, LYS_RCX, LYS_RAX)
+    }
+    lys_e(ctx, 15)
+    lys_e(ctx, 182)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    return ctx.text.len()
+}
+
+// ---- function framing ----------------------------------------
+
+// Register a function in the table and return its index.
+pulse lys_register_fn(ctx: mut_ref LysCtx, sym: str, is_global: int) -> int {
+    ctx.fn_sym.push(sym)
+    ctx.fn_off.push(-1)
+    ctx.fn_size.push(0)
+    ctx.fn_global.push(is_global)
+    return ctx.fn_sym.len() - 1
+}
+
+// Begin emitting a function: record its offset, align the
+// entry to 16 bytes with int3 padding.
+pulse lys_begin_fn(ctx: mut_ref LysCtx, fn_index: int) -> int {
+    while ctx.text.len() % 16 != 0 { lys_e(ctx, 204) }
+    ctx.fn_off.set(fn_index, ctx.text.len())
+    return fn_index
+}
+
+pulse lys_end_fn(ctx: mut_ref LysCtx, fn_index: int) -> int {
+    ctx.fn_size.set(fn_index, ctx.text.len() - ctx.fn_off.get(fn_index))
+    return fn_index
+}
+
+// Standard prologue with a patchable frame size:
+// push rbp; mov rbp, rsp; sub rsp, imm32.
+pulse lys_prologue(ctx: mut_ref LysCtx) -> int {
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_e(ctx, 72)
+    lys_e(ctx, 129)
+    lys_modrm(ctx, 3, 5, LYS_RSP)
+    ctx.frame_patch = ctx.text.len()
+    lys_e32(ctx, 0)
+    ctx.next_slot = 0
+    ctx.depth = 0
+    return ctx.frame_patch
+}
+
+// leave; ret, patching the frame size to the slots used.
+pulse lys_epilogue(ctx: mut_ref LysCtx) -> int {
+    shadow frame: int = ctx.next_slot * 8
+    if frame % 16 != 0 { frame += 8 }
+    if ctx.frame_patch >= 0 {
+        lys_set32(ctx.text, ctx.frame_patch, frame)
+    }
+    lys_e(ctx, 201)
+    lys_e(ctx, 195)
+    return ctx.text.len()
+}
+
+// ---- runtime helpers -----------------------------------------
+// Small hand-emitted routines over libc, emitted only when
+// reached. Each keeps rsp 16-byte aligned at its own call
+// sites by construction (the push counts are spelled out).
+
+// __xp_lysogen_strcat(a, b) -> malloc'd a+b. Strings are
+// never freed: a str value in this backend is a C string
+// pointer with program lifetime, the same leak-by-design
+// the stage-0 scalar subset accepts until the runtime
+// string type lands in this backend.
+pulse lys_emit_strcat_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_strcat)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_push_reg(ctx, 13)
+    lys_sub_rsp(ctx, 8)
+    // rbx = a, r12 = b, r13 = strlen(a) then the buffer.
+    lys_mov_rr(ctx, LYS_RBX, LYS_RDI)
+    lys_mov_rr(ctx, 12, LYS_RSI)
+    lys_call_extern(ctx, "strlen")
+    lys_mov_rr(ctx, 13, LYS_RAX)
+    lys_mov_rr(ctx, LYS_RDI, 12)
+    lys_call_extern(ctx, "strlen")
+    lys_rr(ctx, 1, LYS_RAX, 13)
+    // lea rdi, [rax+1]
+    lys_e(ctx, 72)
+    lys_e(ctx, 141)
+    lys_modrm(ctx, 1, LYS_RDI, LYS_RAX)
+    lys_e(ctx, 1)
+    lys_call_extern(ctx, "malloc")
+    lys_mov_rr(ctx, 13, LYS_RAX)
+    lys_mov_rr(ctx, LYS_RDI, 13)
+    lys_mov_rr(ctx, LYS_RSI, LYS_RBX)
+    lys_call_extern(ctx, "strcpy")
+    lys_mov_rr(ctx, LYS_RDI, 13)
+    lys_mov_rr(ctx, LYS_RSI, 12)
+    lys_call_extern(ctx, "strcat")
+    lys_mov_rr(ctx, LYS_RAX, 13)
+    lys_add_rsp(ctx, 8)
+    lys_pop_reg(ctx, 13)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_strcat)
+    return 0
+}
+
+// __xp_lysogen_fmt_int(v) -> malloc'd "%lld" text, for
+// f-string interpolation (beam prints through printf
+// directly and needs no buffer).
+pulse lys_emit_fmt_int_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_fmt_int)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_mov_rr(ctx, 12, LYS_RDI)
+    lys_mov_imm32(ctx, LYS_RDI, 32)
+    lys_call_extern(ctx, "malloc")
+    lys_mov_rr(ctx, LYS_RBX, LYS_RAX)
+    lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+    lys_mov_imm32(ctx, LYS_RSI, 32)
+    lys_lea_section(ctx, LYS_RDX, ".rodata", lys_pool_text(ctx, "%lld"))
+    lys_mov_rr(ctx, LYS_RCX, 12)
+    // xor eax, eax: no vector arguments for snprintf.
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_call_extern(ctx, "snprintf")
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_fmt_int)
+    return 0
+}
+
+// __xp_lysogen_fmt_float(v) -> malloc'd "%g" text. %g is
+// the formatting stage 0's beam and f-strings produce
+// (default ostringstream precision), so both paths print
+// byte-identical digits.
+pulse lys_emit_fmt_float_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_fmt_float)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_push_reg(ctx, LYS_RBX)
+    lys_push_reg(ctx, 12)
+    lys_movq_rax_xmm0(ctx)
+    lys_mov_rr(ctx, 12, LYS_RAX)
+    lys_mov_imm32(ctx, LYS_RDI, 64)
+    lys_call_extern(ctx, "malloc")
+    lys_mov_rr(ctx, LYS_RBX, LYS_RAX)
+    lys_mov_rr(ctx, LYS_RDI, LYS_RAX)
+    lys_mov_imm32(ctx, LYS_RSI, 64)
+    lys_lea_section(ctx, LYS_RDX, ".rodata", lys_pool_text(ctx, "%g"))
+    lys_mov_rr(ctx, LYS_RAX, 12)
+    lys_movq_xmm0_rax(ctx)
+    // mov eax, 1: one vector argument for snprintf.
+    lys_mov_imm32(ctx, LYS_RAX, 1)
+    lys_call_extern(ctx, "snprintf")
+    lys_mov_rr(ctx, LYS_RAX, LYS_RBX)
+    lys_pop_reg(ctx, 12)
+    lys_pop_reg(ctx, LYS_RBX)
+    lys_pop_reg(ctx, LYS_RBP)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_fmt_float)
+    return 0
+}
+
+// __xp_lysogen_panic_div0(): stage 0's division-by-zero
+// contract -- `panic: division by zero` on stderr, exit
+// 101. stdout is flushed first so combined capture keeps
+// program output ahead of the panic line, as stage 0's
+// synchronised streams do.
+pulse lys_emit_panic_helper(ctx: mut_ref LysCtx) -> int {
+    lys_begin_fn(ctx, ctx.fn_panic)
+    lys_push_reg(ctx, LYS_RBP)
+    lys_mov_rr(ctx, LYS_RBP, LYS_RSP)
+    lys_load_got(ctx, LYS_RDI, "stdout")
+    lys_call_extern(ctx, "fflush")
+    lys_load_got(ctx, LYS_RDI, "stderr")
+    lys_lea_section(ctx, LYS_RSI, ".rodata", lys_pool_text(ctx, "panic: division by zero\n"))
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_call_extern(ctx, "fprintf")
+    lys_mov_imm32(ctx, LYS_RDI, 101)
+    lys_call_extern(ctx, "exit")
+    lys_e(ctx, 201)
+    lys_e(ctx, 195)
+    lys_end_fn(ctx, ctx.fn_panic)
+    return 0
+}
