@@ -1,0 +1,448 @@
+// xpcompiler_linker/platform -- target platform facts and
+// the synthesized startup code.
+//
+// The linker targets ELF executables (ET_EXEC) for Linux
+// glibc/musl, Android, FreeBSD, NetBSD and OpenBSD:
+// AArch64 for every platform, x86_64 for Linux. Each
+// platform fixes the PT_INTERP loader, default DT_NEEDED
+// sonames, EI_OSABI, identity PT_NOTEs and the _start
+// stub that hands main to the platform libc entry
+// (__libc_start_main / __libc_init / __libc_start1 / the
+// synthesized NetBSD CRT / _csu_finish), with init/fini
+// array walkers. This is stage 0's platform table
+// (docs/xcu-format.md) as data plus code synthesis; the
+// walkers run init forward and fini in reverse, skipping
+// 0/1 sentinels, on the platforms whose start path owns
+// the arrays (Linux); elsewhere rtld runs them through
+// DT_INIT_ARRAY/DT_FINI_ARRAY.
+
+// Parse a platform name or a target triple containing one.
+// -1 when nothing matches.
+pulse lnk_parse_platform(name: str) -> int {
+    if str_contains(name, "freebsd") { return LNK_PLATFORM_FREEBSD }
+    if str_contains(name, "netbsd") { return LNK_PLATFORM_NETBSD }
+    if str_contains(name, "openbsd") { return LNK_PLATFORM_OPENBSD }
+    if str_contains(name, "android") { return LNK_PLATFORM_ANDROID }
+    if str_contains(name, "musl") { return LNK_PLATFORM_LINUX_MUSL }
+    if str_contains(name, "linux") || str_contains(name, "glibc") || str_contains(name, "gnu") {
+        return LNK_PLATFORM_LINUX_GNU
+    }
+    return -1
+}
+
+pulse lnk_platform_name(platform: int) -> str {
+    if platform == LNK_PLATFORM_LINUX_MUSL { return "linux-musl" }
+    if platform == LNK_PLATFORM_ANDROID { return "android" }
+    if platform == LNK_PLATFORM_FREEBSD { return "freebsd" }
+    if platform == LNK_PLATFORM_NETBSD { return "netbsd" }
+    if platform == LNK_PLATFORM_OPENBSD { return "openbsd" }
+    return "linux-gnu"
+}
+
+pulse lnk_platform_is_linux(platform: int) -> bool {
+    return platform == LNK_PLATFORM_LINUX_GNU || platform == LNK_PLATFORM_LINUX_MUSL
+}
+
+pulse lnk_platform_interp(platform: int, aarch64: bool) -> str {
+    if platform == LNK_PLATFORM_ANDROID { return "/system/bin/linker64" }
+    if platform == LNK_PLATFORM_FREEBSD { return "/libexec/ld-elf.so.1" }
+    if platform == LNK_PLATFORM_NETBSD { return "/libexec/ld.elf_so" }
+    if platform == LNK_PLATFORM_OPENBSD { return "/usr/libexec/ld.so" }
+    if platform == LNK_PLATFORM_LINUX_MUSL {
+        if aarch64 { return "/lib/ld-musl-aarch64.so.1" }
+        return "/lib/ld-musl-x86_64.so.1"
+    }
+    if aarch64 { return "/lib/ld-linux-aarch64.so.1" }
+    return "/lib64/ld-linux-x86-64.so.2"
+}
+
+pulse lnk_platform_osabi(platform: int) -> int {
+    if platform == LNK_PLATFORM_FREEBSD { return 9 }
+    if platform == LNK_PLATFORM_NETBSD { return 2 }
+    if platform == LNK_PLATFORM_OPENBSD { return 12 }
+    return 0
+}
+
+// The libc entry symbol _start calls through the PLT
+// (NetBSD/OpenBSD add their CRT helpers in resolve.xh).
+pulse lnk_platform_entry_symbol(platform: int) -> str {
+    if platform == LNK_PLATFORM_ANDROID { return "__libc_init" }
+    if platform == LNK_PLATFORM_FREEBSD { return "__libc_start1" }
+    if platform == LNK_PLATFORM_NETBSD { return "_rtld_setup" }
+    if platform == LNK_PLATFORM_OPENBSD { return "_csu_finish" }
+    return "__libc_start_main"
+}
+
+// Identity PT_NOTE bytes. FreeBSD also gets the NOINIT
+// note: the synthesized CRT does not call _init or the
+// init array itself, rtld does. Descriptor versions are
+// stated minimums: FreeBSD 13.0, NetBSD 9.0.
+pulse lnk_platform_notes(platform: int) -> Vec<int> {
+    shadow notes: Vec<int> = spawn Vec<int> {}
+    if platform == LNK_PLATFORM_FREEBSD {
+        lnk_push_note(notes, "FreeBSD", 1, 1300000)
+        lnk_push_note(notes, "FreeBSD", 2, 0)
+    } else { if platform == LNK_PLATFORM_NETBSD {
+        lnk_push_note(notes, "NetBSD", 1, 900000000)
+    } else { if platform == LNK_PLATFORM_OPENBSD {
+        lnk_push_note(notes, "OpenBSD", 1, 0)
+    } } }
+    return notes
+}
+
+pulse lnk_push_note(notes: mut_ref Vec<int>, owner: str, note_type: int, desc: int) -> int {
+    lys_b32(notes, owner.len() + 1)
+    lys_b32(notes, 4)
+    lys_b32(notes, note_type)
+    shadow i: int = 0
+    while i < owner.len() {
+        notes.push(lnk_byte(owner, i))
+        i += 1
+    }
+    notes.push(0)
+    while notes.len() % 4 != 0 { notes.push(0) }
+    lys_b32(notes, desc)
+    return notes.len()
+}
+
+// Default DT_NEEDED for the platform. OpenBSD sonames are
+// versioned per release and never invented: discovered in
+// the sysroot dirs or a loud error naming the requirement.
+pulse lnk_platform_needed(ctx: mut_ref LinkCtx) -> Vec<str> {
+    shadow needed: Vec<str> = spawn Vec<str> {}
+    atom platform: int = ctx.opts.platform
+    if platform == LNK_PLATFORM_LINUX_GNU {
+        needed.push("libc.so.6")
+        needed.push("libm.so.6")
+    } else { if platform == LNK_PLATFORM_LINUX_MUSL {
+        if ctx.aarch64 { needed.push("libc.musl-aarch64.so.1") } else { needed.push("libc.musl-x86_64.so.1") }
+    } else { if platform == LNK_PLATFORM_ANDROID {
+        needed.push("libc.so")
+        needed.push("libm.so")
+        needed.push("libdl.so")
+    } else { if platform == LNK_PLATFORM_FREEBSD {
+        needed.push("libc.so.7")
+        needed.push("libm.so.5")
+        needed.push("libthr.so.3")
+    } else { if platform == LNK_PLATFORM_NETBSD {
+        needed.push("libc.so.12")
+        needed.push("libm.so.0")
+        needed.push("libpthread.so.1")
+    } else {
+        atom libc: str = lnk_versioned_soname(ctx.opts.sysroot_dirs, "libc")
+        atom libm: str = lnk_versioned_soname(ctx.opts.sysroot_dirs, "libm")
+        if libc == "" || libm == "" {
+            lnk_fail(ctx, "lysogen link: OpenBSD target needs versioned libc/libm sonames for the target release: pass --needed=libc.so.<major>.<minor> --needed=libm.so.<major>.<minor>, or add the target sysroot lib dir with -L so they can be discovered (not found under the -L dirs)")
+            return needed
+        }
+        needed.push(libc)
+        needed.push(libm)
+    } } } } }
+    return needed
+}
+
+pulse lnk_sysv_hash(name: str) -> int {
+    shadow h: int = 0
+    shadow i: int = 0
+    while i < name.len() {
+        h = ((h << 4) + lnk_byte(name, i)) & 4294967295
+        atom g: int = h & 4026531840
+        if g != 0 { h = h ^ (g >> 24) }
+        h = h & ~g & 4294967295
+        i += 1
+    }
+    return h
+}
+
+// ---- AArch64 outline-atomic helpers -------------------------
+// __aarch64_cas*/swp*/ldadd*/ldclr*/ldeor*/ldset* (sizes
+// 1/2/4/8, all orderings) live in libgcc/compiler-rt, not
+// libc; leaving them dynamic produces an executable that
+// fails at load, so the linker synthesizes LL/SC loops.
+// Empty result = not a helper this linker synthesizes; the
+// caller fails loudly naming the libgcc-archive route.
+pulse lnk_atomic_helper(name: str) -> Vec<int> {
+    shadow empty: Vec<int> = spawn Vec<int> {}
+    if !str_starts_with(name, "__aarch64_") { return empty }
+    shadow rest: str = name.slice(10, name.len())
+    shadow op: str = ""
+    shadow ops: Vec<str> = spawn Vec<str> {}
+    ops.push("cas")
+    ops.push("swp")
+    ops.push("ldadd")
+    ops.push("ldclr")
+    ops.push("ldeor")
+    ops.push("ldset")
+    shadow i: int = 0
+    while i < ops.len() {
+        if str_starts_with(rest, ops.get(i)) { op = ops.get(i) }
+        i += 1
+    }
+    if op == "" { return empty }
+    rest = rest.slice(op.len(), rest.len())
+    if rest.len() == 0 { return empty }
+    atom size: int = lnk_byte(rest, 0) - 48
+    if size != 1 && size != 2 && size != 4 && size != 8 { return empty }
+    atom order: str = rest.slice(1, rest.len())
+    atom acq: bool = order == "_acquire" || order == "_acq_rel"
+    atom rel: bool = order == "_release" || order == "_acq_rel"
+    if !acq && !rel && order != "_relax" { return empty }
+    shadow szbits: int = 3
+    if size == 1 { szbits = 0 }
+    if size == 2 { szbits = 1 }
+    if size == 4 { szbits = 2 }
+    atom wide: bool = size == 8
+    shadow words: Vec<int> = spawn Vec<int> {}
+    if op == "cas" {
+        // x0=expected x1=desired x2=ptr -> x0=old
+        words.push(lnk_ldxr(szbits, acq, 3, 2))
+        shadow cmp_word: int = 0x6B000000
+        if wide { cmp_word = 0xEB000000 }
+        words.push(cmp_word | 96 | 31)
+        words.push(0x54000001 | 160)
+        words.push(lnk_stxr(szbits, rel, 4, 1, 2))
+        words.push(0x35000004 | ((4294967292 & 524287) << 5))
+        if wide { words.push(0xAA0303E0) } else { words.push(0x2A0303E0) }
+        words.push(0xD65F03C0)
+        words.push(0xD5033F5F)
+        if wide { words.push(0xAA0303E0) } else { words.push(0x2A0303E0) }
+        words.push(0xD65F03C0)
+    } else {
+        // x0=value x1=ptr -> x0=old
+        words.push(lnk_ldxr(szbits, acq, 3, 1))
+        shadow alu: int = 0xAA0003E5
+        if op == "ldadd" { alu = 0x8B000065 }
+        if op == "ldclr" { alu = 0x8A200065 }
+        if op == "ldeor" { alu = 0xCA000065 }
+        if op == "ldset" { alu = 0xAA000065 }
+        if !wide { alu = alu & 2147483647 }
+        if op == "swp" && !wide { alu = 0x2A0003E5 }
+        words.push(alu)
+        words.push(lnk_stxr(szbits, rel, 4, 5, 1))
+        words.push(0x35000004 | ((4294967293 & 524287) << 5))
+        if wide { words.push(0xAA0303E0) } else { words.push(0x2A0303E0) }
+        words.push(0xD65F03C0)
+    }
+    shadow bytes: Vec<int> = spawn Vec<int> {}
+    i = 0
+    while i < words.len() {
+        lys_b32(bytes, words.get(i))
+        i += 1
+    }
+    return bytes
+}
+
+pulse lnk_ldxr(szbits: int, acq: bool, rt: int, rn: int) -> int {
+    shadow word: int = (szbits << 30) | 0x085F7C00
+    if acq { word = word | 32768 }
+    return word | (rn << 5) | rt
+}
+
+pulse lnk_stxr(szbits: int, rel: bool, rs: int, rt: int, rn: int) -> int {
+    shadow word: int = (szbits << 30) | 0x08007C00
+    if rel { word = word | 32768 }
+    return word | (rs << 16) | (rn << 5) | rt
+}
+
+// ---- synthesized _start + walkers ---------------------------
+// Fixups record (offset, kind, target); targets are
+// "@main", "@init_walker", "@fini_walker", "@structors",
+// "@environ", "@__progname", "@__ps_strings", "@empty",
+// the array-bound names, "_init"/"_fini", or a PLT symbol.
+
+pulse lnk_start_fixup(ctx: mut_ref LinkCtx, offset: int, kind: int, target: str) -> int {
+    ctx.start_fix_off.push(offset)
+    ctx.start_fix_kind.push(kind)
+    ctx.start_fix_target.push(target)
+    return ctx.start_fix_off.len()
+}
+
+pulse lnk_push_bytes(code: mut_ref Vec<int>, bytes: ref Vec<int>) -> int {
+    shadow i: int = 0
+    while i < bytes.len() {
+        code.push(bytes.get(i))
+        i += 1
+    }
+    return code.len()
+}
+
+pulse lnk_build_start(ctx: mut_ref LinkCtx, has_init_fn: bool, has_fini_fn: bool) -> int {
+    atom rtld_arrays: bool = !lnk_platform_is_linux(ctx.opts.platform)
+    if !ctx.aarch64 {
+        lnk_build_start_x86(ctx, has_init_fn, has_fini_fn, rtld_arrays)
+    } else {
+        lnk_build_start_arm(ctx, has_init_fn, has_fini_fn, rtld_arrays)
+    }
+    return ctx.start_code.len()
+}
+
+pulse lnk_build_start_x86(ctx: mut_ref LinkCtx, has_init_fn: bool, has_fini_fn: bool, rtld_arrays: bool) -> int {
+    // Linux glibc/musl x86_64 _start: mov r9,rdx
+    // (rtld_fini); xor ebp,ebp; pop rsi (argc); mov
+    // rdx,rsp (argv); and rsp,-16; push rax; push rsp;
+    // lea r8,[fini]; lea rcx,[init]; lea rdi,[main];
+    // call __libc_start_main@plt; hlt.
+    shadow code: Vec<int> = spawn Vec<int> {}
+    shadow head: Vec<int> = spawn Vec<int> {}
+    head.push(73)
+    head.push(137)
+    head.push(209)
+    head.push(49)
+    head.push(237)
+    head.push(94)
+    head.push(72)
+    head.push(137)
+    head.push(226)
+    head.push(72)
+    head.push(131)
+    head.push(228)
+    head.push(240)
+    head.push(80)
+    head.push(84)
+    lnk_push_bytes(code, head)
+    lnk_x86_lea_fixup(ctx, code, 76, 141, 5, "@fini_walker")
+    lnk_x86_lea_fixup(ctx, code, 72, 141, 13, "@init_walker")
+    lnk_x86_lea_fixup(ctx, code, 72, 141, 61, "@main")
+    code.push(232)
+    lnk_start_fixup(ctx, code.len(), 0, "__libc_start_main")
+    lys_b32(code, 0)
+    code.push(244)
+    ctx.start_code = code
+    ctx.init_off = lnk_x86_walker(ctx, false, has_init_fn, rtld_arrays)
+    ctx.fini_off = lnk_x86_walker(ctx, true, has_fini_fn, rtld_arrays)
+    return ctx.start_code.len()
+}
+
+pulse lnk_x86_lea_fixup(ctx: mut_ref LinkCtx, code: mut_ref Vec<int>, rex: int, opcode: int, modrm: int, target: str) -> int {
+    code.push(rex)
+    code.push(opcode)
+    code.push(modrm)
+    lnk_start_fixup(ctx, code.len(), 0, target)
+    lys_b32(code, 0)
+    return code.len()
+}
+
+pulse lnk_x86_walker(ctx: mut_ref LinkCtx, fini: bool, has_fn: bool, rtld_arrays: bool) -> int {
+    shadow code: Vec<int> = ctx.start_code
+    atom base: int = code.len()
+    // push rbx; push r12; sub rsp,8 (call alignment)
+    shadow prologue: Vec<int> = spawn Vec<int> {}
+    prologue.push(83)
+    prologue.push(65)
+    prologue.push(84)
+    prologue.push(72)
+    prologue.push(131)
+    prologue.push(236)
+    prologue.push(8)
+    lnk_push_bytes(code, prologue)
+    if !fini && has_fn && !rtld_arrays {
+        code.push(232)
+        lnk_start_fixup(ctx, code.len(), 0, "_init")
+        lys_b32(code, 0)
+    }
+    shadow start_target: str = "@init_array_start"
+    shadow end_target: str = "@init_array_end"
+    if fini {
+        start_target = "@fini_array_start"
+        end_target = "@fini_array_end"
+    }
+    lnk_x86_lea_fixup(ctx, code, 72, 141, 29, start_target)
+    lnk_x86_lea_fixup(ctx, code, 76, 141, 37, end_target)
+    // Branch displacements land exactly on the loop-head
+    // cmp at body offset 0.
+    shadow body: Vec<int> = spawn Vec<int> {}
+    if !fini {
+        // loop: cmp rbx,r12; jae done; mov rcx,[rbx]; test
+        // rcx,rcx; jz next; cmp rcx,1; je next; call rcx;
+        // next: add rbx,8; jmp loop; done: add rsp,8; pop
+        // r12; pop rbx; ret
+        body.push(76)
+        body.push(57)
+        body.push(227)
+        body.push(115)
+        body.push(22)
+        body.push(72)
+        body.push(139)
+        body.push(11)
+        body.push(72)
+        body.push(133)
+        body.push(201)
+        body.push(116)
+        body.push(8)
+        body.push(72)
+        body.push(131)
+        body.push(249)
+        body.push(1)
+        body.push(116)
+        body.push(3)
+        body.push(255)
+        body.push(209)
+        body.push(72)
+        body.push(131)
+        body.push(195)
+        body.push(8)
+        body.push(235)
+        body.push(229)
+        body.push(72)
+        body.push(131)
+        body.push(196)
+        body.push(8)
+        body.push(65)
+        body.push(92)
+        body.push(91)
+        body.push(195)
+    } else {
+        // loop: cmp rbx,r12; jae done; sub r12,8; mov
+        // rcx,[r12]; test rcx,rcx; jz loop; cmp rcx,1; je
+        // loop; call rcx; jmp loop; done: [call _fini]; add
+        // rsp,8; pop r12; pop rbx; ret
+        body.push(76)
+        body.push(57)
+        body.push(227)
+        body.push(115)
+        body.push(24)
+        body.push(73)
+        body.push(131)
+        body.push(236)
+        body.push(8)
+        body.push(73)
+        body.push(139)
+        body.push(12)
+        body.push(36)
+        body.push(72)
+        body.push(133)
+        body.push(201)
+        body.push(116)
+        body.push(238)
+        body.push(72)
+        body.push(131)
+        body.push(249)
+        body.push(1)
+        body.push(116)
+        body.push(233)
+        body.push(255)
+        body.push(209)
+        body.push(235)
+        body.push(229)
+    }
+    lnk_push_bytes(code, body)
+    if fini {
+        if has_fn && !rtld_arrays {
+            code.push(232)
+            lnk_start_fixup(ctx, code.len(), 0, "_fini")
+            lys_b32(code, 0)
+        }
+        shadow epilogue: Vec<int> = spawn Vec<int> {}
+        epilogue.push(72)
+        epilogue.push(131)
+        epilogue.push(196)
+        epilogue.push(8)
+        epilogue.push(65)
+        epilogue.push(92)
+        epilogue.push(91)
+        epilogue.push(195)
+        lnk_push_bytes(code, epilogue)
+    }
+    ctx.start_code = code
+    return base
+}
