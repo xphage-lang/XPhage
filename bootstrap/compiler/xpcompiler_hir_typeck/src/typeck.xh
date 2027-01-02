@@ -94,6 +94,18 @@ pulse tc_type_text(ctx: mut_ref TypeCtx, text: str) -> int {
 // parameter is XP2013, everything else XP2065.
 pulse tc_expect(ctx: mut_ref TypeCtx, expected: int, actual: int, node: ref Node, what: str, generic: bool, diags: mut_ref Vec<Diag>) -> bool {
     if expected < 0 || actual < 0 { return true }
+    // Two distinct type parameters of the declaration being
+    // checked (a generic method's `spawn Box<U> { v: self.v }`
+    // where self.v is the impl's T): stage 0 checks a generic
+    // body once, generically, and the instantiation decides
+    // whether they agree -- deferring here is what lets a
+    // method parameter be bound by its closure argument at
+    // the call site. Monomorphisation stamps the concrete
+    // body, where a genuine disagreement is a concrete
+    // mismatch in the emitted program, never silent.
+    atom expected_kind: int = ctx.infer.tys.get(infer_resolve(ctx.infer, expected)).kind
+    atom actual_kind: int = ctx.infer.tys.get(infer_resolve(ctx.infer, actual)).kind
+    if expected_kind == TY_PARAM && actual_kind == TY_PARAM { return true }
     atom expected_text: str = infer_render(ctx.infer, expected)
     atom actual_text: str = infer_render(ctx.infer, actual)
     if infer_unify(ctx.infer, expected, actual) { return true }
@@ -130,12 +142,26 @@ pulse tc_arg_nodes(nodes: ref Vec<Node>, first: int, out: mut_ref Vec<int>) -> i
 // Check call arguments against parameter types, propagating
 // each parameter type as the argument's expected type.
 pulse tc_check_args(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, arg_nodes: ref Vec<int>, param_tys: ref Vec<int>, generic: bool, diags: mut_ref Vec<Diag>) -> int {
+    shadow none: Vec<int> = spawn Vec<int> {}
+    return tc_check_args_skip(ctx, nodes, arg_nodes, param_tys, generic, none, diags)
+}
+
+// As tc_check_args, but argument positions in `skip` were
+// already diagnosed by the caller (a closure parameter
+// shape conflict, XP2065) and take no second diagnostic.
+pulse tc_check_args_skip(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, arg_nodes: ref Vec<int>, param_tys: ref Vec<int>, generic: bool, skip: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
     shadow i: int = 0
     while i < arg_nodes.len() {
         shadow expected: int = -1
         if i < param_tys.len() { expected = param_tys.get(i) }
         atom arg_ty: int = tc_expr(ctx, nodes, arg_nodes.get(i), expected, diags)
-        if expected >= 0 {
+        shadow skipped: bool = false
+        shadow si: int = 0
+        while si < skip.len() {
+            if skip.get(si) == i { skipped = true }
+            si += 1
+        }
+        if expected >= 0 && !skipped {
             tc_expect(ctx, expected, arg_ty, nodes.get(arg_nodes.get(i)), "argument", generic, diags)
         }
         i += 1
@@ -348,7 +374,22 @@ pulse tc_stmt(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, diags: mut_r
         return 1
     }
     if node.kind == ND_EXPR_STMT {
-        if node.a >= 0 { tc_expr(ctx, nodes, node.a, -1, diags) }
+        if node.a >= 0 {
+            atom arg_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
+            if node.text == "beam" {
+                // Stage 0's beam contract: only numbers, bool,
+                // char and str print directly (XP2073), and a
+                // closure has no printable value (XP2067).
+                atom resolved: int = infer_resolve(ctx.infer, arg_ty)
+                atom arg_kind: int = ctx.infer.tys.get(resolved).kind
+                atom head: str = infer_head(ctx.infer, resolved)
+                if arg_kind == TY_FN {
+                    diag_emit(diags, "XP2067", "a closure cannot be beamed: it has no printable value", node.lo, node.hi)
+                } else { if arg_kind == TY_TUPLE || (head != "" && head != "str" && head != "bool" && head != "char" && !ty_is_numeric_name(head) && !str_starts_with(head, "*")) {
+                    diag_emit(diags, "XP2073", f"a value of type `{infer_render(ctx.infer, resolved)}` cannot be beamed: only numbers, bool, char and str print directly", node.lo, node.hi)
+                } }
+            }
+        }
         return 1
     }
     // Anything else in statement position is an expression.
