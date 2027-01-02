@@ -1,0 +1,238 @@
+// xpcompiler_linker/emit -- executable layout and image
+// emission.
+//
+// Layout follows stage 0: an RX segment at 0x400000
+// (ELF header, program headers, interp, notes, hash,
+// dynsym, dynstr, rela, PLT, synthesized _start and
+// helpers, then input text/rodata), an RW segment on the
+// next page (GOT, dynamic, synthesized data, preinit/
+// init/fini arrays in priority order, data, TLS, bss,
+// commons and copy-relocation space). The image is built
+// as bytes in memory, input relocations are applied
+// against final addresses, and the file is written with
+// no section headers -- program headers only, as stage 0.
+
+atom LNK_BASE: int = 4194304
+
+pulse lnk_collect(ctx: mut_ref LinkCtx, kind: int) -> int {
+    shadow oi: int = 0
+    while oi < ctx.objects.len() {
+        atom obj: LinkObject = ctx.objects.get(oi)
+        shadow si: int = 0
+        while si < obj.sec_name.len() {
+            if obj.sec_kind.get(si) == kind && lnk_sec_size(obj, si) > 0 && ctx.sec_placed.get(oi).get(si) < 0 {
+                shadow placed: Vec<int> = ctx.sec_placed.get(oi)
+                placed.set(si, ctx.p_obj.len())
+                ctx.sec_placed.set(oi, placed)
+                ctx.p_obj.push(oi)
+                ctx.p_sec.push(si)
+                ctx.p_kind.push(kind)
+                ctx.p_addr.push(0)
+                ctx.p_size.push(lnk_sec_size(obj, si))
+                ctx.p_align.push(lnk_max(obj.sec_align.get(si), 1))
+                ctx.p_name.push(obj.sec_name.get(si))
+            }
+            si += 1
+        }
+        oi += 1
+    }
+    return ctx.p_obj.len()
+}
+
+// Collect .preinit_array/.init_array/.fini_array sections
+// (priority-suffixed names sort ascending by priority;
+// the unsuffixed section is priority 65535, last -- the
+// ELF linker-script convention) so the array bounds are
+// contiguous.
+pulse lnk_collect_named(ctx: mut_ref LinkCtx, base: str) -> int {
+    shadow cand_obj: Vec<int> = spawn Vec<int> {}
+    shadow cand_sec: Vec<int> = spawn Vec<int> {}
+    shadow cand_prio: Vec<int> = spawn Vec<int> {}
+    shadow oi: int = 0
+    while oi < ctx.objects.len() {
+        atom obj: LinkObject = ctx.objects.get(oi)
+        shadow si: int = 0
+        while si < obj.sec_name.len() {
+            atom name: str = obj.sec_name.get(si)
+            if lnk_sec_size(obj, si) > 0 && ctx.sec_placed.get(oi).get(si) < 0 {
+                shadow prio: int = -1
+                if name == base {
+                    prio = 65535
+                } else { if str_starts_with(name, f"{base}.") {
+                    atom suffix: str = name.slice(base.len() + 1, name.len())
+                    shadow value: int = 0
+                    shadow ok: bool = suffix.len() > 0
+                    shadow ci: int = 0
+                    while ci < suffix.len() {
+                        atom c: int = lnk_byte(suffix, ci)
+                        if c < 48 || c > 57 { ok = false }
+                        value = value * 10 + (c - 48)
+                        ci += 1
+                    }
+                    if ok { prio = value }
+                } }
+                if prio >= 0 {
+                    cand_obj.push(oi)
+                    cand_sec.push(si)
+                    cand_prio.push(prio)
+                }
+            }
+            si += 1
+        }
+        oi += 1
+    }
+    shadow i: int = 1
+    while i < cand_obj.len() {
+        atom key_obj: int = cand_obj.get(i)
+        atom key_sec: int = cand_sec.get(i)
+        atom key_prio: int = cand_prio.get(i)
+        shadow j: int = i - 1
+        while j >= 0 && cand_prio.get(j) > key_prio {
+            cand_obj.set(j + 1, cand_obj.get(j))
+            cand_sec.set(j + 1, cand_sec.get(j))
+            cand_prio.set(j + 1, cand_prio.get(j))
+            j -= 1
+        }
+        cand_obj.set(j + 1, key_obj)
+        cand_sec.set(j + 1, key_sec)
+        cand_prio.set(j + 1, key_prio)
+        i += 1
+    }
+    i = 0
+    while i < cand_obj.len() {
+        atom obj: LinkObject = ctx.objects.get(cand_obj.get(i))
+        atom si: int = cand_sec.get(i)
+        shadow placed: Vec<int> = ctx.sec_placed.get(cand_obj.get(i))
+        placed.set(si, ctx.p_obj.len())
+        ctx.sec_placed.set(cand_obj.get(i), placed)
+        ctx.p_obj.push(cand_obj.get(i))
+        ctx.p_sec.push(si)
+        ctx.p_kind.push(obj.sec_kind.get(si))
+        ctx.p_addr.push(0)
+        ctx.p_size.push(lnk_sec_size(obj, si))
+        ctx.p_align.push(lnk_max(obj.sec_align.get(si), 8))
+        ctx.p_name.push(obj.sec_name.get(si))
+        i += 1
+    }
+    return ctx.p_obj.len()
+}
+
+pulse lnk_section_addr(ctx: ref LinkCtx, oi: int, si: int) -> int {
+    atom placed: int = ctx.sec_placed.get(oi).get(si)
+    if placed < 0 { return 0 }
+    return ctx.p_addr.get(placed)
+}
+
+// Final address of a name: linker-defined, synthesized
+// helper, or global definition/common/copy. -1 when the
+// name has no definition in the link.
+pulse lnk_symbol_addr(ctx: ref LinkCtx, name: str) -> int {
+    shadow i: int = 0
+    while i < ctx.ld_name.len() {
+        if ctx.ld_name.get(i) == name { return ctx.ld_addr.get(i) }
+        i += 1
+    }
+    i = 0
+    while i < ctx.synth_helpers.len() {
+        if ctx.synth_helpers.get(i) == name { return ctx.synth_addr.get(i) }
+        i += 1
+    }
+    atom gi: int = lnk_global_index(ctx, name)
+    if gi < 0 { return -1 }
+    if ctx.g_common.get(gi) == 1 || ctx.g_is_copy.get(gi) == 1 {
+        return ctx.g_addr.get(gi)
+    }
+    return lnk_section_addr(ctx, ctx.g_obj.get(gi), ctx.g_sec.get(gi)) + ctx.g_value.get(gi)
+}
+
+pulse lnk_plt_entry(ctx: ref LinkCtx, name: str) -> int {
+    shadow index: int = 0
+    if ctx.plt_index.has(name) { index = ctx.plt_index.get(name) }
+    shadow slot: int = index
+    if !ctx.aarch64 { slot = slot + 1 }
+    return ctx.plt_addr + 16 * slot
+}
+
+// ---- image writers (addressed by virtual address) -----------
+
+pulse lnk_img_put(ctx: mut_ref LinkCtx, addr: int, bytes: ref Vec<int>) -> int {
+    shadow i: int = 0
+    while i < bytes.len() {
+        ctx.img.set(addr - LNK_BASE + i, bytes.get(i) & 255)
+        i += 1
+    }
+    return bytes.len()
+}
+
+pulse lnk_img_u16(ctx: mut_ref LinkCtx, addr: int, value: int) -> int {
+    shadow bytes: Vec<int> = spawn Vec<int> {}
+    lys_b16(bytes, value)
+    return lnk_img_put(ctx, addr, bytes)
+}
+
+pulse lnk_img_u32(ctx: mut_ref LinkCtx, addr: int, value: int) -> int {
+    shadow bytes: Vec<int> = spawn Vec<int> {}
+    lys_b32(bytes, value)
+    return lnk_img_put(ctx, addr, bytes)
+}
+
+pulse lnk_img_u64(ctx: mut_ref LinkCtx, addr: int, value: int) -> int {
+    shadow bytes: Vec<int> = spawn Vec<int> {}
+    lys_b64(bytes, value)
+    return lnk_img_put(ctx, addr, bytes)
+}
+
+pulse lnk_img_get_u32(ctx: ref LinkCtx, addr: int) -> int {
+    shadow value: int = 0
+    shadow i: int = 0
+    while i < 4 {
+        value = value | (ctx.img.get(addr - LNK_BASE + i) << (8 * i))
+        i += 1
+    }
+    return value
+}
+
+pulse lnk_img_rel32(ctx: mut_ref LinkCtx, field_addr: int, target: int) -> int {
+    return lnk_img_u32(ctx, field_addr, target - (field_addr + 4))
+}
+
+// AArch64 instruction patchers; "" or an error message.
+pulse lnk_patch_adrp(ctx: mut_ref LinkCtx, pc: int, target: int) -> str {
+    atom diff: int = (target & ~4095) - (pc & ~4095)
+    atom imm21: int = diff / 4096
+    if imm21 < -1048576 || imm21 >= 1048576 {
+        return "ADRP target out of range"
+    }
+    shadow insn: int = lnk_img_get_u32(ctx, pc) & 0x9F00001F
+    insn = insn | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5)
+    lnk_img_u32(ctx, pc, insn)
+    return ""
+}
+
+pulse lnk_patch_imm12(ctx: mut_ref LinkCtx, pc: int, value: int, scale: int) -> str {
+    atom lo: int = value & 4095
+    if lo % scale != 0 { return "lo12 target misaligned for scale" }
+    shadow insn: int = lnk_img_get_u32(ctx, pc) & ~(4095 << 10)
+    insn = insn | ((lo / scale) << 10)
+    lnk_img_u32(ctx, pc, insn)
+    return ""
+}
+
+pulse lnk_patch_call26(ctx: mut_ref LinkCtx, pc: int, target: int) -> str {
+    atom diff: int = target - pc
+    if diff & 3 != 0 { return "CALL26 target misaligned" }
+    atom imm26: int = diff / 4
+    if imm26 < -33554432 || imm26 >= 33554432 {
+        return "CALL26 target out of range (+/-128 MiB)"
+    }
+    shadow insn: int = lnk_img_get_u32(ctx, pc) & 0xFC000000
+    insn = insn | (imm26 & 0x3FFFFFF)
+    lnk_img_u32(ctx, pc, insn)
+    return ""
+}
+
+pulse lnk_patch_adrp_add(ctx: mut_ref LinkCtx, pc: int, target: int) -> str {
+    atom err: str = lnk_patch_adrp(ctx, pc, target)
+    if err != "" { return err }
+    return lnk_patch_imm12(ctx, pc + 4, target, 1)
+}
