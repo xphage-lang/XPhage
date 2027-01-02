@@ -27,9 +27,12 @@
 // loud error naming the construct; unreached declarations
 // are ignored, as stage 0's Lysogen does): int (i64), float
 // (f64, SSE2), bool, char (Unicode scalar in rax), str (C
-// string pointer), void, and forge/enum values (forge.xh /
+// string pointer), void, forge/enum values (forge.xh /
 // enum.xh: a heap ptr to 8-byte member slots, deep-copied
-// on every value store so copy semantics hold); pulses
+// on every value store so copy semantics hold) and
+// Vec/Map/Set containers (container.xh /
+// container_method.xh: a heap header over element words,
+// deep-copied the same way); pulses
 // with scalar/str parameters and returns under the System V
 // AMD64 ABI, recursion, explicit main() -> int and implicit
 // main, globals with constant initialisers in .data/.rodata
@@ -169,11 +172,24 @@ forge LysCtx {
     need_fmt_float: int = 0
     need_fmt_char: int = 0
     need_panic: int = 0
+    need_panic_msg: int = 0
     fn_strcat: int = -1
     fn_fmt_int: int = -1
     fn_fmt_float: int = -1
     fn_fmt_char: int = -1
     fn_panic: int = -1
+    fn_panic_msg: int = -1
+    // Per-type copy/assign/compare helper functions
+    // (forge.xh): requested keys ("copy|<ty>",
+    // "assign|<ty>", "cmp|<op>|<ty>") and their function
+    // table indices, registered at request time so a call
+    // site can patch to a helper not yet emitted. A heap
+    // value's copy/compare is a call to its type's helper,
+    // so a recursive type (Node { kids: Vec<Node> })
+    // generates one function per type instead of recursing
+    // forever at codegen time.
+    helper_keys: Vec<str>
+    helper_fns: Vec<int>
     fn_init: int = -1
     fn_wrap: int = -1
     has_main: int = 0
