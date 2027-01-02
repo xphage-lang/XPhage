@@ -230,6 +230,12 @@ pulse lys_scan_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
     if node.kind == ND_IDENT || node.kind == ND_FIELD {
         lys_collect_words(ctx, node.text)
     }
+    if node.kind == ND_IDENT {
+        // A named pulse as a value is reached exactly as
+        // a call callee is.
+        atom sig: int = lys_sig_index(ctx, node.text)
+        if sig >= 0 { ctx.sig_reach.set(sig, 1) }
+    }
     if node.kind == ND_STR {
         atom sources: Vec<str> = lys_fstring_sources(node.text)
         shadow i: int = 0
@@ -269,6 +275,11 @@ pulse lys_scan_expr(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         return 0
     }
     if node.kind == ND_CLOSURE {
+        shadow param: int = node.a
+        while param >= 0 {
+            lys_collect_words(ctx, nodes.get(param).aux)
+            param = nodes.get(param).c
+        }
         if node.b >= 0 && nodes.get(node.b).kind == ND_BLOCK {
             lys_scan_block(ctx, nodes, node.b)
         } else {
@@ -397,7 +408,7 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
             if ctx.error != "" { return 0 }
         }
         if node.a >= 0 {
-            atom init_ty: str = lys_expr(ctx, nodes, node.a)
+            atom init_ty: str = lys_expr_exp(ctx, nodes, node.a, ty)
             if ctx.error != "" { return 0 }
             if ty == "" { ty = init_ty }
             if ty == "" || ty == "void" {
@@ -431,7 +442,7 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
     }
     if node.kind == ND_RETURN {
         if node.a >= 0 {
-            atom value_ty: str = lys_expr(ctx, nodes, node.a)
+            atom value_ty: str = lys_expr_exp(ctx, nodes, node.a, ctx.ret_ty)
             if ctx.error != "" { return 0 }
             if ctx.ret_ty != "void" {
                 lys_convert(ctx, value_ty, ctx.ret_ty)
@@ -607,6 +618,7 @@ pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int
     lys_begin_fn(ctx, ctx.sig_fn.get(sig))
     lys_prologue(ctx)
     ctx.owner = name
+    ctx.in_fstring = 0
     ctx.ret_ty = ret_ty
     ctx.ret_label = lys_new_label(ctx)
     lys_scope_truncate(ctx, 0)
@@ -693,6 +705,7 @@ pulse lys_emit_init(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, top_items: ref Ve
     lys_begin_fn(ctx, ctx.fn_init)
     lys_prologue(ctx)
     ctx.owner = ""
+    ctx.in_fstring = 0
     ctx.ret_ty = "int"
     ctx.ret_label = lys_new_label(ctx)
     lys_scope_truncate(ctx, 0)
@@ -715,7 +728,7 @@ pulse lys_emit_init(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, top_items: ref Ve
         if node.kind == ND_ATOM || node.kind == ND_SHADOW {
             atom gidx: int = lys_global_index(ctx, node.text)
             if gidx >= 0 && ctx.glob_const.get(gidx) == 0 && node.a >= 0 {
-                atom init_ty: str = lys_expr(ctx, nodes, node.a)
+                atom init_ty: str = lys_expr_exp(ctx, nodes, node.a, ctx.glob_ty.get(gidx))
                 if ctx.error != "" { return 0 }
                 lys_convert(ctx, init_ty, ctx.glob_ty.get(gidx))
                 if ctx.error != "" { return 0 }
@@ -893,6 +906,30 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
         }
         i += 1
     }
+    // Flux bindings are live inside closures; a closure
+    // in flux (stage 0 XP2063) and a top-level closure
+    // beside pulse main (XP2061) fail loudly by name, as
+    // the XIL backend names them.
+    i = 0
+    while i < top_items.len() {
+        atom node = mono_nodes.get(top_items.get(i))
+        if node.kind == ND_SHADOW && (node.value == 1 || node.value == 3) {
+            ctx.flux_names.push(node.text)
+            if lys_is_closure_type(node.aux) || (node.a >= 0 && mono_nodes.get(node.a).kind == ND_CLOSURE) {
+                result.error = f"flux closure {node.text}"
+                return result
+            }
+        }
+        if ctx.has_main == 1 && (node.kind == ND_ATOM || node.kind == ND_SHADOW) && node.a >= 0 && mono_nodes.get(node.a).kind == ND_CLOSURE {
+            result.error = f"top-level closure {node.text} with pulse main"
+            return result
+        }
+        if ctx.has_main == 1 && (node.kind == ND_ATOM || node.kind == ND_SHADOW) && node.a >= 0 && mono_nodes.get(node.a).kind == ND_IDENT && lys_sig_index(ctx, mono_nodes.get(node.a).text) >= 0 {
+            result.error = f"top-level closure {node.text} with pulse main"
+            return result
+        }
+        i += 1
+    }
     // Reachability roots: explicit main, every global
     // initialiser, and beside no explicit main the
     // top-level statements. Then fixpoint over pulse
@@ -1047,8 +1084,25 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     if ctx.error == "" {
         lys_emit_wrapper(ctx, main_sig)
     }
-    if ctx.error == "" {
+    // Helpers, closure functions and queued pulses
+    // request each other (a closure body copies
+    // aggregates and calls pulses, a helper body creates
+    // a field-default closure), so alternate until every
+    // queue drains.
+    shadow draining: int = 1
+    while draining == 1 && ctx.error == "" {
         lys_emit_helpers(ctx, mono_nodes)
+        if ctx.error == "" {
+            lys_emit_closure_fns(ctx, mono_nodes)
+        }
+        while ctx.pulse_done < ctx.pulse_queue.len() && ctx.error == "" {
+            atom queued_sig: int = ctx.pulse_queue.get(ctx.pulse_done)
+            ctx.pulse_done += 1
+            lys_emit_pulse(ctx, mono_nodes, queued_sig)
+        }
+        if ctx.helper_done >= ctx.helper_keys.len() && ctx.clo_done >= ctx.clo_tys.len() && ctx.pulse_done >= ctx.pulse_queue.len() {
+            draining = 0
+        }
     }
     if ctx.error == "" && ctx.need_strcat == 1 {
         lys_emit_strcat_helper(ctx)
@@ -1106,11 +1160,10 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
 // src; compare: rdi lhs, rsi rhs -> rax bool) with its
 // own frame and scope.
 pulse lys_emit_helpers(ctx: mut_ref LysCtx, nodes: ref Vec<Node>) -> int {
-    shadow hi: int = 0
-    while hi < ctx.helper_keys.len() && ctx.error == "" {
-        atom key: str = ctx.helper_keys.get(hi)
-        atom fn_index: int = ctx.helper_fns.get(hi)
-        hi += 1
+    while ctx.helper_done < ctx.helper_keys.len() && ctx.error == "" {
+        atom key: str = ctx.helper_keys.get(ctx.helper_done)
+        atom fn_index: int = ctx.helper_fns.get(ctx.helper_done)
+        ctx.helper_done += 1
         shadow kind: str = ""
         shadow op: str = ""
         shadow ty: str = ""
@@ -1131,7 +1184,8 @@ pulse lys_emit_helpers(ctx: mut_ref LysCtx, nodes: ref Vec<Node>) -> int {
         }
         lys_begin_fn(ctx, fn_index)
         lys_prologue(ctx)
-        ctx.owner = ""
+        ctx.owner = "<helper>"
+        ctx.in_fstring = 0
         ctx.ret_ty = "void"
         ctx.ret_label = lys_new_label(ctx)
         lys_scope_truncate(ctx, 0)
