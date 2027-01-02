@@ -10,6 +10,21 @@
 // Vec/Map/Set/str method tables live here because they are
 // language surface, not impls.
 
+
+// Head name of a written type (`Box<U>` -> Box, `(int,
+// str)` -> (), `pulse(int) -> int` -> pulse).
+pulse tc_type_head(text: str) -> str {
+    atom trimmed: str = str_trim(text)
+    if str_starts_with(trimmed, "(") { return "()" }
+    shadow i: int = 0
+    while i < trimmed.len() {
+        atom b: int = cast(trimmed.byte_at(i), int)
+        if b == 60 || b == 40 || b == 32 { return trimmed.slice(0, i) }
+        i += 1
+    }
+    return trimmed
+}
+
 // Instantiate a signature (pulse or method) and check a call
 // against it. `names`/`vars` already carry the impl and Self
 // substitution for a method; the signature's own generics
@@ -55,7 +70,58 @@ pulse tc_call_signature(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, sig_node: in
     // the arguments are checked, as in stage 0.
     if expected >= 0 { infer_unify(ctx.infer, ret_ty, expected) }
     atom generic: bool = own_names.len() > 0
-    tc_check_args(ctx, nodes, arg_nodes, param_tys, generic, diags)
+    // A closure argument whose annotated parameter head
+    // disagrees with the generic signature's closure
+    // parameter pattern (`pulse(Box<U>)` against
+    // `|v: Vec<int>|`) is stage 0's XP2065 closure
+    // parameter diagnostic naming the pattern, not a
+    // later XP2013 against the instantiated type.
+    shadow skip: Vec<int> = spawn Vec<int> {}
+    if generic {
+        shadow ai: int = 0
+        while ai < arg_nodes.len() && ai < param_tys.len() {
+            atom arg_node = nodes.get(arg_nodes.get(ai))
+            atom param: int = defs_sig_param_at(nodes, sig_node, ai)
+            atom pattern: str = str_trim(nodes.get(param).aux)
+            if arg_node.kind == ND_CLOSURE && str_starts_with(pattern, "pulse(") {
+                atom close: int = str_find(pattern, ") ->")
+                if close > 6 {
+                    shadow pattern_params: Vec<str> = spawn Vec<str> {}
+                    tc_split_payload(pattern.slice(6, close), pattern_params)
+                    shadow closure_param: int = arg_node.a
+                    shadow position: int = 0
+                    while closure_param >= 0 && position < pattern_params.len() {
+                        atom cp_node = nodes.get(closure_param)
+                        if cp_node.aux != "" {
+                            atom want: str = pattern_params.get(position)
+                            shadow mentions: bool = false
+                            shadow oi: int = 0
+                            while oi < own_names.len() {
+                                if str_contains(want, own_names.get(oi)) { mentions = true }
+                                oi += 1
+                            }
+                            atom want_head: str = tc_type_head(want)
+                            atom found_head: str = tc_type_head(cp_node.aux)
+                            shadow want_is_param: bool = false
+                            oi = 0
+                            while oi < own_names.len() {
+                                if own_names.get(oi) == want_head { want_is_param = true }
+                                oi += 1
+                            }
+                            if mentions && !want_is_param && want_head != "" && found_head != "" && want_head != found_head {
+                                diag_emit(diags, "XP2065", f"mismatched types in closure parameter: expected `{want}`, found `{cp_node.aux}`", arg_node.lo, arg_node.hi)
+                                skip.push(ai)
+                            }
+                        }
+                        position += 1
+                        closure_param = cp_node.c
+                    }
+                }
+            }
+            ai += 1
+        }
+    }
+    tc_check_args_skip(ctx, nodes, arg_nodes, param_tys, generic, skip, diags)
     trait_check_bounds(ctx.infer, ctx.db, nodes, own_names, own_vars, own_bounds, ctx.param_names, ctx.param_bounds, ctx.lib_names, call_node, diags)
     return ret_ty
 }
@@ -418,5 +484,86 @@ pulse tc_call(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: in
         diag_emit(diags, "XP2003", f"value of type `{infer_render(ctx.infer, resolved)}` is not callable", callee.lo, callee.hi)
     }
     tc_check_arg_exprs(ctx, nodes, arg_nodes, diags)
+    return infer_unknown(ctx.infer)
+}
+
+// The pipeline operator `expr |> target`: a one-argument
+// call of the target with expr, with stage 0's diagnostics.
+// A lambda target reads its unannotated parameter type from
+// the argument (the one context that pins it, as stage 0's
+// `pulse(arg) -> auto` expectation does); a named pulse
+// (generic included) and a closure value go through the
+// ordinary call inference, so a generic target binds its
+// parameters from the piped argument. Arity is XP2004 with
+// stage 0's pipeline wording, a lambda of the wrong arity
+// XP2065, and a non-callable target XP2003.
+pulse tc_pipeline_expr(ctx: mut_ref TypeCtx, nodes: ref Vec<Node>, idx: int, expected: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    atom target = nodes.get(node.b)
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    arg_nodes.push(node.a)
+    if target.kind == ND_CLOSURE {
+        atom arg_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
+        shadow param_count: int = 0
+        shadow param: int = target.a
+        while param >= 0 {
+            param_count += 1
+            param = nodes.get(param).c
+        }
+        if param_count != 1 {
+            diag_emit(diags, "XP2065", f"this closure takes {param_count} parameter(s) but the expected type `pulse({infer_render(ctx.infer, arg_ty)}) -> auto` takes 1", target.lo, target.hi)
+        }
+        shadow want: int = ty_new(ctx.infer.tys, TY_FN, "")
+        shadow want_node = ctx.infer.tys.get(want)
+        want_node.args.push(arg_ty)
+        if expected >= 0 {
+            want_node.a = expected
+        } else {
+            want_node.a = infer_fresh(ctx.infer)
+        }
+        ctx.infer.tys.set(want, want_node)
+        atom closure_ty: int = tc_closure_expr(ctx, nodes, node.b, want, diags)
+        atom resolved: int = infer_resolve(ctx.infer, closure_ty)
+        return ctx.infer.tys.get(resolved).a
+    }
+    if target.kind == ND_IDENT && tc_lookup(ctx, target.text) < 0 {
+        atom pulse_node: int = defs_pulse(ctx.db, target.text)
+        if pulse_node >= 0 {
+            if ast_is_extern_pulse(nodes.get(pulse_node)) {
+                diag_emit(diags, "XP2069", f"extern pulse `{target.text}` cannot be used as a closure value (it has a C ABI)", target.lo, target.hi)
+                return infer_unknown(ctx.infer)
+            }
+            atom arity: int = defs_sig_param_count(nodes, pulse_node)
+            if arity != 1 {
+                diag_emit(diags, "XP2004", f"pipeline target `{target.text}` takes {arity} arguments but a pipeline supplies 1", target.lo, target.hi)
+                return infer_unknown(ctx.infer)
+            }
+            shadow none: Vec<str> = spawn Vec<str> {}
+            shadow no_vars: Vec<int> = spawn Vec<int> {}
+            return tc_call_signature(ctx, nodes, pulse_node, node, arg_nodes, expected, none, no_vars, diags)
+        }
+    }
+    // A closure value: a binding, a forge field, an index or
+    // call result, an associated function as a value. The
+    // argument itself was checked above; the target check
+    // must not re-check it as a call argument, so the
+    // assignability constraint is emitted directly.
+    atom arg_ty: int = tc_expr(ctx, nodes, node.a, -1, diags)
+    atom target_ty: int = tc_expr(ctx, nodes, node.b, -1, diags)
+    atom resolved: int = infer_resolve(ctx.infer, target_ty)
+    atom target_node = ctx.infer.tys.get(resolved)
+    if target_node.kind == TY_FN {
+        if target_node.args.len() != 1 {
+            shadow label: str = "closure"
+            if target.kind == ND_IDENT { label = target.text }
+            diag_emit(diags, "XP2004", f"pipeline target `{label}` takes {target_node.args.len()} arguments but a pipeline supplies 1", target.lo, target.hi)
+            return target_node.a
+        }
+        tc_expect(ctx, target_node.args.get(0), arg_ty, nodes.get(node.a), "pipeline argument", false, diags)
+        return target_node.a
+    }
+    if target_node.kind != TY_VAR && target_node.kind != TY_UNKNOWN {
+        diag_emit(diags, "XP2003", f"value of type `{infer_render(ctx.infer, resolved)}` is not callable", target.lo, target.hi)
+    }
     return infer_unknown(ctx.infer)
 }
