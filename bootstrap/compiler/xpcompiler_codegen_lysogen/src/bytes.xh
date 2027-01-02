@@ -4,16 +4,16 @@
 // Lysogen is XPhage's own native backend: stage 0 lowers IR
 // to an XCU relocatable object plus its own linker, with
 // ELF64 objects for interop (compiler/xphage_codegen_
-// lysogen). This xpcompiler port is the first chunk of that
-// backend written in XPhage itself: an x86_64 machine-code
-// emitter that builds an ELF64 relocatable object (.o)
-// directly as bytes -- no assembler, no LLVM, no C++
-// intermediate. The object links with the system cc and
-// libc, the same interop route stage 0's ELF output takes.
-// The XCU object format, the Lysogen linker and AArch64
-// emission are later chunks; until they land, asking for
-// them stays a loud error in the driver, never a silent
-// fallback to another backend.
+// lysogen). This xpcompiler port is that backend written
+// in XPhage itself: an x86_64 machine-code emitter that
+// builds the object directly as bytes -- no assembler, no
+// LLVM, no C++ intermediate -- as an ELF64 relocatable
+// (.o, elf.xh) for interop or as an XCU object (xcu.xh)
+// for the Lysogen linker (xpcompiler_linker), which links
+// it with the xprt archive and libc without the system
+// cc, stage 0's route. AArch64 emission is a later chunk;
+// asking for it stays a loud error in the driver, never a
+// silent fallback to another backend.
 //
 // The result carries the object as a Vec<int> of byte values
 // (0-255), not a str: a str can hold NUL bytes and io_write
