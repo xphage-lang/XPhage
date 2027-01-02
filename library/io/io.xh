@@ -21,10 +21,10 @@
 // Conventions
 //   * Paths use '/' as the separator (POSIX); the path_* functions are
 //     purely lexical and never touch the filesystem.
-//   * `str` is text: file contents cross the native boundary as C
-//     strings, so a file containing NUL bytes is read/written only up
-//     to the first NUL. There is no byte-array type in the language
-//     yet; a real bytes API waits for one.
+//   * `str` carries exact bytes: file contents cross the native
+//     boundary length-explicit, so embedded NUL bytes survive a
+//     read/write round trip (io_read_bytes/io_write_bytes name
+//     that use; io_read is the same bytes).
 //   * `io_list_dir` returns entry names sorted (byte order), so the
 //     result is deterministic. A filename containing a newline cannot
 //     be represented in the result (documented limitation of joining
@@ -148,23 +148,22 @@ pulse iox_fail(kind: int, path: str) -> IoError {
 
 // ============================================================ files
 
-// The result slot as an exact-bytes str (embedded NULs kept).
+// The result slot as an exact-bytes str (embedded NULs
+// kept). The bytes are gathered into a list and joined
+// with str_from_bytes: appending them one at a time to a
+// growing str made reading a multi-megabyte binary file
+// (a shared library, an archive) take minutes.
 pulse iox_result_str() -> str {
     atom raw = xprt_fs_result()
     atom n = xprt_fs_result_len()
     if raw.len() == n { return raw }
-    shadow out = ""
-    shadow i = 0
+    shadow bytes: Vec<int> = spawn Vec<int> { }
+    shadow i: int = 0
     while i < n {
-        atom b = xprt_fs_result_byte(i)
-        if b == 0 {
-            out = out + char_to_str(cast(0, char))
-        } else {
-            out = out + xprt_byte_str(b)
-        }
+        bytes.push(xprt_fs_result_byte(i))
         i += 1
     }
-    return out
+    return str_from_bytes(bytes)
 }
 
 pulse io_read(path: str) -> Result<str, IoError> {
