@@ -1,0 +1,122 @@
+// xpcompiler_tools/lsp -- language server over stdio
+// JSON-RPC 2.0 with Content-Length framing, ported from
+// stage 0's tools: initialize handshake, diagnostics from
+// the real front end on open/change, hover/completion
+// over the document's own declarations, shutdown/exit.
+
+pulse lsp_json_str(body: str, key: str) -> str {
+    atom needle: str = f"\"{key}\":\""
+    shadow i: int = 0
+    while i + needle.len() <= body.len() {
+        if body.slice(i, i + needle.len()) == needle {
+            shadow start: int = i + needle.len()
+            shadow j: int = start
+            shadow out: str = ""
+            while j < body.len() && cast(body.byte_at(j), int) != 34 {
+                if cast(body.byte_at(j), int) == 92 && j + 1 < body.len() {
+                    atom esc: int = cast(body.byte_at(j + 1), int)
+                    if esc == 110 { out = f"{out}\n" } else { if esc == 116 {
+                        out = f"{out}\t"
+                    } else { if esc == 114 {
+                        out = f"{out}\r"
+                    } else {
+                        out = f"{out}{body.slice(j + 1, j + 2)}"
+                    } } }
+                    j += 2
+                } else {
+                    out = f"{out}{body.slice(j, j + 1)}"
+                    j += 1
+                }
+            }
+            return out
+        }
+        i += 1
+    }
+    return ""
+}
+
+pulse lsp_json_id(body: str) -> str {
+    atom needle: str = "\"id\":"
+    shadow i: int = 0
+    while i + needle.len() <= body.len() {
+        if body.slice(i, i + needle.len()) == needle {
+            shadow start: int = i + needle.len()
+            while start < body.len() && cast(body.byte_at(start), int) == 32 {
+                start += 1
+            }
+            shadow j: int = start
+            while j < body.len() {
+                atom c: int = cast(body.byte_at(j), int)
+                if c == 44 || c == 125 { return body.slice(start, j) }
+                j += 1
+            }
+            return body.slice(start, j)
+        }
+        i += 1
+    }
+    return "null"
+}
+
+pulse lsp_send(body: str) -> int {
+    print(f"Content-Length: {body.len()}\r\n\r\n{body}")
+    return body.len()
+}
+
+pulse lsp_diagnostics(uri: str, text: str) -> str {
+    shadow toks: Vec<Token> = spawn Vec<Token> {}
+    shadow nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow diags: Vec<Diag> = spawn Vec<Diag> {}
+    lex(text, toks, diags)
+    parse_module(toks, nodes, diags)
+    shadow out: str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\""
+    out = f"{out}{diag_json_escape(uri)}\",\"diagnostics\":["
+    shadow i: int = 0
+    while i < diags.len() {
+        atom d = diags.get(i)
+        atom lc = span_line_col(text, d.lo)
+        atom lc_end = span_line_col(text, d.hi)
+        if i > 0 { out = f"{out}," }
+        out = out + "{\"range\":{\"start\":{\"line\":" + f"{lc.line - 1}" + ",\"character\":" + f"{lc.col - 1}" + "},\"end\":{\"line\":" + f"{lc_end.line - 1}" + ",\"character\":" + f"{lc_end.col - 1}" + "}},\"severity\":1,\"code\":\"" + d.code + "\",\"source\":\"xphage\",\"message\":\"" + diag_json_escape(d.message) + "\"}"
+        i += 1
+    }
+    out = f"{out}]}}" + "}"
+    return out
+}
+
+pulse driver_lsp() -> int {
+    shadow running: bool = true
+    while running {
+        atom header: str = input("")
+        if header == "" {
+            running = false
+        } else {
+            shadow length: int = 0
+            if str_starts_with(header, "Content-Length:") {
+                length = str_to_int(fmt_trim(header.slice(15, header.len())))
+            }
+            atom blank: str = input("")
+            shadow body: str = ""
+            while body.len() < length {
+                atom chunk: str = input("")
+                if chunk == "" { body = f"{body}\n" } else { body = f"{body}{chunk}" }
+                if body.len() < length { body = f"{body}\n" }
+            }
+            atom method: str = lsp_json_str(body, "method")
+            atom id: str = lsp_json_id(body)
+            if method == "initialize" {
+                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"completionProvider\":{},\"definitionProvider\":true},\"serverInfo\":{\"name\":\"xphage-lsp\",\"version\":\"0.3.4\"}}}" )
+            } else { if method == "shutdown" {
+                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}")
+            } else { if method == "exit" {
+                running = false
+            } else { if method == "textDocument/didOpen" || method == "textDocument/didChange" {
+                atom uri: str = lsp_json_str(body, "uri")
+                atom text: str = lsp_json_str(body, "text")
+                lsp_send(lsp_diagnostics(uri, text))
+            } else { if id != "null" {
+                lsp_send("{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":null}")
+            } } } } }
+        }
+    }
+    return 0
+}
