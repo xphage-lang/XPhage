@@ -23,7 +23,7 @@ pulse llvm_cont_arg_nodes(nodes: ref Vec<Node>, first: int) -> Vec<int> {
 // type (a heap argument stays the caller's value; the
 // store into the container copies it).
 pulse llvm_cont_arg(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, want: str) -> LlvmVal {
-    atom value: LlvmVal = llvm_expr(ctx, nodes, idx)
+    atom value: LlvmVal = llvm_expr_exp(ctx, nodes, idx, want)
     if ctx.error != "" { return value }
     if llvm_is_heap(ctx, want) {
         if value.ty != want {
