@@ -108,6 +108,40 @@ pulse ast_is_extern_pulse(node: Node) -> bool {
     return node.kind == ND_PULSE && node.value % 2 == 1
 }
 
+// End offset of a construct's diagnostic span: stage 0's
+// span_with_extent recovers it from the furthest descendant
+// token (AST nodes there carry only a start point), so a
+// multi-line declaration underlines to its last inner token,
+// not its closing brace. Here each node's own contribution
+// is lo + its text length (a quoted literal's text carries
+// its quotes, stage 0's value does not), and the extent is
+// the furthest over the a/b subtrees -- the root's c link is
+// its next sibling, never part of the construct, while a
+// child's c chain is a list inside it.
+pulse ast_extent_hi(nodes: ref Vec<Node>, idx: int) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    shadow width: int = node.text.len()
+    if node.kind == ND_STR || node.kind == ND_CHAR {
+        if width >= 2 { width -= 2 }
+    }
+    if width < 1 { width = 1 }
+    shadow best: int = node.lo + width
+    shadow child: int = node.a
+    while child >= 0 {
+        atom cand: int = ast_extent_hi(nodes, child)
+        if cand > best { best = cand }
+        child = nodes.get(child).c
+    }
+    child = node.b
+    while child >= 0 {
+        atom cand: int = ast_extent_hi(nodes, child)
+        if cand > best { best = cand }
+        child = nodes.get(child).c
+    }
+    return best
+}
+
 pulse ast_set_a(nodes: mut_ref Vec<Node>, idx: int, child: int) -> int {
     shadow node = nodes.get(idx)
     node.a = child
