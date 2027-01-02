@@ -2,14 +2,28 @@
 // Phases append Diag values; only the driver renders them, so a
 // future JSON/agent diagnostic mode reuses the same records.
 
-forge Diag { code: str = "" message: str = "" lo: int = 0 hi: int = 0 }
+forge Diag {
+    code: str = ""
+    message: str = ""
+    lo: int = 0
+    hi: int = 0
+    // "error" fails the build; "warning" is reported and
+    // the build continues (XP3010-XP3014 zone findings and
+    // XP3018 are warnings by default, as in stage 0).
+    severity: str = "error"
+}
 
 pulse diag_emit(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int) -> int {
     diags.push(spawn Diag { code: code message: message lo: lo hi: hi })
     return diags.len()
 }
 
+pulse diag_emit_warn(diags: mut_ref Vec<Diag>, code: str, message: str, lo: int, hi: int) -> int {
+    diags.push(spawn Diag { code: code message: message lo: lo hi: hi severity: "warning" })
+    return diags.len()
+}
+
 pulse diag_render(source: str, file: str, d: Diag) -> str {
     atom lc = span_line_col(source, d.lo)
-    return f"{file}:{lc.line}:{lc.col}: error[{d.code}]: {d.message}"
+    return f"{file}:{lc.line}:{lc.col}: {d.severity}[{d.code}]: {d.message}"
 }
