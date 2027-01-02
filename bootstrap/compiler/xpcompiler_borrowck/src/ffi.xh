@@ -1,0 +1,255 @@
+// xpcompiler_borrowck/ffi -- FFI contract checking
+// (XP3017/XP3018), the stage-0 check_echo_ffi_safety
+// contract family. An extern pulse crossing a raw pointer
+// or a C callback must declare its boundary:
+//   contract { nonnull(p) length(p, n) owner(caller)
+//              free(none) thread(safe) callback(scoped) }
+// A malformed clause is XP3017 (error, per bad clause, in
+// clause order); a risky extern with no contract at all is
+// XP3018 (warning, so existing bindings keep building;
+// linked stdlib externs are counted, not warned about).
+// A call site that provably violates the contract -- a
+// literal null into a nonnull parameter, a negative literal
+// length -- is XP3017 at the argument. The contract is
+// checked where provable; it cannot verify the foreign
+// implementation itself, which stays a trusted boundary.
+
+pulse bc_ffi_is_pointer(type_text: str) -> bool {
+    return str_contains(type_text, "*mut ") || str_contains(type_text, "*const ")
+}
+
+pulse bc_ffi_is_callback(type_text: str) -> bool {
+    return str_starts_with(type_text, "pulse(") || str_starts_with(type_text, "pulse (")
+}
+
+pulse bc_ffi_risky(nodes: ref Vec<Node>, idx: int) -> bool {
+    atom node = nodes.get(idx)
+    if bc_ffi_is_pointer(node.aux) { return true }
+    shadow param: int = node.a
+    while param >= 0 {
+        atom aux: str = nodes.get(param).aux
+        if bc_ffi_is_pointer(aux) || bc_ffi_is_callback(aux) { return true }
+        param = nodes.get(param).c
+    }
+    return false
+}
+
+pulse bc_ffi_param_type(nodes: ref Vec<Node>, idx: int, name: str) -> str {
+    shadow param: int = nodes.get(idx).a
+    while param >= 0 {
+        if nodes.get(param).text == name { return nodes.get(param).aux }
+        param = nodes.get(param).c
+    }
+    return ""
+}
+
+pulse bc_ffi_param_index(nodes: ref Vec<Node>, idx: int, name: str) -> int {
+    shadow param: int = nodes.get(idx).a
+    shadow nth: int = 0
+    while param >= 0 {
+        if nodes.get(param).text == name { return nth }
+        param = nodes.get(param).c
+        nth += 1
+    }
+    return -1
+}
+
+pulse bc_ffi_has_callback(nodes: ref Vec<Node>, idx: int) -> bool {
+    shadow param: int = nodes.get(idx).a
+    while param >= 0 {
+        if bc_ffi_is_callback(nodes.get(param).aux) { return true }
+        param = nodes.get(param).c
+    }
+    return false
+}
+
+pulse bc_ffi_is_int_type(type_text: str) -> bool {
+    if type_text == "int" || type_text == "usize" || type_text == "isize" { return true }
+    if type_text == "u64" || type_text == "i64" || type_text == "u32" || type_text == "i32" { return true }
+    return false
+}
+
+pulse bc_ffi_error(nodes: ref Vec<Node>, idx: int, what: str, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    diag_emit(diags, "XP3017", f"FFI contract of extern pulse `{node.text}`: {what}", node.lo, node.hi)
+    return 1
+}
+
+// Validate one contract clause list against the signature.
+// Clause text is the parser's space-joined token stream:
+// "nonnull ( q ) length ( p , n ) owner ( nobody )".
+pulse bc_ffi_check_contract(nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    if node.contract == "" { return 0 }
+    atom toks: Vec<str> = str_split(node.contract, " ")
+    shadow i: int = 0
+    while i < toks.len() {
+        atom clause: str = toks.get(i)
+        i += 1
+        shadow args: Vec<str> = spawn Vec<str> {}
+        if i < toks.len() && toks.get(i) == "(" {
+            i += 1
+            while i < toks.len() && toks.get(i) != ")" {
+                if toks.get(i) != "," { args.push(toks.get(i)) }
+                i += 1
+            }
+            i += 1
+        }
+        if clause == "nonnull" || clause == "nullable" {
+            if args.len() != 1 {
+                bc_ffi_error(nodes, idx, f"`{clause}` must name one parameter", diags)
+            } else {
+                atom ty: str = bc_ffi_param_type(nodes, idx, args.get(0))
+                if ty == "" {
+                    bc_ffi_error(nodes, idx, f"`{clause}` must name one parameter", diags)
+                } else { if !bc_ffi_is_pointer(ty) && ty != "str" {
+                    bc_ffi_error(nodes, idx, f"`{clause}({args.get(0)})` names a parameter that is not a pointer or str", diags)
+                } }
+            }
+        } else { if clause == "length" {
+            if args.len() != 2 {
+                bc_ffi_error(nodes, idx, "`length` takes (buffer, length) parameters", diags)
+            } else {
+                atom buf_ty: str = bc_ffi_param_type(nodes, idx, args.get(0))
+                atom len_ty: str = bc_ffi_param_type(nodes, idx, args.get(1))
+                if buf_ty == "" || len_ty == "" {
+                    bc_ffi_error(nodes, idx, "`length` names an unknown parameter", diags)
+                } else { if !bc_ffi_is_pointer(buf_ty) && buf_ty != "str" {
+                    bc_ffi_error(nodes, idx, f"`length` buffer `{args.get(0)}` is not a pointer or str parameter", diags)
+                } else { if !bc_ffi_is_int_type(len_ty) {
+                    bc_ffi_error(nodes, idx, f"`length` count `{args.get(1)}` is not an integer parameter", diags)
+                } } }
+            }
+        } else { if clause == "owner" {
+            if args.len() != 1 || (args.get(0) != "caller" && args.get(0) != "callee" && args.get(0) != "shared") {
+                bc_ffi_error(nodes, idx, "`owner` must be caller, callee or shared", diags)
+            }
+        } else { if clause == "free" {
+            if args.len() != 1 || (args.get(0) != "caller" && args.get(0) != "callee" && args.get(0) != "none") {
+                bc_ffi_error(nodes, idx, "`free` must be caller, callee or none", diags)
+            }
+        } else { if clause == "thread" {
+            if args.len() != 1 || (args.get(0) != "safe" && args.get(0) != "unsafe" && args.get(0) != "main") {
+                bc_ffi_error(nodes, idx, "`thread` must be safe, unsafe or main", diags)
+            }
+        } else { if clause == "callback" {
+            if args.len() != 1 || (args.get(0) != "scoped" && args.get(0) != "stored" && args.get(0) != "none") {
+                bc_ffi_error(nodes, idx, "`callback` must be scoped, stored or none", diags)
+            } else { if args.get(0) != "none" && !bc_ffi_has_callback(nodes, idx) {
+                bc_ffi_error(nodes, idx, f"`callback({args.get(0)})` but no parameter is a callback", diags)
+            } }
+        } else { if clause == "encoding" {
+            if args.len() != 1 || (args.get(0) != "utf8" && args.get(0) != "bytes" && args.get(0) != "ascii") {
+                bc_ffi_error(nodes, idx, "`encoding` must be utf8, bytes or ascii", diags)
+            }
+        } else {
+            bc_ffi_error(nodes, idx, f"unknown clause `{clause}`", diags)
+        } } } } } } }
+    }
+    return 1
+}
+
+// The contract's thread(...) value, "" when undeclared.
+pulse bc_ffi_contract_thread(contract: str) -> str {
+    if contract == "" { return "" }
+    atom toks: Vec<str> = str_split(contract, " ")
+    shadow i: int = 0
+    while i + 2 < toks.len() {
+        if toks.get(i) == "thread" && toks.get(i + 1) == "(" {
+            return toks.get(i + 2)
+        }
+        i += 1
+    }
+    return ""
+}
+
+// Call-site proof: literal null into nonnull, negative
+// literal length. Walks every call in the arena whose
+// callee names a contracted extern.
+pulse bc_ffi_check_calls(nodes: ref Vec<Node>, externs: ref Vec<int>, diags: mut_ref Vec<Diag>) -> int {
+    shadow i: int = 0
+    while i < nodes.len() {
+        atom node = nodes.get(i)
+        if node.kind == ND_CALL && node.a >= 0 && nodes.get(node.a).kind == ND_IDENT {
+            atom callee: str = nodes.get(node.a).text
+            shadow ei: int = 0
+            while ei < externs.len() {
+                atom decl = nodes.get(externs.get(ei))
+                if decl.text == callee && decl.contract != "" {
+                    atom toks: Vec<str> = str_split(decl.contract, " ")
+                    shadow ti: int = 0
+                    while ti < toks.len() {
+                        atom clause: str = toks.get(ti)
+                        shadow args: Vec<str> = spawn Vec<str> {}
+                        ti += 1
+                        if ti < toks.len() && toks.get(ti) == "(" {
+                            ti += 1
+                            while ti < toks.len() && toks.get(ti) != ")" {
+                                if toks.get(ti) != "," { args.push(toks.get(ti)) }
+                                ti += 1
+                            }
+                            ti += 1
+                        }
+                        if clause == "nonnull" && args.len() == 1 {
+                            atom nth: int = bc_ffi_param_index(nodes, externs.get(ei), args.get(0))
+                            shadow arg: int = node.b
+                            shadow seen: int = 0
+                            while arg >= 0 {
+                                if seen == nth {
+                                    atom anode = nodes.get(arg)
+                                    if (anode.kind == ND_IDENT && anode.text == "null") || (anode.kind == ND_INT && anode.text == "0") {
+                                        diag_emit(diags, "XP3017", f"call to extern `{callee}` passes null for `{args.get(0)}`, which its FFI contract declares nonnull", anode.lo, anode.hi)
+                                    }
+                                }
+                                arg = nodes.get(arg).c
+                                seen += 1
+                            }
+                        }
+                        if clause == "length" && args.len() == 2 {
+                            atom nth: int = bc_ffi_param_index(nodes, externs.get(ei), args.get(1))
+                            shadow arg: int = node.b
+                            shadow seen: int = 0
+                            while arg >= 0 {
+                                if seen == nth {
+                                    atom anode = nodes.get(arg)
+                                    if anode.kind == ND_UNARY && anode.text == "-" && anode.a >= 0 {
+                                        atom inner = nodes.get(anode.a)
+                                        if inner.kind == ND_INT && inner.text != "0" {
+                                            diag_emit(diags, "XP3017", f"call to extern `{callee}` passes a negative length for `{args.get(1)}`, violating its FFI contract length({args.get(0)}, {args.get(1)})", anode.lo, anode.hi)
+                                        }
+                                    }
+                                }
+                                arg = nodes.get(arg).c
+                                seen += 1
+                            }
+                        }
+                    }
+                }
+                ei += 1
+            }
+        }
+        i += 1
+    }
+    return 1
+}
+
+pulse borrowck_ffi_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag>) -> int {
+    if module < 0 { return 0 }
+    shadow externs: Vec<int> = spawn Vec<int> {}
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if ast_is_extern_pulse(node) {
+            externs.push(item)
+            bc_ffi_check_contract(nodes, item, diags)
+            // Linked (stdlib) externs carry the merge mark
+            // (value >= 2): counted, not warned about.
+            if node.contract == "" && node.value < 2 && bc_ffi_risky(nodes, item) {
+                diag_emit_warn(diags, "XP3018", f"extern pulse `{node.text}` crosses a pointer or callback with no FFI contract", node.lo, node.hi)
+            }
+        }
+        item = node.c
+    }
+    bc_ffi_check_calls(nodes, externs, diags)
+    return externs.len()
+}
