@@ -25,6 +25,20 @@ of the release notes, not an afterthought.
 
 ### Added
 
+- xpcompiler diagnostics now render in the main compiler's
+  rich format -- coloured header, source snippet with span
+  underline (multi-line and secondary spans included), help
+  and suggestion lines -- across check, build and the
+  allocation/layout/unsafe reports, with
+  `--message-format=json` in the same rustc shape; the
+  unsafe report prints and exits 0 for a program semantic
+  analysis would reject, as the main compiler does, and
+  lexer/parser/link/zone errors keep their one-line shape
+  and pipeline order. `--pgo-use` also reorders literal
+  probe arms hot-first with the wildcard last, and the
+  layout report appends the profile summary, matching the
+  main compiler.
+
 - xpcompiler gained LLVM and Lysogen backends for the
   scalar subset: `--emit=llvm` / `build --backend=llvm`
   (LLVM IR text, compiled with clang) and `--emit=obj` /
