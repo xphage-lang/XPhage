@@ -487,9 +487,8 @@ pulse lys_emit_stmt(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int 
         return 0
     }
     if node.kind == ND_FOR {
-        if node.a < 0 || nodes.get(node.a).kind != ND_BINARY {
-            lys_fail(ctx, "for-in loop")
-            return 0
+        if node.a < 0 || nodes.get(node.a).kind != ND_BINARY || (nodes.get(node.a).text != ".." && nodes.get(node.a).text != "..=") {
+            return lys_for_in(ctx, nodes, idx)
         }
         atom range = nodes.get(node.a)
         if range.text == "..=" {
@@ -635,7 +634,7 @@ pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int
         ctx.loc_ty.push(pty)
         ctx.loc_slot.push(slot)
         shadow is_ref: int = 0
-        if lys_is_aggregate(ctx, pty) && lys_type_is_ref(params.get(i)) == 1 {
+        if lys_is_heap(ctx, pty) && lys_type_is_ref(params.get(i)) == 1 {
             is_ref = 1
         }
         ctx.loc_ref.push(is_ref)
@@ -661,12 +660,12 @@ pulse lys_emit_pulse(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, sig: int) -> int
         param = nodes.get(param).c
         i += 1
     }
-    // Value aggregate parameters deep-copy after every
+    // Value heap parameters deep-copy after every
     // parameter is spilled: the copy calls would clobber
     // argument registers a later parameter still needs.
     shadow ci: int = 0
     while ci < ctx.loc_name.len() {
-        if lys_is_aggregate(ctx, ctx.loc_ty.get(ci)) && ctx.loc_ref.get(ci) == 0 {
+        if lys_is_heap(ctx, ctx.loc_ty.get(ci)) && ctx.loc_ref.get(ci) == 0 {
             lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(ctx.loc_slot.get(ci)))
             lys_copy_value(ctx, nodes, ctx.loc_ty.get(ci))
             if ctx.error != "" { return 0 }
@@ -697,12 +696,12 @@ pulse lys_emit_init(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, top_items: ref Ve
     ctx.ret_ty = "int"
     ctx.ret_label = lys_new_label(ctx)
     lys_scope_truncate(ctx, 0)
-    // Aggregate globals default-construct before any
+    // Heap globals default-construct before any
     // initialiser or top-level statement runs, as stage
     // 0's C++ globals do.
     shadow gi: int = 0
     while gi < ctx.glob_name.len() && ctx.error == "" {
-        if lys_is_aggregate(ctx, ctx.glob_ty.get(gi)) {
+        if lys_is_heap(ctx, ctx.glob_ty.get(gi)) {
             lys_default_value(ctx, nodes, ctx.glob_ty.get(gi))
             if ctx.error != "" { return 0 }
             lys_store_section(ctx, LYS_RAX, ".data", ctx.glob_off.get(gi))
@@ -1007,6 +1006,7 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     ctx.fn_fmt_float = lys_register_fn(ctx, "__xp_lysogen_fmt_float", 0)
     ctx.fn_fmt_char = lys_register_fn(ctx, "__xp_lysogen_fmt_char", 0)
     ctx.fn_panic = lys_register_fn(ctx, "__xp_lysogen_panic_div0", 0)
+    ctx.fn_panic_msg = lys_register_fn(ctx, "__xp_lysogen_panic_msg", 0)
     // The init pulse exists only when there is work for it:
     // a non-constant global initialiser, or top-level
     // statements beside no explicit main.
@@ -1015,7 +1015,7 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     while i < ctx.glob_name.len() {
         atom node = mono_nodes.get(ctx.glob_node.get(i))
         if ctx.glob_const.get(i) == 0 && node.a >= 0 { need_init = 1 }
-        if lys_is_aggregate(ctx, ctx.glob_ty.get(i)) { need_init = 1 }
+        if lys_is_heap(ctx, ctx.glob_ty.get(i)) { need_init = 1 }
         i += 1
     }
     if ctx.has_main == 0 {
@@ -1047,6 +1047,9 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     if ctx.error == "" {
         lys_emit_wrapper(ctx, main_sig)
     }
+    if ctx.error == "" {
+        lys_emit_helpers(ctx, mono_nodes)
+    }
     if ctx.error == "" && ctx.need_strcat == 1 {
         lys_emit_strcat_helper(ctx)
     }
@@ -1061,6 +1064,9 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     }
     if ctx.error == "" && ctx.need_panic == 1 {
         lys_emit_panic_helper(ctx)
+    }
+    if ctx.error == "" && ctx.need_panic_msg == 1 {
+        lys_emit_panic_msg_helper(ctx)
     }
     if ctx.error != "" {
         result.error = ctx.error
@@ -1089,4 +1095,69 @@ pulse lysogen_emit_module(nodes: ref Vec<Node>, module: int, body: ref MirBody) 
     }
     result.bytes = lys_write_elf(ctx)
     return result
+}
+
+// Generate the per-type copy/assign/compare helpers the
+// pulses requested (forge.xh), processing the queue
+// until it drains: a helper body requests the nested
+// types' helpers, so a recursive type yields one function
+// per type and operator. Each helper is a plain function
+// over heap ptrs (copy: rdi -> rax; assign: rdi dst, rsi
+// src; compare: rdi lhs, rsi rhs -> rax bool) with its
+// own frame and scope.
+pulse lys_emit_helpers(ctx: mut_ref LysCtx, nodes: ref Vec<Node>) -> int {
+    shadow hi: int = 0
+    while hi < ctx.helper_keys.len() && ctx.error == "" {
+        atom key: str = ctx.helper_keys.get(hi)
+        atom fn_index: int = ctx.helper_fns.get(hi)
+        hi += 1
+        shadow kind: str = ""
+        shadow op: str = ""
+        shadow ty: str = ""
+        if lys_has_prefix(key, "copy|") {
+            kind = "copy"
+            ty = key.slice(5, key.len())
+        } elif lys_has_prefix(key, "assign|") {
+            kind = "assign"
+            ty = key.slice(7, key.len())
+        } else {
+            shadow bar: int = 4
+            while bar < key.len() && key.slice(bar, bar + 1) != "|" {
+                bar += 1
+            }
+            op = key.slice(4, bar)
+            ty = key.slice(bar + 1, key.len())
+            kind = "cmp"
+        }
+        lys_begin_fn(ctx, fn_index)
+        lys_prologue(ctx)
+        ctx.owner = ""
+        ctx.ret_ty = "void"
+        ctx.ret_label = lys_new_label(ctx)
+        lys_scope_truncate(ctx, 0)
+        ctx.loop_break.clear()
+        ctx.loop_cont.clear()
+        if kind == "copy" {
+            lys_mov_rr(ctx, LYS_RAX, LYS_RDI)
+            lys_copy_value_body(ctx, nodes, ty)
+        } elif kind == "assign" {
+            lys_push_reg(ctx, LYS_RSI)
+            ctx.depth += 8
+            lys_push_reg(ctx, LYS_RDI)
+            ctx.depth += 8
+            lys_assign_contents_body(ctx, nodes, ty)
+            lys_drop_stack(ctx, 16)
+        } else {
+            lys_push_reg(ctx, LYS_RDI)
+            ctx.depth += 8
+            lys_push_reg(ctx, LYS_RSI)
+            ctx.depth += 8
+            lys_heap_compare_body(ctx, nodes, op, ty)
+            lys_drop_stack(ctx, 16)
+        }
+        if ctx.error != "" { return 0 }
+        lys_epilogue(ctx)
+        lys_end_fn(ctx, fn_index)
+    }
+    return 0
 }
