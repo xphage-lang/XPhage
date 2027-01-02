@@ -1,0 +1,540 @@
+// xpcompiler_codegen_lysogen/container_method --
+// Vec/Map/Set method calls, Vec indexing, container
+// spawn and for-in over a Vec for the Lysogen backend,
+// over container.xh's representation. The receiver
+// evaluates exactly once (Map.set's value first, as
+// stage 0 sequences it), element-returning methods
+// return the owned copy stage 0 returns, and bounds /
+// empty / missing-key failures panic with stage 0's
+// exact messages and exit 101. An unknown method, wrong
+// arity, indexing a Map/Set, or for-in over a Map/Set
+// fails loudly by name.
+
+// Evaluate one argument and convert it to `to_ty`;
+// result in rax/xmm0.
+pulse lys_cont_arg(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, to_ty: str) -> int {
+    atom value_ty: str = lys_expr(ctx, nodes, idx)
+    if ctx.error != "" { return 0 }
+    lys_convert(ctx, value_ty, to_ty)
+    return 0
+}
+
+pulse lys_cont_arg_nodes(nodes: ref Vec<Node>, first: int) -> Vec<int> {
+    shadow out: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = first
+    while arg >= 0 {
+        out.push(arg)
+        arg = nodes.get(arg).c
+    }
+    return out
+}
+
+// The return type of a container method, "" when the
+// receiver is not a container or the method is unknown
+// (emission then fails loudly naming it). Pure.
+pulse lys_container_method_type(recv_ty: str, method: str) -> str {
+    atom kind: str = lys_container_kind(recv_ty)
+    if kind == "" { return "" }
+    atom elems: Vec<str> = lys_container_elems(recv_ty)
+    if method == "len" || method == "size" { return "int" }
+    if method == "is_empty" { return "bool" }
+    if method == "clear" { return "void" }
+    if kind == "Vec" {
+        if method == "push" || method == "reserve" { return "void" }
+        if method == "get" || method == "at" || method == "set" { return elems.get(0) }
+        if method == "pop" || method == "first" || method == "last" { return elems.get(0) }
+        if method == "remove_at" { return elems.get(0) }
+        return ""
+    }
+    if kind == "Map" {
+        if method == "set" || method == "get" || method == "get_or" { return elems.get(1) }
+        if method == "has" { return "bool" }
+        if method == "remove" { return "int" }
+        if method == "keys" { return f"Vec<{elems.get(0)}>" }
+        if method == "values" { return f"Vec<{elems.get(1)}>" }
+        return ""
+    }
+    if method == "add" || method == "has" { return "bool" }
+    if method == "remove" { return "int" }
+    if method == "to_vec" { return f"Vec<{elems.get(0)}>" }
+    return ""
+}
+
+// Evaluate the receiver of a method/index expression
+// once into a fresh slot; returns the slot.
+pulse lys_cont_receiver(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom slot: int = lys_new_slot(ctx)
+    lys_expr(ctx, nodes, idx)
+    if ctx.error != "" { return slot }
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(slot))
+    return slot
+}
+
+// Append the encoded word in `word_slot` as a new entry
+// part 0 (Vec.push / Set.add's insert), growing first.
+pulse lys_cont_append_word(ctx: mut_ref LysCtx, ty: str, recv_slot: int, word_slot: int) -> int {
+    lys_cont_load_field(ctx, recv_slot, 0)
+    lys_add_rax_imm32(ctx, 1)
+    lys_cont_ensure_cap(ctx, ty, recv_slot)
+    atom index_slot: int = lys_new_slot(ctx)
+    lys_cont_load_field(ctx, recv_slot, 0)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_cont_store_word(ctx, ty, recv_slot, index_slot, 0, word_slot)
+    lys_cont_load_field(ctx, recv_slot, 0)
+    lys_add_rax_imm32(ctx, 1)
+    lys_cont_store_field(ctx, recv_slot, 0)
+    return 0
+}
+
+pulse lys_cont_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, recv_ty: str) -> str {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    atom method: str = callee.text
+    atom kind: str = lys_container_kind(recv_ty)
+    atom elems: Vec<str> = lys_container_elems(recv_ty)
+    atom args: Vec<int> = lys_cont_arg_nodes(nodes, node.b)
+    shadow want: int = -1
+    if method == "len" || method == "size" || method == "is_empty" || method == "clear" {
+        want = 0
+    } elif kind == "Vec" && (method == "push" || method == "get" || method == "at" || method == "remove_at" || method == "reserve") {
+        want = 1
+    } elif kind == "Vec" && method == "set" {
+        want = 2
+    } elif kind == "Vec" && (method == "pop" || method == "first" || method == "last") {
+        want = 0
+    } elif kind == "Map" && (method == "get" || method == "has" || method == "remove") {
+        want = 1
+    } elif kind == "Map" && (method == "set" || method == "get_or") {
+        want = 2
+    } elif kind == "Map" && (method == "keys" || method == "values") {
+        want = 0
+    } elif kind == "Set" && (method == "add" || method == "has" || method == "remove") {
+        want = 1
+    } elif kind == "Set" && method == "to_vec" {
+        want = 0
+    }
+    if want < 0 {
+        lys_fail(ctx, f"{kind} method .{method}")
+        return ""
+    }
+    if args.len() != want {
+        lys_fail(ctx, f"{kind} method .{method} with {args.len()} arguments")
+        return ""
+    }
+    // Map.set evaluates its value before the receiver and
+    // key, and copies it at that point, exactly as stage
+    // 0 sequences it.
+    shadow early_word: int = -1
+    if kind == "Map" && method == "set" {
+        lys_cont_arg(ctx, nodes, args.get(1), elems.get(1))
+        if ctx.error != "" { return "" }
+        lys_cont_encode_word(ctx, nodes, elems.get(1))
+        if ctx.error != "" { return "" }
+        early_word = lys_new_slot(ctx)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(early_word))
+    }
+    atom recv_slot: int = lys_cont_receiver(ctx, nodes, callee.a)
+    if ctx.error != "" { return "" }
+    if method == "len" || method == "size" {
+        lys_cont_load_field(ctx, recv_slot, 0)
+        return "int"
+    }
+    if method == "is_empty" {
+        lys_cont_load_field(ctx, recv_slot, 0)
+        lys_rr(ctx, 133, LYS_RAX, LYS_RAX)
+        lys_setcc_rax(ctx, 4)
+        return "bool"
+    }
+    if method == "clear" {
+        lys_e(ctx, 49)
+        lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        lys_cont_store_field(ctx, recv_slot, 0)
+        return "void"
+    }
+    if kind == "Vec" {
+        return lys_vec_method(ctx, nodes, recv_ty, method, args, recv_slot)
+    }
+    if kind == "Map" {
+        return lys_map_method(ctx, nodes, recv_ty, method, args, recv_slot, early_word)
+    }
+    return lys_set_method(ctx, nodes, recv_ty, method, args, recv_slot)
+}
+
+pulse lys_vec_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, method: str, args: ref Vec<int>, recv_slot: int) -> str {
+    atom elem_ty: str = lys_container_elems(ty).get(0)
+    if method == "push" {
+        lys_cont_arg(ctx, nodes, args.get(0), elem_ty)
+        if ctx.error != "" { return "" }
+        lys_cont_encode_word(ctx, nodes, elem_ty)
+        if ctx.error != "" { return "" }
+        atom word_slot: int = lys_new_slot(ctx)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(word_slot))
+        lys_cont_append_word(ctx, ty, recv_slot, word_slot)
+        return "void"
+    }
+    if method == "reserve" {
+        lys_cont_arg(ctx, nodes, args.get(0), "int")
+        if ctx.error != "" { return "" }
+        lys_cont_ensure_cap(ctx, ty, recv_slot)
+        return "void"
+    }
+    if method == "get" || method == "at" {
+        atom index_slot: int = lys_new_slot(ctx)
+        lys_cont_arg(ctx, nodes, args.get(0), "int")
+        if ctx.error != "" { return "" }
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+        lys_cont_check_index(ctx, recv_slot, index_slot, "Vec.get: index out of range")
+        lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, index_slot, 0, elem_ty)
+        if ctx.error != "" { return "" }
+        return elem_ty
+    }
+    if method == "set" {
+        atom index_slot: int = lys_new_slot(ctx)
+        lys_cont_arg(ctx, nodes, args.get(0), "int")
+        if ctx.error != "" { return "" }
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+        lys_cont_check_index(ctx, recv_slot, index_slot, "Vec.set: index out of range")
+        lys_cont_arg(ctx, nodes, args.get(1), elem_ty)
+        if ctx.error != "" { return "" }
+        lys_cont_encode_word(ctx, nodes, elem_ty)
+        if ctx.error != "" { return "" }
+        atom word_slot: int = lys_new_slot(ctx)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(word_slot))
+        lys_cont_store_word(ctx, ty, recv_slot, index_slot, 0, word_slot)
+        // set returns the assigned value (a copy of it).
+        lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, index_slot, 0, elem_ty)
+        if ctx.error != "" { return "" }
+        return elem_ty
+    }
+    if method == "pop" {
+        lys_cont_check_nonempty(ctx, recv_slot, "Vec.pop: empty Vec")
+        atom index_slot: int = lys_new_slot(ctx)
+        lys_cont_load_field(ctx, recv_slot, 0)
+        lys_add_rax_imm32(ctx, -1)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+        lys_cont_store_field(ctx, recv_slot, 0)
+        lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, index_slot, 0, elem_ty)
+        if ctx.error != "" { return "" }
+        return elem_ty
+    }
+    if method == "first" || method == "last" {
+        shadow message: str = "Vec.first: empty Vec"
+        if method == "last" { message = "Vec.last: empty Vec" }
+        lys_cont_check_nonempty(ctx, recv_slot, message)
+        atom index_slot: int = lys_new_slot(ctx)
+        if method == "first" {
+            lys_e(ctx, 49)
+            lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+        } else {
+            lys_cont_load_field(ctx, recv_slot, 0)
+            lys_add_rax_imm32(ctx, -1)
+        }
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+        lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, index_slot, 0, elem_ty)
+        if ctx.error != "" { return "" }
+        return elem_ty
+    }
+    // remove_at
+    atom index_slot: int = lys_new_slot(ctx)
+    lys_cont_arg(ctx, nodes, args.get(0), "int")
+    if ctx.error != "" { return "" }
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_cont_check_index(ctx, recv_slot, index_slot, "Vec.remove_at: index out of range")
+    lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, index_slot, 0, elem_ty)
+    if ctx.error != "" { return "" }
+    atom result_slot: int = lys_new_slot(ctx)
+    if elem_ty == "float" {
+        lys_movsd_store_rbp(ctx, 0, lys_slot_disp(result_slot))
+    } else {
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    }
+    lys_cont_remove_at(ctx, ty, recv_slot, index_slot)
+    if elem_ty == "float" {
+        lys_movsd_load_rbp(ctx, 0, lys_slot_disp(result_slot))
+    } else {
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    }
+    return elem_ty
+}
+
+pulse lys_map_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, method: str, args: ref Vec<int>, recv_slot: int, early_word: int) -> str {
+    atom elems: Vec<str> = lys_container_elems(ty)
+    atom key_ty: str = elems.get(0)
+    atom value_ty: str = elems.get(1)
+    if method == "keys" {
+        lys_cont_snapshot(ctx, nodes, ty, recv_slot, 0, key_ty)
+        if ctx.error != "" { return "" }
+        return f"Vec<{key_ty}>"
+    }
+    if method == "values" {
+        lys_cont_snapshot(ctx, nodes, ty, recv_slot, 1, value_ty)
+        if ctx.error != "" { return "" }
+        return f"Vec<{value_ty}>"
+    }
+    // Key argument, encoded as a word for lookup. The
+    // stored key on insert is a copy of it; an existing
+    // entry keeps its original key.
+    atom key_word: int = lys_new_slot(ctx)
+    lys_cont_arg(ctx, nodes, args.get(0), key_ty)
+    if ctx.error != "" { return "" }
+    lys_cont_encode_word(ctx, nodes, key_ty)
+    if ctx.error != "" { return "" }
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(key_word))
+    lys_cont_find(ctx, nodes, ty, recv_slot, key_word, key_ty)
+    if ctx.error != "" { return "" }
+    atom found_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
+    if method == "has" {
+        lys_cmp_rax_imm32(ctx, 0)
+        lys_setcc_rax(ctx, 13)
+        return "bool"
+    }
+    if method == "remove" {
+        atom result_slot: int = lys_new_slot(ctx)
+        lys_cmp_rax_imm32(ctx, 0)
+        lys_setcc_rax(ctx, 13)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
+        lys_cmp_rax_imm32(ctx, 0)
+        atom done_label: int = lys_new_label(ctx)
+        lys_jcc(ctx, 12, done_label)
+        lys_cont_remove_at(ctx, ty, recv_slot, found_slot)
+        lys_bind_label(ctx, done_label)
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        return "int"
+    }
+    if method == "get" {
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
+        lys_cmp_rax_imm32(ctx, 0)
+        atom ok_label: int = lys_new_label(ctx)
+        lys_jcc(ctx, 13, ok_label)
+        lys_cont_panic(ctx, "Map.get: key not present")
+        lys_bind_label(ctx, ok_label)
+        lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, found_slot, 1, value_ty)
+        if ctx.error != "" { return "" }
+        return value_ty
+    }
+    if method == "get_or" {
+        // The default evaluates only when the key is
+        // absent, as stage 0's lazy lowering does.
+        atom result_slot: int = lys_new_slot(ctx)
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
+        lys_cmp_rax_imm32(ctx, 0)
+        atom default_label: int = lys_new_label(ctx)
+        atom done_label: int = lys_new_label(ctx)
+        lys_jcc(ctx, 12, default_label)
+        lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, found_slot, 1, value_ty)
+        if ctx.error != "" { return "" }
+        if value_ty == "float" {
+            lys_movsd_store_rbp(ctx, 0, lys_slot_disp(result_slot))
+        } else {
+            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        }
+        lys_jmp(ctx, done_label)
+        lys_bind_label(ctx, default_label)
+        lys_cont_arg(ctx, nodes, args.get(1), value_ty)
+        if ctx.error != "" { return "" }
+        if lys_is_heap(ctx, value_ty) {
+            lys_copy_value(ctx, nodes, value_ty)
+            if ctx.error != "" { return "" }
+        }
+        if value_ty == "float" {
+            lys_movsd_store_rbp(ctx, 0, lys_slot_disp(result_slot))
+        } else {
+            lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        }
+        lys_bind_label(ctx, done_label)
+        if value_ty == "float" {
+            lys_movsd_load_rbp(ctx, 0, lys_slot_disp(result_slot))
+        } else {
+            lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        }
+        return value_ty
+    }
+    // set: the value word was encoded before the receiver
+    // and key evaluated (lys_cont_method).
+    atom index_slot: int = lys_new_slot(ctx)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_cmp_rax_imm32(ctx, 0)
+    atom store_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 13, store_label)
+    // Insert: grow, then append key and value at the end
+    // (remove-then-re-add moves a key to the end).
+    lys_cont_load_field(ctx, recv_slot, 0)
+    lys_add_rax_imm32(ctx, 1)
+    lys_cont_ensure_cap(ctx, ty, recv_slot)
+    lys_cont_load_field(ctx, recv_slot, 0)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_cont_store_word(ctx, ty, recv_slot, index_slot, 0, key_word)
+    lys_cont_load_field(ctx, recv_slot, 0)
+    lys_add_rax_imm32(ctx, 1)
+    lys_cont_store_field(ctx, recv_slot, 0)
+    lys_bind_label(ctx, store_label)
+    lys_cont_store_word(ctx, ty, recv_slot, index_slot, 1, early_word)
+    // set returns the assigned value (a copy of it).
+    lys_cont_load_elem_copy(ctx, nodes, ty, recv_slot, index_slot, 1, value_ty)
+    if ctx.error != "" { return "" }
+    return value_ty
+}
+
+pulse lys_set_method(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, method: str, args: ref Vec<int>, recv_slot: int) -> str {
+    atom elem_ty: str = lys_container_elems(ty).get(0)
+    if method == "to_vec" {
+        lys_cont_snapshot(ctx, nodes, ty, recv_slot, 0, elem_ty)
+        if ctx.error != "" { return "" }
+        return f"Vec<{elem_ty}>"
+    }
+    atom key_word: int = lys_new_slot(ctx)
+    lys_cont_arg(ctx, nodes, args.get(0), elem_ty)
+    if ctx.error != "" { return "" }
+    lys_cont_encode_word(ctx, nodes, elem_ty)
+    if ctx.error != "" { return "" }
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(key_word))
+    lys_cont_find(ctx, nodes, ty, recv_slot, key_word, elem_ty)
+    if ctx.error != "" { return "" }
+    atom found_slot: int = lys_new_slot(ctx)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
+    if method == "has" {
+        lys_cmp_rax_imm32(ctx, 0)
+        lys_setcc_rax(ctx, 13)
+        return "bool"
+    }
+    if method == "remove" {
+        atom result_slot: int = lys_new_slot(ctx)
+        lys_cmp_rax_imm32(ctx, 0)
+        lys_setcc_rax(ctx, 13)
+        lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
+        lys_cmp_rax_imm32(ctx, 0)
+        atom done_label: int = lys_new_label(ctx)
+        lys_jcc(ctx, 12, done_label)
+        lys_cont_remove_at(ctx, ty, recv_slot, found_slot)
+        lys_bind_label(ctx, done_label)
+        lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+        return "int"
+    }
+    // add: insert only when absent; the result says
+    // whether the element was newly inserted.
+    atom result_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(found_slot))
+    lys_cmp_rax_imm32(ctx, 0)
+    atom done_label: int = lys_new_label(ctx)
+    lys_jcc(ctx, 13, done_label)
+    lys_cont_append_word(ctx, ty, recv_slot, key_word)
+    lys_mov_imm32(ctx, LYS_RAX, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    lys_bind_label(ctx, done_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(result_slot))
+    return "bool"
+}
+
+// Bounds-checked Vec indexing, returning the owned copy
+// stage 0 returns. Indexing a Map/Set is a stage-0
+// error (XP2059) and fails loudly by type here.
+pulse lys_cont_index(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom recv_ty: str = lys_expr_type(ctx, nodes, node.a)
+    if lys_container_kind(recv_ty) != "Vec" {
+        lys_fail(ctx, f"indexing {recv_ty}")
+        return ""
+    }
+    atom canon: str = lys_validate_type(ctx, recv_ty, "", 0)
+    if canon == "" { return "" }
+    atom elem_ty: str = lys_container_elems(canon).get(0)
+    atom recv_slot: int = lys_cont_receiver(ctx, nodes, node.a)
+    if ctx.error != "" { return "" }
+    atom index_slot: int = lys_new_slot(ctx)
+    lys_cont_arg(ctx, nodes, node.b, "int")
+    if ctx.error != "" { return "" }
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_cont_check_index(ctx, recv_slot, index_slot, "Vec.get: index out of range")
+    lys_cont_load_elem_copy(ctx, nodes, canon, recv_slot, index_slot, 0, elem_ty)
+    if ctx.error != "" { return "" }
+    return elem_ty
+}
+
+// spawn Vec<T> {} / Map<K, V> {} / Set<T> {}: an empty
+// container. Spawn fields have no stage-0 meaning and
+// fail loudly by name.
+pulse lys_cont_spawn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> str {
+    atom node = nodes.get(idx)
+    atom canon: str = lys_validate_type(ctx, node.text, "", 0)
+    if canon == "" {
+        if ctx.error == "" {
+            lys_fail(ctx, f"spawn {node.text}")
+        }
+        return ""
+    }
+    if node.a >= 0 {
+        lys_fail(ctx, f"container spawn with fields {node.text}")
+        return ""
+    }
+    lys_cont_new(ctx)
+    return canon
+}
+
+// for x in vec: the iterable evaluates once into a temp
+// slot holding a copy (the snapshot stage 0's iteration
+// temp holds; mutation during iteration is XP3008-
+// rejected before codegen), an index walks its live
+// length, and the loop variable binds each element by
+// value. For-in over a Map/Set or anything else is a
+// stage-0 error (XP2078) and fails loudly by type.
+pulse lys_for_in(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom iter_ty: str = lys_expr_type(ctx, nodes, node.a)
+    if lys_container_kind(iter_ty) != "Vec" {
+        lys_fail(ctx, f"for-in over {iter_ty}")
+        return 0
+    }
+    atom canon: str = lys_validate_type(ctx, iter_ty, "", 0)
+    if canon == "" { return 0 }
+    atom elem_ty: str = lys_container_elems(canon).get(0)
+    atom mark: int = ctx.loc_name.len()
+    atom iter_slot: int = lys_new_slot(ctx)
+    lys_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return 0 }
+    lys_copy_value(ctx, nodes, canon)
+    if ctx.error != "" { return 0 }
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(iter_slot))
+    atom index_slot: int = lys_new_slot(ctx)
+    lys_e(ctx, 49)
+    lys_modrm(ctx, 3, LYS_RAX, LYS_RAX)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    atom var_slot: int = lys_new_slot(ctx)
+    ctx.loc_name.push(node.text)
+    ctx.loc_ty.push(elem_ty)
+    ctx.loc_slot.push(var_slot)
+    ctx.loc_ref.push(0)
+    atom cond_label: int = lys_new_label(ctx)
+    atom incr_label: int = lys_new_label(ctx)
+    atom end_label: int = lys_new_label(ctx)
+    lys_bind_label(ctx, cond_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_cont_load_field(ctx, iter_slot, 0)
+    lys_mov_rr(ctx, LYS_RCX, LYS_RAX)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_rr(ctx, 57, LYS_RAX, LYS_RCX)
+    lys_jcc(ctx, 13, end_label)
+    lys_cont_load_elem(ctx, canon, iter_slot, index_slot, 0, elem_ty)
+    lys_store_slot_value(ctx, nodes, elem_ty, lys_slot_disp(var_slot), -1)
+    if ctx.error != "" { return 0 }
+    ctx.loop_break.push(end_label)
+    ctx.loop_cont.push(incr_label)
+    lys_emit_block(ctx, nodes, node.b)
+    ctx.loop_break.pop()
+    ctx.loop_cont.pop()
+    if ctx.error != "" { return 0 }
+    lys_bind_label(ctx, incr_label)
+    lys_load_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_add_rax_imm32(ctx, 1)
+    lys_store_rbp(ctx, LYS_RAX, lys_slot_disp(index_slot))
+    lys_jmp(ctx, cond_label)
+    lys_bind_label(ctx, end_label)
+    lys_scope_truncate(ctx, mark)
+    return 0
+}
