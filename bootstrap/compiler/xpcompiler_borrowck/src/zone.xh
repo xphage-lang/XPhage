@@ -1,0 +1,137 @@
+// xpcompiler_borrowck/zone -- trust-zone checking
+// (XP3010-XP3014), the stage-0 zone family. The file
+// extension is the zone: .xh Logic, .xui UI, .xp0
+// Engine, .xp Beginner. Foreign code (XP3010), raw
+// capability (XP3011) and ambient authority (XP3012)
+// belong in Engine; declarations belong in their own
+// zone (XP3013); a `mut_ref` must not cross a zone
+// boundary out of Logic/UI/Beginner, nor into UI
+// (XP3014). Findings are warnings by default, errors
+// under `--zone=strict`, silent under `--zone=off`, and
+// Beginner findings are suppressed in warning mode so
+// the on-ramp stays quiet. Linked standard-library
+// bodies are trusted and never reported.
+
+forge ZoneCtx {
+    zone: str = ""
+    mode: str = "warn"
+    extern_names: Vec<str> = spawn Vec<str> {}
+}
+
+pulse zone_of_path(path: str) -> str {
+    if str_ends_with(path, ".xp0") { return "Engine" }
+    if str_ends_with(path, ".xui") { return "UI" }
+    if str_ends_with(path, ".xh") { return "Logic" }
+    if str_ends_with(path, ".xp") { return "Beginner" }
+    return ""
+}
+
+pulse zone_issue(ctx: ref ZoneCtx, nodes: ref Vec<Node>, idx: int, code: str, message: str, diags: mut_ref Vec<Diag>) -> int {
+    atom node = nodes.get(idx)
+    if ctx.mode == "strict" {
+        diag_emit(diags, code, message, node.lo, node.hi)
+    } else {
+        diag_emit_warn(diags, code, message, node.lo, node.hi)
+    }
+    return 1
+}
+
+pulse zone_restricted(ctx: ref ZoneCtx) -> bool {
+    return ctx.zone == "Logic" || ctx.zone == "UI"
+}
+
+pulse zone_walk(ctx: mut_ref ZoneCtx, nodes: ref Vec<Node>, idx: int, diags: mut_ref Vec<Diag>) -> int {
+    if idx < 0 || idx >= nodes.len() { return 0 }
+    atom node = nodes.get(idx)
+    if node.kind == ND_UNSAFE && zone_restricted(ctx) {
+        zone_issue(ctx, nodes, idx, "XP3011", f"`unsafe` block in the {ctx.zone} zone: raw capability belongs in the Engine zone (.xp0)", diags)
+    }
+    if node.kind == ND_AMBIENT && zone_restricted(ctx) {
+        zone_issue(ctx, nodes, idx, "XP3012", f"`{node.text}` in the {ctx.zone} zone: ambient authority is an Engine-zone (.xp0) capability", diags)
+    }
+    if (node.kind == ND_ATOM || node.kind == ND_SHADOW || node.kind == ND_PARAM) && zone_restricted(ctx) {
+        if str_contains(node.aux, "*mut") || str_contains(node.aux, "*const") {
+            zone_issue(ctx, nodes, idx, "XP3011", f"raw pointer in the {ctx.zone} zone: pointers are an Engine-zone (.xp0) capability", diags)
+        }
+    }
+    if node.kind == ND_CALL && zone_restricted(ctx) {
+        atom callee = nodes.get(node.a)
+        if callee.kind == ND_IDENT {
+            shadow i: int = 0
+            while i < ctx.extern_names.len() {
+                if ctx.extern_names.get(i) == callee.text {
+                    zone_issue(ctx, nodes, idx, "XP3010", f"call to extern (FFI) pulse `{callee.text}` from the {ctx.zone} zone: wrap the foreign call in an Engine-zone (.xp0) pulse", diags)
+                }
+                i += 1
+            }
+        }
+    }
+    zone_walk(ctx, nodes, node.a, diags)
+    zone_walk(ctx, nodes, node.b, diags)
+    zone_walk(ctx, nodes, node.c, diags)
+    return 1
+}
+
+pulse borrowck_zone_module(nodes: ref Vec<Node>, module: int, path: str, mode: str, diags: mut_ref Vec<Diag>) -> int {
+    if module < 0 || mode == "off" { return 0 }
+    shadow ctx: ZoneCtx = spawn ZoneCtx {}
+    ctx.zone = zone_of_path(path)
+    ctx.mode = mode
+    if ctx.zone == "" || ctx.zone == "Engine" { return 0 }
+    if ctx.zone == "Beginner" && mode != "strict" { return 0 }
+    if str_contains(path, "library/") { return 0 }
+    shadow item: int = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.kind == ND_PULSE && ast_is_extern_pulse(node) && node.value < 2 {
+            ctx.extern_names.push(node.text)
+        }
+        item = node.c
+    }
+    item = nodes.get(module).a
+    while item >= 0 {
+        atom node = nodes.get(item)
+        if node.value < 2 {
+            if node.kind == ND_PULSE && ast_is_extern_pulse(node) {
+                zone_issue(ctx, nodes, item, "XP3010", f"extern (FFI) declaration `{node.text}` in the {ctx.zone} zone: foreign code is an Engine-zone capability", diags)
+            }
+            if node.kind == ND_PULSE && !ast_is_extern_pulse(node) {
+                if str_contains(node.aux, "mut_ref") {
+                    zone_issue(ctx, nodes, item, "XP3014", f"pulse `{node.text}` in the {ctx.zone} zone returns `mut_ref`: a mutable alias must not escape its zone", diags)
+                }
+                if ctx.zone == "UI" {
+                    shadow param: int = node.a
+                    while param >= 0 {
+                        atom pnode = nodes.get(param)
+                        if str_contains(pnode.aux, "mut_ref") {
+                            zone_issue(ctx, nodes, param, "XP3014", f"UI pulse `{node.text}` takes `mut_ref` parameter `{pnode.text}`: the UI zone must not mutate caller storage", diags)
+                        }
+                        param = pnode.c
+                    }
+                }
+                if node.b >= 0 {
+                    zone_walk(ctx, nodes, node.b, diags)
+                }
+            }
+            if node.kind == ND_EXPR_STMT || node.kind == ND_ASSIGN || node.kind == ND_IF || node.kind == ND_WHILE || node.kind == ND_FOR || node.kind == ND_AMBIENT {
+                if ctx.zone == "Logic" {
+                    zone_issue(ctx, nodes, item, "XP3013", "execution statement at the top level of a .xh (Logic) file: Logic declares, Engine (.xp0) executes", diags)
+                }
+                if ctx.zone == "UI" {
+                    zone_issue(ctx, nodes, item, "XP3013", "execution code at the top level of a .xui (UI) file: the UI zone declares screens and flux state", diags)
+                }
+            }
+            if node.kind == ND_IMPL || node.kind == ND_NEXUS {
+                shadow method: int = node.a
+                while method >= 0 {
+                    if nodes.get(method).b >= 0 {
+                        zone_walk(ctx, nodes, nodes.get(method).b, diags)
+                    }
+                    method = nodes.get(method).c
+                }
+            }
+        }
+        item = node.c
+    }
+    return 1
+}
