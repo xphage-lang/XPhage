@@ -1,0 +1,933 @@
+// xpcompiler_codegen_llvm/numeric -- the extended numeric
+// types (decimal, bigint, f32x4/f64x2/i32x4/i64x2) for the
+// LLVM backend, with docs/NUMERIC_TYPES.md as the contract
+// and the XIL backend's emission as the reference.
+//
+// Representation: a value is a ptr to a heap object owned
+// by the xprt runtime (xprt/xprt_numeric.c), exactly the
+// shape forge/enum/container values already have here, so
+// copy-on-store, ref-parameter aliasing, container element
+// words, enum payload words and closure captures all carry
+// it unchanged; the per-type copy/assign/compare helpers
+// (forge.xh) forward to the runtime's deep copy, assign
+// and compare. Every operation is one runtime call, so the
+// semantics -- exact scale-preserving decimal arithmetic,
+// half-even division to 34 significant digits, truncating
+// bigint division, infinite two's-complement bitwise,
+// lane-wise SIMD with all-lanes equality and lexicographic
+// ordering, and the panic messages with exit 101 -- are
+// the runtime's, shared with the Lysogen backend. A
+// program using these types therefore links xprt, as an
+// extern/stdlib program already does; the driver finds it
+// or fails loudly. Objects leak like this backend's other
+// heap values (no owner tracking in this subset yet).
+//
+// A flex literal (unsuffixed, possibly under unary/binary
+// arithmetic) takes the type its context expects, emitted
+// exact: a decimal/bigint literal parses its written text
+// in the runtime, never a binary float or a 64-bit
+// integer; a SIMD context splats it at the lane type.
+
+pulse llvm_is_simd(ty: str) -> bool {
+    atom bare: str = llvm_bare_type(ty)
+    return bare == "f32x4" || bare == "f64x2" || bare == "i32x4" || bare == "i64x2"
+}
+
+pulse llvm_is_extended(ty: str) -> bool {
+    atom bare: str = llvm_bare_type(ty)
+    return bare == "decimal" || bare == "bigint" || llvm_is_simd(bare)
+}
+
+// The runtime's lane-vector kind code for a SIMD type.
+pulse llvm_simd_kind(ty: str) -> int {
+    if ty == "f32x4" { return 0 }
+    if ty == "f64x2" { return 1 }
+    if ty == "i32x4" { return 2 }
+    return 3
+}
+
+pulse llvm_simd_elem(ty: str) -> str {
+    if ty == "f32x4" { return "f32" }
+    if ty == "f64x2" { return "float" }
+    if ty == "i32x4" { return "i32" }
+    if ty == "i64x2" { return "int" }
+    return ""
+}
+
+pulse llvm_simd_lanes(ty: str) -> int {
+    if ty == "f32x4" || ty == "i32x4" { return 4 }
+    return 2
+}
+
+// ---- literals ------------------------------------------------
+
+// The suffix of a numeric literal token, stage 0's
+// spellings (the XIL backend's rule restated: known
+// suffixes first, so the digits in front of a word suffix
+// are never eaten).
+pulse llvm_literal_suffix(text: str) -> str {
+    if str_ends_with(text, "decimal") && text.len() > 7 { return "decimal" }
+    if str_ends_with(text, "bigint") && text.len() > 6 { return "bigint" }
+    if str_ends_with(text, "usize") && text.len() > 5 { return "usize" }
+    if str_ends_with(text, "isize") && text.len() > 5 { return "isize" }
+    if str_ends_with(text, "byte") && text.len() > 4 { return "byte" }
+    shadow sized: Vec<str> = spawn Vec<str> {}
+    sized.push("i16")
+    sized.push("i32")
+    sized.push("i64")
+    sized.push("u16")
+    sized.push("u32")
+    sized.push("u64")
+    sized.push("f32")
+    sized.push("f64")
+    sized.push("i8")
+    sized.push("u8")
+    shadow i: int = 0
+    while i < sized.len() {
+        atom suffix: str = sized.get(i)
+        if str_ends_with(text, suffix) && text.len() > suffix.len() {
+            atom before: int = cast(text.byte_at(text.len() - suffix.len() - 1), int)
+            if before >= 48 && before <= 57 { return suffix }
+            if before == 46 { return suffix }
+            if text.len() > 2 && text.byte_at(0) == 48u8 && (text.byte_at(1) == 120u8 || text.byte_at(1) == 88u8) && llvm_hex_value(before) >= 0 { return suffix }
+        }
+        i += 1
+    }
+    if str_ends_with(text, "f") && text.len() > 1 {
+        atom before: int = cast(text.byte_at(text.len() - 2), int)
+        if before >= 48 && before <= 57 { return "f" }
+    }
+    return ""
+}
+
+// The literal's written body: suffix and digit separators
+// dropped, radix prefix kept.
+pulse llvm_literal_body(text: str) -> str {
+    atom suffix: str = llvm_literal_suffix(text)
+    shadow body: str = text
+    if suffix != "" { body = text.slice(0, text.len() - suffix.len()) }
+    shadow out: str = ""
+    shadow i: int = 0
+    while i < body.len() {
+        if body.byte_at(i) != 95u8 {
+            out = f"{out}{body.slice(i, i + 1)}"
+        }
+        i += 1
+    }
+    return out
+}
+
+// An integer literal's value as a decimal string, whatever
+// its written radix: exact past u64, for bigint/decimal
+// literals written in hex, binary or octal.
+pulse llvm_literal_decimal_value(text: str) -> str {
+    atom body: str = llvm_literal_body(text)
+    shadow radix: int = 10
+    shadow start: int = 0
+    if body.len() > 2 && body.byte_at(0) == 48u8 && (body.byte_at(1) == 120u8 || body.byte_at(1) == 88u8) {
+        radix = 16
+        start = 2
+    }
+    if body.len() > 2 && body.byte_at(0) == 48u8 && (body.byte_at(1) == 98u8 || body.byte_at(1) == 66u8) {
+        radix = 2
+        start = 2
+    }
+    if body.len() > 2 && body.byte_at(0) == 48u8 && (body.byte_at(1) == 111u8 || body.byte_at(1) == 79u8) {
+        radix = 8
+        start = 2
+    }
+    if radix == 10 { return body }
+    shadow out: str = "0"
+    shadow i: int = start
+    while i < body.len() {
+        atom digit: int = llvm_hex_value(cast(body.byte_at(i), int))
+        if digit < 0 || digit >= radix { return body }
+        shadow carry: int = digit
+        shadow next: str = ""
+        shadow j: int = out.len() - 1
+        while j >= 0 {
+            atom cur: int = (cast(out.byte_at(j), int) - 48) * radix + carry
+            next = f"{cur % 10}{next}"
+            carry = cur / 10
+            j -= 1
+        }
+        while carry > 0 {
+            next = f"{carry % 10}{next}"
+            carry = carry / 10
+        }
+        out = next
+        i += 1
+    }
+    shadow first: int = 0
+    while first + 1 < out.len() && out.byte_at(first) == 48u8 { first += 1 }
+    return out.slice(first, out.len())
+}
+
+// Parse exact literal text into a decimal/bigint object.
+pulse llvm_numeric_parse(ctx: mut_ref LlvmCtx, ty: str, text: str) -> LlvmVal {
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = call ptr @xprt_{ty}_parse(ptr {llvm_str_const(ctx, text)})")
+    return llvm_val(ty, reg)
+}
+
+// A suffixed decimal/bigint literal, exact from its text.
+pulse llvm_numeric_literal(ctx: mut_ref LlvmCtx, text: str, is_float: int) -> LlvmVal {
+    atom suffix: str = llvm_literal_suffix(text)
+    if suffix == "decimal" {
+        if is_float == 1 {
+            return llvm_numeric_parse(ctx, "decimal", llvm_literal_body(text))
+        }
+        return llvm_numeric_parse(ctx, "decimal", llvm_literal_decimal_value(text))
+    }
+    if suffix == "bigint" && is_float == 0 {
+        return llvm_numeric_parse(ctx, "bigint", llvm_literal_decimal_value(text))
+    }
+    llvm_fail(ctx, f"numeric literal {text}")
+    return llvm_val("int", "0")
+}
+
+// A flex literal expression: an unsuffixed literal, or
+// unary/binary arithmetic over flex literals only. It
+// takes the type its context expects, as stage 0 types it.
+pulse llvm_is_flex_literal(nodes: ref Vec<Node>, idx: int) -> bool {
+    if idx < 0 || idx >= nodes.len() { return false }
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT || node.kind == ND_FLOAT {
+        return llvm_literal_suffix(node.text) == ""
+    }
+    if node.kind == ND_UNARY && (node.text == "-" || node.text == "+") {
+        return llvm_is_flex_literal(nodes, node.a)
+    }
+    if node.kind == ND_BINARY {
+        if node.text == "+" || node.text == "-" || node.text == "*" || node.text == "/" || node.text == "%" || node.text == "&" || node.text == "|" || node.text == "^" {
+            return llvm_is_flex_literal(nodes, node.a) && llvm_is_flex_literal(nodes, node.b)
+        }
+    }
+    return false
+}
+
+// One lane value as its runtime boundary bits (an f32 lane
+// in the low 32 bits, an i32 lane sign-extended).
+pulse llvm_lane_bits(ctx: mut_ref LlvmCtx, elem: str, value: LlvmVal) -> str {
+    atom coerced: LlvmVal = llvm_coerce(ctx, value, elem)
+    if elem == "int" { return coerced.reg }
+    atom reg: str = llvm_new_tmp(ctx)
+    if elem == "float" {
+        llvm_insn(ctx, f"{reg} = bitcast double {coerced.reg} to i64")
+    } elif elem == "f32" {
+        atom bits: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{bits} = bitcast float {coerced.reg} to i32")
+        llvm_insn(ctx, f"{reg} = zext i32 {bits} to i64")
+    } else {
+        llvm_insn(ctx, f"{reg} = sext i32 {coerced.reg} to i64")
+    }
+    return reg
+}
+
+// Runtime boundary bits back to a lane value.
+pulse llvm_lane_value(ctx: mut_ref LlvmCtx, elem: str, bits: str) -> LlvmVal {
+    if elem == "int" { return llvm_val("int", bits) }
+    atom reg: str = llvm_new_tmp(ctx)
+    if elem == "float" {
+        llvm_insn(ctx, f"{reg} = bitcast i64 {bits} to double")
+        return llvm_val("float", reg)
+    }
+    if elem == "f32" {
+        atom low: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{low} = trunc i64 {bits} to i32")
+        llvm_insn(ctx, f"{reg} = bitcast i32 {low} to float")
+        return llvm_val("f32", reg)
+    }
+    llvm_insn(ctx, f"{reg} = trunc i64 {bits} to i32")
+    return llvm_val("i32", reg)
+}
+
+// A flex literal expression at an extended expected type:
+// decimal/bigint parse the exact text, a SIMD type splats
+// the lane value, unary/binary arithmetic recurses at the
+// same type.
+pulse llvm_numeric_flex(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, expected: str) -> LlvmVal {
+    atom node = nodes.get(idx)
+    if node.kind == ND_INT {
+        if expected == "decimal" || expected == "bigint" {
+            return llvm_numeric_parse(ctx, expected, llvm_literal_decimal_value(node.text))
+        }
+        atom elem: str = llvm_simd_elem(expected)
+        shadow lane: LlvmVal = llvm_val("int", llvm_int_literal(ctx, node.text))
+        if ctx.error != "" { return lane }
+        atom bits: str = llvm_lane_bits(ctx, elem, lane)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_splat(i64 {llvm_simd_kind(expected)}, i64 {bits})")
+        return llvm_val(expected, reg)
+    }
+    if node.kind == ND_FLOAT {
+        if expected == "decimal" {
+            return llvm_numeric_parse(ctx, "decimal", llvm_literal_body(node.text))
+        }
+        if expected == "bigint" {
+            llvm_fail(ctx, f"float literal {node.text} as bigint")
+            return llvm_val("bigint", "null")
+        }
+        atom elem: str = llvm_simd_elem(expected)
+        if elem == "i32" || elem == "int" {
+            llvm_fail(ctx, f"float literal {node.text} as {expected}")
+            return llvm_val(expected, "null")
+        }
+        atom lane: LlvmVal = llvm_val("float", llvm_float_literal(ctx, node.text))
+        if ctx.error != "" { return lane }
+        atom bits: str = llvm_lane_bits(ctx, elem, lane)
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_splat(i64 {llvm_simd_kind(expected)}, i64 {bits})")
+        return llvm_val(expected, reg)
+    }
+    if node.kind == ND_UNARY {
+        atom operand: LlvmVal = llvm_numeric_flex(ctx, nodes, node.a, expected)
+        if ctx.error != "" { return operand }
+        if node.text == "+" { return operand }
+        return llvm_numeric_unary(ctx, "-", operand)
+    }
+    if node.kind == ND_BINARY {
+        atom lhs: LlvmVal = llvm_numeric_flex(ctx, nodes, node.a, expected)
+        if ctx.error != "" { return lhs }
+        atom rhs: LlvmVal = llvm_numeric_flex(ctx, nodes, node.b, expected)
+        if ctx.error != "" { return rhs }
+        return llvm_binary_values(ctx, nodes, node.text, lhs, rhs)
+    }
+    llvm_fail(ctx, f"literal as {expected}")
+    return llvm_val(expected, "null")
+}
+
+// ---- operators -------------------------------------------------
+
+// A binary operation with an extended operand: arithmetic
+// and bigint bitwise/shift through the runtime, comparison
+// through the type's compare helper (forge.xh), everything
+// else loud by name. No implicit conversion: the other
+// operand is the same type (a flex literal was emitted at
+// it) or the front end has already rejected the program.
+pulse llvm_numeric_binary(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, op: str, lhs: LlvmVal, rhs: LlvmVal) -> LlvmVal {
+    if lhs.ty == "bigint" && (op == "<<" || op == ">>") {
+        atom count: LlvmVal = llvm_coerce(ctx, rhs, "int")
+        if ctx.error != "" { return lhs }
+        shadow fn: str = "shl"
+        if op == ">>" { fn = "shr" }
+        atom reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_bigint_{fn}(ptr {lhs.reg}, i64 {count.reg})")
+        return llvm_val("bigint", reg)
+    }
+    if lhs.ty != rhs.ty {
+        llvm_fail(ctx, f"operator {op} on {lhs.ty} and {rhs.ty}")
+        return lhs
+    }
+    if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
+        return llvm_compare_values(ctx, nodes, op, lhs, rhs)
+    }
+    shadow fn: str = ""
+    if op == "+" { fn = "add" }
+    if op == "-" { fn = "sub" }
+    if op == "*" { fn = "mul" }
+    if op == "/" { fn = "div" }
+    if op == "%" { fn = "mod" }
+    if lhs.ty == "bigint" {
+        if op == "&" { fn = "and" }
+        if op == "|" { fn = "or" }
+        if op == "^" { fn = "xor" }
+    }
+    if fn == "" {
+        llvm_fail(ctx, f"operator {op} on {lhs.ty}")
+        return lhs
+    }
+    atom reg: str = llvm_new_tmp(ctx)
+    if llvm_is_simd(lhs.ty) {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_{fn}(i64 {llvm_simd_kind(lhs.ty)}, ptr {lhs.reg}, ptr {rhs.reg})")
+    } else {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_{lhs.ty}_{fn}(ptr {lhs.reg}, ptr {rhs.reg})")
+    }
+    return llvm_val(lhs.ty, reg)
+}
+
+pulse llvm_numeric_unary(ctx: mut_ref LlvmCtx, op: str, operand: LlvmVal) -> LlvmVal {
+    atom reg: str = llvm_new_tmp(ctx)
+    if op == "-" {
+        if llvm_is_simd(operand.ty) {
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_neg(i64 {llvm_simd_kind(operand.ty)}, ptr {operand.reg})")
+        } else {
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_{operand.ty}_neg(ptr {operand.reg})")
+        }
+        return llvm_val(operand.ty, reg)
+    }
+    if op == "~" && operand.ty == "bigint" {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_bigint_not(ptr {operand.reg})")
+        return llvm_val("bigint", reg)
+    }
+    llvm_fail(ctx, f"operator {op} on {operand.ty}")
+    return operand
+}
+
+// The zero value: decimal 0 at scale 0, bigint 0, a SIMD
+// splat of lane zeros.
+pulse llvm_numeric_default(ctx: mut_ref LlvmCtx, ty: str) -> LlvmVal {
+    atom reg: str = llvm_new_tmp(ctx)
+    if llvm_is_simd(ty) {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_zero(i64 {llvm_simd_kind(ty)})")
+    } else {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_{ty}_from_i64(i64 0)")
+    }
+    return llvm_val(ty, reg)
+}
+
+// The copy/assign/compare helper bodies for an extended
+// type (forge.xh generates the helpers). Comparison
+// derives !=, >, <=, >= from == and < exactly as stage
+// 0's operators do, which is what makes a NaN lane order
+// the way it does.
+pulse llvm_numeric_copy_body(ctx: mut_ref LlvmCtx, ty: str, reg: str) -> str {
+    atom copied: str = llvm_new_tmp(ctx)
+    if llvm_is_simd(ty) {
+        llvm_insn(ctx, f"{copied} = call ptr @xprt_simd_copy(i64 {llvm_simd_kind(ty)}, ptr {reg})")
+    } else {
+        llvm_insn(ctx, f"{copied} = call ptr @xprt_{ty}_copy(ptr {reg})")
+    }
+    return copied
+}
+
+pulse llvm_numeric_assign_body(ctx: mut_ref LlvmCtx, ty: str, dst: str, src: str) -> int {
+    if llvm_is_simd(ty) {
+        llvm_insn(ctx, f"call void @xprt_simd_assign(i64 {llvm_simd_kind(ty)}, ptr {dst}, ptr {src})")
+    } else {
+        llvm_insn(ctx, f"call void @xprt_{ty}_assign(ptr {dst}, ptr {src})")
+    }
+    return 0
+}
+
+pulse llvm_numeric_compare_body(ctx: mut_ref LlvmCtx, op: str, ty: str, lhs: str, rhs: str) -> LlvmVal {
+    if llvm_is_simd(ty) {
+        shadow fn: str = "eq"
+        shadow first: str = lhs
+        shadow second: str = rhs
+        shadow negate: int = 0
+        if op == "<" { fn = "lt" }
+        if op == ">" {
+            fn = "lt"
+            first = rhs
+            second = lhs
+        }
+        if op == "<=" {
+            fn = "lt"
+            first = rhs
+            second = lhs
+            negate = 1
+        }
+        if op == ">=" {
+            fn = "lt"
+            negate = 1
+        }
+        atom raw: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{raw} = call i64 @xprt_simd_{fn}(i64 {llvm_simd_kind(ty)}, ptr {first}, ptr {second})")
+        atom reg: str = llvm_new_tmp(ctx)
+        if negate == 1 {
+            llvm_insn(ctx, f"{reg} = icmp eq i64 {raw}, 0")
+        } else {
+            llvm_insn(ctx, f"{reg} = icmp ne i64 {raw}, 0")
+        }
+        return llvm_val("bool", reg)
+    }
+    atom cmp: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{cmp} = call i64 @xprt_{ty}_cmp(ptr {lhs}, ptr {rhs})")
+    shadow pred: str = "eq"
+    if op == "<" { pred = "slt" }
+    if op == ">" { pred = "sgt" }
+    if op == "<=" { pred = "sle" }
+    if op == ">=" { pred = "sge" }
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = icmp {pred} i64 {cmp}, 0")
+    return llvm_val("bool", reg)
+}
+
+// The plain notation as a str value (beam, f-string,
+// cast to str, to_str()).
+pulse llvm_numeric_to_str(ctx: mut_ref LlvmCtx, value: LlvmVal) -> str {
+    atom cstr: str = llvm_new_tmp(ctx)
+    if llvm_is_simd(value.ty) {
+        llvm_insn(ctx, f"{cstr} = call ptr @xprt_simd_to_cstr(i64 {llvm_simd_kind(value.ty)}, ptr {value.reg})")
+    } else {
+        llvm_insn(ctx, f"{cstr} = call ptr @xprt_{value.ty}_to_cstr(ptr {value.reg})")
+    }
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = call ptr @xp_llvm_str_dup(ptr {cstr})")
+    return reg
+}
+
+// ---- construction, methods, cast -------------------------------
+
+// decimal(x) / bigint(x) from str/int/float/bigint, lane
+// vectors from one splat or N lane values at the lane
+// type. The method/construction set and arities are the
+// type checker's table (XP2057/XP2058 there); a shape it
+// rejects fails loudly by name here too.
+pulse llvm_numeric_construct(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, name: str) -> LlvmVal {
+    atom node = nodes.get(idx)
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = node.b
+    while arg >= 0 {
+        arg_nodes.push(arg)
+        arg = nodes.get(arg).c
+    }
+    if name == "decimal" || name == "bigint" {
+        if arg_nodes.len() != 1 {
+            llvm_fail(ctx, f"{name} construction with {arg_nodes.len()} arguments")
+            return llvm_val(name, "null")
+        }
+        atom value: LlvmVal = llvm_expr(ctx, nodes, arg_nodes.get(0))
+        if ctx.error != "" { return value }
+        return llvm_numeric_from_value(ctx, name, value)
+    }
+    atom elem: str = llvm_simd_elem(name)
+    atom lanes: int = llvm_simd_lanes(name)
+    if arg_nodes.len() != 1 && arg_nodes.len() != lanes {
+        llvm_fail(ctx, f"{name} construction with {arg_nodes.len()} arguments")
+        return llvm_val(name, "null")
+    }
+    shadow bits: Vec<str> = spawn Vec<str> {}
+    shadow i: int = 0
+    while i < arg_nodes.len() {
+        atom value: LlvmVal = llvm_expr_exp(ctx, nodes, arg_nodes.get(i), elem)
+        if ctx.error != "" { return value }
+        if llvm_is_float_like(value.ty) && !llvm_is_float_like(elem) {
+            llvm_fail(ctx, f"{name} lane from {value.ty}")
+            return value
+        }
+        bits.push(llvm_lane_bits(ctx, elem, value))
+        if ctx.error != "" { return value }
+        i += 1
+    }
+    atom reg: str = llvm_new_tmp(ctx)
+    if arg_nodes.len() == 1 {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_splat(i64 {llvm_simd_kind(name)}, i64 {bits.get(0)})")
+    } else {
+        shadow joined: str = ""
+        i = 0
+        while i < 4 {
+            if i > 0 { joined = f"{joined}, " }
+            if i < lanes {
+                joined = f"{joined}i64 {bits.get(i)}"
+            } else {
+                joined = f"{joined}i64 0"
+            }
+            i += 1
+        }
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_from_lanes(i64 {llvm_simd_kind(name)}, {joined})")
+    }
+    return llvm_val(name, reg)
+}
+
+// A decimal/bigint built from an already-emitted value:
+// str parses, bigint widens to decimal, decimal truncates
+// to bigint, float converts through double (decimal only),
+// integers widen exactly (u64 through its unsigned form).
+pulse llvm_numeric_from_value(ctx: mut_ref LlvmCtx, name: str, value: LlvmVal) -> LlvmVal {
+    atom reg: str = llvm_new_tmp(ctx)
+    if value.ty == name { return value }
+    if value.ty == "str" {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_{name}_parse(ptr {value.reg})")
+        return llvm_val(name, reg)
+    }
+    if name == "decimal" && value.ty == "bigint" {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_decimal_from_bigint(ptr {value.reg})")
+        return llvm_val(name, reg)
+    }
+    if name == "bigint" && value.ty == "decimal" {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_decimal_to_bigint(ptr {value.reg})")
+        return llvm_val(name, reg)
+    }
+    if llvm_is_float_like(value.ty) {
+        if name != "decimal" {
+            llvm_fail(ctx, f"{name} construction from {value.ty}")
+            return value
+        }
+        atom wide: LlvmVal = llvm_coerce(ctx, value, "float")
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_decimal_from_f64(double {wide.reg})")
+        return llvm_val(name, reg)
+    }
+    if value.ty == "u64" {
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_{name}_from_u64(i64 {value.reg})")
+        return llvm_val(name, reg)
+    }
+    if llvm_is_int_like(value.ty) {
+        atom wide: LlvmVal = llvm_coerce(ctx, value, "int")
+        llvm_insn(ctx, f"{reg} = call ptr @xprt_{name}_from_i64(i64 {wide.reg})")
+        return llvm_val(name, reg)
+    }
+    llvm_fail(ctx, f"{name} construction from {value.ty}")
+    return value
+}
+
+// The return type of an extended method, "" when the
+// receiver type has no such method.
+pulse llvm_numeric_method_type(recv_ty: str, method: str) -> str {
+    if method == "to_str" { return "str" }
+    if recv_ty == "decimal" {
+        if method == "scale" || method == "sign" { return "int" }
+        if method == "is_zero" { return "bool" }
+        if method == "quantize" || method == "set_scale" || method == "abs" { return "decimal" }
+        if method == "to_float" { return "float" }
+        if method == "to_bigint" { return "bigint" }
+        return ""
+    }
+    if recv_ty == "bigint" {
+        if method == "sign" || method == "bit_len" { return "int" }
+        if method == "is_zero" { return "bool" }
+        if method == "abs" || method == "pow" || method == "gcd" { return "bigint" }
+        return ""
+    }
+    if llvm_is_simd(recv_ty) {
+        if method == "lane" || method == "sum" || method == "reduce_sum" || method == "dot" {
+            return llvm_simd_elem(recv_ty)
+        }
+        if method == "with_lane" || method == "lane_min" || method == "lane_max" || method == "abs" {
+            return recv_ty
+        }
+        return ""
+    }
+    return ""
+}
+
+// An extended method call: receiver evaluated once, then
+// arguments at their expected types, then the runtime
+// call.
+pulse llvm_numeric_method(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, recv_ty: str) -> LlvmVal {
+    atom node = nodes.get(idx)
+    atom callee = nodes.get(node.a)
+    atom method: str = callee.text
+    atom ret: str = llvm_numeric_method_type(recv_ty, method)
+    if ret == "" {
+        llvm_fail(ctx, f"method call {method} on {recv_ty}")
+        return llvm_val("int", "0")
+    }
+    shadow arg_nodes: Vec<int> = spawn Vec<int> {}
+    shadow arg: int = node.b
+    while arg >= 0 {
+        arg_nodes.push(arg)
+        arg = nodes.get(arg).c
+    }
+    shadow want: Vec<str> = spawn Vec<str> {}
+    if method == "quantize" || method == "set_scale" || method == "pow" || method == "lane" {
+        want.push("int")
+    }
+    if method == "gcd" { want.push("bigint") }
+    if method == "dot" || method == "lane_min" || method == "lane_max" {
+        want.push(recv_ty)
+    }
+    if method == "with_lane" {
+        want.push("int")
+        want.push(llvm_simd_elem(recv_ty))
+    }
+    if arg_nodes.len() != want.len() {
+        llvm_fail(ctx, f"method call {method} on {recv_ty} with {arg_nodes.len()} arguments")
+        return llvm_val("int", "0")
+    }
+    atom recv: LlvmVal = llvm_expr(ctx, nodes, callee.a)
+    if ctx.error != "" { return recv }
+    shadow args: Vec<LlvmVal> = spawn Vec<LlvmVal> {}
+    shadow i: int = 0
+    while i < arg_nodes.len() {
+        atom value: LlvmVal = llvm_expr_exp(ctx, nodes, arg_nodes.get(i), want.get(i))
+        if ctx.error != "" { return value }
+        if llvm_is_heap(ctx, want.get(i)) {
+            if value.ty != want.get(i) {
+                llvm_fail(ctx, f"conversion from {value.ty} to {want.get(i)}")
+                return value
+            }
+            args.push(value)
+        } else {
+            args.push(llvm_coerce(ctx, value, want.get(i)))
+        }
+        if ctx.error != "" { return value }
+        i += 1
+    }
+    if method == "to_str" {
+        return llvm_val("str", llvm_numeric_to_str(ctx, recv))
+    }
+    atom reg: str = llvm_new_tmp(ctx)
+    if recv_ty == "decimal" || recv_ty == "bigint" {
+        if method == "scale" || method == "sign" || method == "bit_len" {
+            llvm_insn(ctx, f"{reg} = call i64 @xprt_{recv_ty}_{method}(ptr {recv.reg})")
+            return llvm_val("int", reg)
+        }
+        if method == "is_zero" {
+            atom raw: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{raw} = call i64 @xprt_{recv_ty}_is_zero(ptr {recv.reg})")
+            llvm_insn(ctx, f"{reg} = icmp ne i64 {raw}, 0")
+            return llvm_val("bool", reg)
+        }
+        if method == "abs" {
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_{recv_ty}_abs(ptr {recv.reg})")
+            return llvm_val(recv_ty, reg)
+        }
+        if method == "quantize" || method == "set_scale" {
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_decimal_quantize(ptr {recv.reg}, i64 {args.get(0).reg})")
+            return llvm_val("decimal", reg)
+        }
+        if method == "to_float" {
+            llvm_insn(ctx, f"{reg} = call double @xprt_decimal_to_f64(ptr {recv.reg})")
+            return llvm_val("float", reg)
+        }
+        if method == "to_bigint" {
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_decimal_to_bigint(ptr {recv.reg})")
+            return llvm_val("bigint", reg)
+        }
+        if method == "pow" {
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_bigint_pow(ptr {recv.reg}, i64 {args.get(0).reg})")
+            return llvm_val("bigint", reg)
+        }
+        if method == "gcd" {
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_bigint_gcd(ptr {recv.reg}, ptr {args.get(0).reg})")
+            return llvm_val("bigint", reg)
+        }
+    }
+    if llvm_is_simd(recv_ty) {
+        atom kind: int = llvm_simd_kind(recv_ty)
+        atom elem: str = llvm_simd_elem(recv_ty)
+        if method == "lane" {
+            llvm_insn(ctx, f"{reg} = call i64 @xprt_simd_lane(i64 {kind}, ptr {recv.reg}, i64 {args.get(0).reg})")
+            return llvm_lane_value(ctx, elem, reg)
+        }
+        if method == "with_lane" {
+            atom bits: str = llvm_lane_bits(ctx, elem, args.get(1))
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_with_lane(i64 {kind}, ptr {recv.reg}, i64 {args.get(0).reg}, i64 {bits})")
+            return llvm_val(recv_ty, reg)
+        }
+        if method == "sum" || method == "reduce_sum" {
+            llvm_insn(ctx, f"{reg} = call i64 @xprt_simd_sum(i64 {kind}, ptr {recv.reg})")
+            return llvm_lane_value(ctx, elem, reg)
+        }
+        if method == "dot" {
+            llvm_insn(ctx, f"{reg} = call i64 @xprt_simd_dot(i64 {kind}, ptr {recv.reg}, ptr {args.get(0).reg})")
+            return llvm_lane_value(ctx, elem, reg)
+        }
+        if method == "lane_min" || method == "lane_max" {
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_{method}(i64 {kind}, ptr {recv.reg}, ptr {args.get(0).reg})")
+            return llvm_val(recv_ty, reg)
+        }
+        if method == "abs" {
+            llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_abs(i64 {kind}, ptr {recv.reg})")
+            return llvm_val(recv_ty, reg)
+        }
+    }
+    llvm_fail(ctx, f"method call {method} on {recv_ty}")
+    return llvm_val("int", "0")
+}
+
+// cast(value, Target) with an extended side: decimal/
+// bigint convert from str by parsing, from int/float/
+// bigint/decimal by construction; an extended value casts
+// to str by its plain notation, to an integer by
+// truncation toward zero (saturating at int, wrapping at
+// a sized width), to float through double. A lane vector
+// casts only to str.
+pulse llvm_numeric_cast(ctx: mut_ref LlvmCtx, target: str, value: LlvmVal) -> LlvmVal {
+    if target == "decimal" || target == "bigint" {
+        return llvm_numeric_from_value(ctx, target, value)
+    }
+    if llvm_is_simd(target) {
+        if value.ty == target { return value }
+        llvm_fail(ctx, f"cast from {value.ty} to {target}")
+        return value
+    }
+    if target == "str" {
+        return llvm_val("str", llvm_numeric_to_str(ctx, value))
+    }
+    if value.ty == "decimal" || value.ty == "bigint" {
+        if llvm_is_float_like(target) {
+            atom reg: str = llvm_new_tmp(ctx)
+            llvm_insn(ctx, f"{reg} = call double @xprt_{value.ty}_to_f64(ptr {value.reg})")
+            return llvm_coerce(ctx, llvm_val("float", reg), target)
+        }
+        if llvm_is_int_like(target) && target != "bool" && target != "char" {
+            shadow big: str = value.reg
+            if value.ty == "decimal" {
+                big = llvm_new_tmp(ctx)
+                llvm_insn(ctx, f"{big} = call ptr @xprt_decimal_to_bigint(ptr {value.reg})")
+            }
+            atom reg: str = llvm_new_tmp(ctx)
+            if target == "int" {
+                llvm_insn(ctx, f"{reg} = call i64 @xprt_bigint_to_i64(ptr {big})")
+                return llvm_val("int", reg)
+            }
+            llvm_insn(ctx, f"{reg} = call i64 @xprt_bigint_low_bits(ptr {big})")
+            return llvm_coerce(ctx, llvm_val("u64", reg), target)
+        }
+    }
+    llvm_fail(ctx, f"cast from {value.ty} to {target}")
+    return value
+}
+
+// ---- lane indexing ---------------------------------------------
+
+// v[i]: a bounds-checked lane read (the runtime panics
+// with stage 0's message).
+pulse llvm_numeric_index(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int, recv_ty: str) -> LlvmVal {
+    atom node = nodes.get(idx)
+    atom recv: LlvmVal = llvm_expr(ctx, nodes, node.a)
+    if ctx.error != "" { return recv }
+    atom index: LlvmVal = llvm_expr_exp(ctx, nodes, node.b, "int")
+    if ctx.error != "" { return index }
+    atom coerced: LlvmVal = llvm_coerce(ctx, index, "int")
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = call i64 @xprt_simd_lane(i64 {llvm_simd_kind(recv_ty)}, ptr {recv.reg}, i64 {coerced.reg})")
+    return llvm_lane_value(ctx, llvm_simd_elem(recv_ty), reg)
+}
+
+// Whether an assignment target is a SIMD lane write.
+pulse llvm_is_lane_assign(ctx: ref LlvmCtx, nodes: ref Vec<Node>, target: int) -> bool {
+    if target < 0 || target >= nodes.len() { return false }
+    atom node = nodes.get(target)
+    if node.kind != ND_INDEX { return false }
+    return llvm_is_simd(llvm_expr_type(ctx, nodes, node.a))
+}
+
+// v[i] = x and v[i] op= x: lanes are values, so a lane
+// write is a with_lane copy written back. Receiver, index
+// and right side evaluate once, in that order; the
+// current lane reads after the right side, as stage 0's
+// generated code sequences it. A base that is not a place
+// (a call result) writes into the temporary and is lost,
+// as stage 0 treats it.
+pulse llvm_lane_assign(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
+    atom node = nodes.get(idx)
+    atom target = nodes.get(node.a)
+    atom recv_ty: str = llvm_expr_type(ctx, nodes, target.a)
+    atom elem: str = llvm_simd_elem(recv_ty)
+    atom kind: int = llvm_simd_kind(recv_ty)
+    shadow place: LlvmPlace = spawn LlvmPlace {}
+    shadow has_place: int = 0
+    shadow temp: LlvmVal = llvm_val(recv_ty, "null")
+    atom base_node = nodes.get(target.a)
+    if base_node.kind == ND_IDENT || base_node.kind == ND_FIELD {
+        place = llvm_place(ctx, nodes, target.a)
+        if ctx.error != "" { return 0 }
+        has_place = 1
+    } else {
+        temp = llvm_expr(ctx, nodes, target.a)
+        if ctx.error != "" { return 0 }
+    }
+    atom index: LlvmVal = llvm_expr_exp(ctx, nodes, target.b, "int")
+    if ctx.error != "" { return 0 }
+    atom index_int: LlvmVal = llvm_coerce(ctx, index, "int")
+    atom rhs: LlvmVal = llvm_expr_exp(ctx, nodes, node.b, elem)
+    if ctx.error != "" { return 0 }
+    shadow current: LlvmVal = temp
+    if has_place == 1 {
+        current = llvm_place_load(ctx, place)
+    }
+    shadow stored: LlvmVal = rhs
+    if node.text != "=" {
+        atom base_op: str = node.text.slice(0, node.text.len() - 1)
+        atom lane_reg: str = llvm_new_tmp(ctx)
+        llvm_insn(ctx, f"{lane_reg} = call i64 @xprt_simd_lane(i64 {kind}, ptr {current.reg}, i64 {index_int.reg})")
+        atom lane: LlvmVal = llvm_lane_value(ctx, elem, lane_reg)
+        stored = llvm_binary_values(ctx, nodes, base_op, lane, rhs)
+        if ctx.error != "" { return 0 }
+    }
+    atom bits: str = llvm_lane_bits(ctx, elem, stored)
+    if ctx.error != "" { return 0 }
+    atom reg: str = llvm_new_tmp(ctx)
+    llvm_insn(ctx, f"{reg} = call ptr @xprt_simd_with_lane(i64 {kind}, ptr {current.reg}, i64 {index_int.reg}, i64 {bits})")
+    if has_place == 1 {
+        if place.is_ref == 1 {
+            atom dst: LlvmVal = llvm_load_slot(ctx, place.slot, place.ty)
+            return llvm_assign_contents(ctx, nodes, place.ty, dst.reg, reg)
+        }
+        return llvm_place_store(ctx, nodes, place, llvm_val(recv_ty, reg))
+    }
+    return 0
+}
+
+// ---- runtime declarations --------------------------------------
+
+// The xprt numeric runtime surface (xprt_numeric.h).
+// Declaring it in every module is harmless; a program
+// that never calls it links no runtime, as the driver's
+// xprt_ scan reads the call sites, not these declarations
+// -- so the declarations carry no xprt_ name the scan
+// could mistake for a use... they do: the scan is a plain
+// substring search. The preamble therefore declares them
+// only through this pulse, and emit.xh includes it only
+// when a numeric call was emitted (ctx flag below is the
+// call sites' own text, checked at module assembly).
+pulse llvm_numeric_decls() -> str {
+    shadow out: str = ""
+    out = out + "declare ptr @xprt_bigint_from_i64(i64)\n"
+    out = out + "declare ptr @xprt_bigint_from_u64(i64)\n"
+    out = out + "declare ptr @xprt_bigint_parse(ptr)\n"
+    out = out + "declare ptr @xprt_bigint_copy(ptr)\n"
+    out = out + "declare void @xprt_bigint_assign(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_to_cstr(ptr)\n"
+    out = out + "declare i64 @xprt_bigint_to_i64(ptr)\n"
+    out = out + "declare i64 @xprt_bigint_low_bits(ptr)\n"
+    out = out + "declare double @xprt_bigint_to_f64(ptr)\n"
+    out = out + "declare i64 @xprt_bigint_sign(ptr)\n"
+    out = out + "declare i64 @xprt_bigint_is_zero(ptr)\n"
+    out = out + "declare i64 @xprt_bigint_bit_len(ptr)\n"
+    out = out + "declare ptr @xprt_bigint_abs(ptr)\n"
+    out = out + "declare ptr @xprt_bigint_neg(ptr)\n"
+    out = out + "declare ptr @xprt_bigint_not(ptr)\n"
+    out = out + "declare ptr @xprt_bigint_pow(ptr, i64)\n"
+    out = out + "declare ptr @xprt_bigint_gcd(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_add(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_sub(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_mul(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_div(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_mod(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_and(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_or(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_xor(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_bigint_shl(ptr, i64)\n"
+    out = out + "declare ptr @xprt_bigint_shr(ptr, i64)\n"
+    out = out + "declare i64 @xprt_bigint_cmp(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_decimal_from_i64(i64)\n"
+    out = out + "declare ptr @xprt_decimal_from_u64(i64)\n"
+    out = out + "declare ptr @xprt_decimal_from_f64(double)\n"
+    out = out + "declare ptr @xprt_decimal_from_bigint(ptr)\n"
+    out = out + "declare ptr @xprt_decimal_parse(ptr)\n"
+    out = out + "declare ptr @xprt_decimal_copy(ptr)\n"
+    out = out + "declare void @xprt_decimal_assign(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_decimal_to_cstr(ptr)\n"
+    out = out + "declare double @xprt_decimal_to_f64(ptr)\n"
+    out = out + "declare ptr @xprt_decimal_to_bigint(ptr)\n"
+    out = out + "declare i64 @xprt_decimal_scale(ptr)\n"
+    out = out + "declare i64 @xprt_decimal_sign(ptr)\n"
+    out = out + "declare i64 @xprt_decimal_is_zero(ptr)\n"
+    out = out + "declare ptr @xprt_decimal_abs(ptr)\n"
+    out = out + "declare ptr @xprt_decimal_neg(ptr)\n"
+    out = out + "declare ptr @xprt_decimal_quantize(ptr, i64)\n"
+    out = out + "declare ptr @xprt_decimal_add(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_decimal_sub(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_decimal_mul(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_decimal_div(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_decimal_mod(ptr, ptr)\n"
+    out = out + "declare i64 @xprt_decimal_cmp(ptr, ptr)\n"
+    out = out + "declare ptr @xprt_simd_zero(i64)\n"
+    out = out + "declare ptr @xprt_simd_splat(i64, i64)\n"
+    out = out + "declare ptr @xprt_simd_from_lanes(i64, i64, i64, i64, i64)\n"
+    out = out + "declare ptr @xprt_simd_copy(i64, ptr)\n"
+    out = out + "declare void @xprt_simd_assign(i64, ptr, ptr)\n"
+    out = out + "declare ptr @xprt_simd_to_cstr(i64, ptr)\n"
+    out = out + "declare i64 @xprt_simd_lane(i64, ptr, i64)\n"
+    out = out + "declare ptr @xprt_simd_with_lane(i64, ptr, i64, i64)\n"
+    out = out + "declare ptr @xprt_simd_add(i64, ptr, ptr)\n"
+    out = out + "declare ptr @xprt_simd_sub(i64, ptr, ptr)\n"
+    out = out + "declare ptr @xprt_simd_mul(i64, ptr, ptr)\n"
+    out = out + "declare ptr @xprt_simd_div(i64, ptr, ptr)\n"
+    out = out + "declare ptr @xprt_simd_mod(i64, ptr, ptr)\n"
+    out = out + "declare ptr @xprt_simd_neg(i64, ptr)\n"
+    out = out + "declare ptr @xprt_simd_abs(i64, ptr)\n"
+    out = out + "declare ptr @xprt_simd_lane_min(i64, ptr, ptr)\n"
+    out = out + "declare ptr @xprt_simd_lane_max(i64, ptr, ptr)\n"
+    out = out + "declare i64 @xprt_simd_sum(i64, ptr)\n"
+    out = out + "declare i64 @xprt_simd_dot(i64, ptr, ptr)\n"
+    out = out + "declare i64 @xprt_simd_eq(i64, ptr, ptr)\n"
+    out = out + "declare i64 @xprt_simd_lt(i64, ptr, ptr)\n"
+    out = out + "\n"
+    return out
+}
