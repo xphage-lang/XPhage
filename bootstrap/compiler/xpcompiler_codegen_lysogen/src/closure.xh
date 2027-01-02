@@ -202,7 +202,7 @@ pulse lys_closure_body_type(ctx: ref LysCtx, nodes: ref Vec<Node>, idx: int, bou
         atom left: str = lys_closure_body_type(ctx, nodes, node.a, bound_names, bound_tys)
         atom right: str = lys_closure_body_type(ctx, nodes, node.b, bound_names, bound_tys)
         if left == "str" || right == "str" { return "str" }
-        if left == "float" || right == "float" { return "float" }
+        if left == "float" || left == "f32" || right == "float" || right == "f32" { return "float" }
         if left == "" || right == "" { return "" }
         return "int"
     }
@@ -494,7 +494,7 @@ pulse lys_store_capture(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, ty: str, inde
         lys_copy_value(ctx, nodes, ty)
         if ctx.error != "" { return 0 }
     }
-    if ty == "float" {
+    if ty == "float" || ty == "f32" {
         lys_movq_rax_xmm0(ctx)
     }
     lys_load_rbp(ctx, LYS_RCX, lys_slot_disp(0))
@@ -866,7 +866,7 @@ pulse lys_closure_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, ty: 
             pty = lys_bare_type(params.get(i - 1))
         }
         param_tys.push(pty)
-        if pty == "float" {
+        if pty == "float" || pty == "f32" {
             if float_count < 8 {
                 arg_kind.push(1)
                 arg_reg.push(float_count)
@@ -915,7 +915,7 @@ pulse lys_closure_call(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, idx: int, ty: 
         if ctx.error != "" { return "" }
         lys_convert(ctx, arg_ty, param_tys.get(i + 1))
         if ctx.error != "" { return "" }
-        if param_tys.get(i + 1) == "float" {
+        if param_tys.get(i + 1) == "float" || param_tys.get(i + 1) == "f32" {
             lys_movsd_store_rsp(ctx, 0, arg_slot.get(i + 1))
         } else {
             lys_store_rsp(ctx, LYS_RAX, arg_slot.get(i + 1))
@@ -988,7 +988,7 @@ pulse lys_closure_prologue(ctx: mut_ref LysCtx, ty: str, cap_names: ref Vec<str>
             is_ref = 1
         }
         ctx.loc_ref.push(is_ref)
-        if pty == "float" {
+        if pty == "float" || pty == "f32" {
             if float_count < 8 {
                 lys_movsd_store_rbp(ctx, float_count, lys_slot_disp(slot))
                 float_count += 1
@@ -1077,7 +1077,7 @@ pulse lys_emit_closure_fn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, index: int)
         i = 0
         while i < params.len() {
             atom pty: str = lys_bare_type(params.get(i))
-            if pty == "float" {
+            if pty == "float" || pty == "f32" {
                 if float_count < 8 {
                     arg_kind.push(1)
                     arg_reg.push(float_count)
@@ -1122,7 +1122,7 @@ pulse lys_emit_closure_fn(ctx: mut_ref LysCtx, nodes: ref Vec<Node>, index: int)
         while i < params.len() {
             atom pty: str = lys_bare_type(params.get(i))
             atom slot: int = ctx.loc_slot.get(param_start + i)
-            if pty == "float" {
+            if pty == "float" || pty == "f32" {
                 lys_movsd_load_rbp(ctx, 0, lys_slot_disp(slot))
                 lys_movsd_store_rsp(ctx, 0, arg_slot.get(i))
             } else {
