@@ -117,7 +117,7 @@ pulse main() -> int {
     atom extern_src: str = "extern \"C\" { pulse xprt_thing(x: int) -> int } extern \"C\" pulse xprt_other() -> void pulse declared(x: int) -> int pulse main() -> int { return xprt_thing(1) }"
     check("extern + declared-only", run_front_end(extern_src) == 0)
 
-    atom misc: str = "flux counter: int = 0 pulse main() -> int { counter += 1 atom pair = (1, \"two\") atom bits: int = (8 >> 1) & 3 atom ok: bool = bits == 4 && counter < 10 beam pair beam ok return bits }"
+    atom misc: str = "flux counter: int = 0 pulse main() -> int { counter += 1 atom pair = (1, \"two\") atom bits: int = (8 >> 1) & 3 atom ok: bool = bits == 4 && counter < 10 beam pair.0 beam ok return bits }"
     check("flux/tuple/shift/compare-vs-generic", run_front_end(misc) == 0)
 
 
@@ -552,7 +552,7 @@ pulse main() -> int {
     // Result-like enum propagates like Result), XP2040-2045.
     atom try_decl: str = "enum Result<T, E> { Ok(T) Err(E) } enum Option<T> { Some(T) None } enum Outcome { Ok(int) Err(str) } pulse get() -> Result<int, str> { return Result.Ok(1) } pulse get_outcome() -> Outcome { return Outcome.Ok(2) } "
     check("try: custom Result-like shape", run_front_end(try_decl + "pulse run() -> Outcome { atom v: int = get_outcome()? return Outcome.Ok(v) } pulse main() -> int { return 0 }") == 0)
-    check("try: closure returns from closure", run_front_end(try_decl + "pulse main() -> int { atom f: pulse(int) -> Result<int, str> = |x: int| -> Result<int, str> { atom v = get()? return Result.Ok(v + x) } beam f(1) return 0 }") == 0)
+    check("try: closure returns from closure", run_front_end(try_decl + "pulse main() -> int { atom f: pulse(int) -> Result<int, str> = |x: int| -> Result<int, str> { atom v = get()? return Result.Ok(v + x) } atom r = f(1) probe r { diverge Result.Ok(v) -> beam v diverge Result.Err(e) -> beam e } return 0 }") == 0)
     check("XP2040 try at top level", count_code(try_decl + "atom x = get()? pulse main() -> int { return 0 }", "XP2040") == 1)
     check("XP2041 try in int pulse", count_code(try_decl + "pulse run() -> int { atom v = get()? return v } pulse main() -> int { return 0 }", "XP2041") == 1)
     check("XP2042 try on int", count_code(try_decl + "pulse plain() -> int { return 5 } pulse run() -> Result<int, str> { atom v = plain()? return Result.Ok(v) } pulse main() -> int { return 0 }", "XP2042") == 1)
@@ -803,6 +803,34 @@ pulse main() -> int {
     check("xcu: bad version is loud", str_contains(lnk_read_xcu(str_from_bytes(bad_ver), "t.xcu").error, "unsupported XCU version 99"))
     check("xcu: garbage is loud", str_contains(lnk_read_xcu("not an object at all........", "t.bin").error, "not an XCU"))
     check("string: str_from_bytes exact", str_from_bytes(xcu_bytes).len() == xcu_bytes.len() && cast(str_from_bytes(xcu_bytes).byte_at(0), int) == 88)
+
+    // Pipeline, tuples, generic-method closure inference,
+    // beam diagnostics, and the XPIR dump.
+    check("pipeline: named/closure/lambda targets clean", run_front_end("pulse inc(x: int) -> int { return x + 1 } pulse main() -> int { atom f = |x: int| x * 2 beam 41 |> inc beam 21 |> f beam 5 |> |x| x + 37 return 0 }") == 0)
+    check("pipeline: arity is XP2004", count_code("pulse two(a: int, b: int) -> int { return a + b } pulse main() -> int { beam 1 |> two return 0 }", "XP2004") == 1)
+    check("tuple: literal/field/destructure clean", run_front_end("pulse main() -> int { atom pair = (|x: int| x + 1, 41) atom (f, n) = pair beam f(n) beam pair.1 return 0 }") == 0)
+    check("tuple: beam is XP2073", count_code("pulse main() -> int { beam (42,) return 0 }", "XP2073") == 1)
+    check("closure: beam is XP2067", count_code("pulse main() -> int { atom f = |x: int| x beam f return 0 }", "XP2067") == 1)
+    check("generic method: closure-bound parameter clean", run_front_end("forge Box<T> { v: T } impl<T> Box<T> { pulse run<U>(self, f: pulse(Box<U>) -> U) -> U { return f(spawn Box<U> { v: self.v }) } } pulse main() -> int { atom b = spawn Box<int> { v: 41 } beam b.run(|bx: Box<int>| bx.v + 1) return 0 }") == 0)
+    check("generic method: shape conflict is XP2065", count_code("forge Box<T> { v: T } impl<T> Box<T> { pulse run<U>(self, f: pulse(Box<U>) -> U) -> U { return f(spawn Box<U> { v: self.v }) } } pulse main() { atom b = spawn Box<int> { v: 41 } beam b.run(|v: Vec<int>| v.len()) }", "XP2065") == 1)
+    shadow ir_args: Vec<str> = spawn Vec<str> {}
+    ir_args.push("xpcompiler") ir_args.push("--emit=ir") ir_args.push("main.xp")
+    check("driver: --emit=ir parsed", session_from_args(ir_args).emit_ir)
+    shadow ir_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow ir_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow ir_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow ir_body: MirBody = spawn MirBody {}
+    shadow ir_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom ir_summary: CompileSummary = run_compiler("pulse add(a: int, b: int) -> int { return a + b } pulse main() -> int { atom x = add(1, 2) beam x return 0 }", ir_toks, ir_nodes, ir_hir, ir_body, ir_diags)
+    atom ir_dump: XpirResult = xpir_emit_module(ir_nodes, ir_summary.module, "main.xp")
+    check("xpir: core dump shape", ir_dump.error == "" && str_contains(ir_dump.text, "; XPhage IR Module: main.xp") && str_contains(ir_dump.text, "%r0 = add %a %b ; +") && str_contains(ir_dump.text, "%r1 = call 1 2 ; add"))
+    shadow ir2_toks: Vec<Token> = spawn Vec<Token> {}
+    shadow ir2_nodes: Vec<Node> = spawn Vec<Node> {}
+    shadow ir2_hir: Vec<HirNode> = spawn Vec<HirNode> {}
+    shadow ir2_body: MirBody = spawn MirBody {}
+    shadow ir2_diags: Vec<Diag> = spawn Vec<Diag> {}
+    atom ir2_summary: CompileSummary = run_compiler("pulse main() -> int { atom v: Vec<int> = spawn Vec<int> {} beam v.len() return 0 }", ir2_toks, ir2_nodes, ir2_hir, ir2_body, ir2_diags)
+    check("xpir: outside core surface is loud", xpir_emit_module(ir2_nodes, ir2_summary.module, "main.xp").error != "")
 
     if failures > 0 {
         beam f"{failures} test(s) failed"
