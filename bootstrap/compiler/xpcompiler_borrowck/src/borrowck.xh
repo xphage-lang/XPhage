@@ -581,5 +581,9 @@ pulse borrowck_module(nodes: ref Vec<Node>, module: int, diags: mut_ref Vec<Diag
         } } } } }
         item = node.c
     }
+    borrowck_ffi_module(nodes, module, diags)
+    borrowck_task_module(nodes, module, diags)
+    borrowck_loans_module(nodes, module, diags)
+    borrowck_capsule_module(nodes, module, diags)
     return diags.len() - before
 }
