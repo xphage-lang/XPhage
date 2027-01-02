@@ -57,6 +57,14 @@ atom ND_UNSAFE: int = 39
 // Ambient authority expression: text is the keyword
 // (bypass/proc/env/glob/ether), `a` the operand.
 atom ND_AMBIENT: int = 40
+// Pipeline: `expr |> target` calls the one-argument
+// closure/pulse target with expr (stage 0 PipelineExpr).
+// `a` is the argument expression, `b` the target; type
+// checking gives the target its stage-0 shape (an
+// unannotated lambda parameter reads the argument type),
+// and monomorphisation rewrites it to an ordinary call
+// before code generation, so every backend sees a call.
+atom ND_PIPELINE: int = 41
 
 forge Node {
     kind: int = 0
@@ -159,6 +167,7 @@ pulse ast_kind_name(kind: int) -> str {
     if kind == 38 { return "capsule" }
     if kind == 39 { return "unsafe" }
     if kind == 40 { return "ambient" }
+    if kind == 41 { return "pipeline" }
     return "node"
 }
 
