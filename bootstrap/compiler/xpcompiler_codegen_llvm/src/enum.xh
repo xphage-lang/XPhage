@@ -114,7 +114,7 @@ pulse llvm_enum_slots(ctx: ref LlvmCtx, enum_name: str) -> int {
 // aggregate payload deep-copies first, so the enum owns
 // its payload exactly as a forge owns a field.
 pulse llvm_payload_encode(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, ty: str, value: LlvmVal) -> str {
-    if llvm_is_aggregate(ctx, ty) {
+    if llvm_is_heap(ctx, ty) {
         if value.ty != ty {
             llvm_fail(ctx, f"conversion from {value.ty} to {ty}")
             return "0"
@@ -577,7 +577,7 @@ pulse llvm_probe(ctx: mut_ref LlvmCtx, nodes: ref Vec<Node>, idx: int) -> int {
             llvm_insn(ctx, f"{reg} = icmp eq i64 {tag}, {variant_index}")
             test = llvm_val("bool", reg)
         } else {
-            if llvm_is_aggregate(ctx, scrutinee.ty) {
+            if llvm_is_heap(ctx, scrutinee.ty) {
                 llvm_fail(ctx, f"probe pattern {pattern} on {scrutinee.ty}")
                 return 0
             }
