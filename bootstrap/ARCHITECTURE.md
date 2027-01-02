@@ -23,6 +23,8 @@ source
   -> xpcompiler_monomorphize generics + nexus/impl ->
                              concrete specializations
   -> xpcompiler_codegen_xil  MIR -> goto C++ (--emit=xil)
+  -> xpcompiler_codegen_llvm concrete AST -> LLVM IR text (--emit=llvm)
+  -> xpcompiler_codegen_lysogen concrete AST -> x86_64 ELF object (--emit=obj)
 ```
 
 `xpcompiler_interface` orchestrates the pipeline;
@@ -53,6 +55,8 @@ source
 | `xpcompiler_mir_dataflow` | `rustc_mir_dataflow` | reachability, liveness |
 | `xpcompiler_monomorphize` | `rustc_monomorphize` | demand-driven generic specialization, nexus/impl method desugaring |
 | `xpcompiler_codegen_xil` | `rustc_codegen_*` | MIR -> goto C++, scalar + forge/enum/probe/generic subset |
+| `xpcompiler_codegen_llvm` | `rustc_codegen_llvm` | LLVM IR text, scalar subset, loud outside it |
+| `xpcompiler_codegen_lysogen` | `rustc_codegen_*` (own backend) | x86_64 machine code -> ELF64 object, scalar subset |
 | `xpcompiler_const_eval` | `rustc_const_eval` | integer folding |
 | `xpcompiler_query_system` | `rustc_query_system` | dep graph, query cache |
 | `xpcompiler_incremental` | `rustc_incremental` | result cache, replay on hit |
@@ -67,8 +71,7 @@ Planned, in rustc order, each added only with a real
 implementation: `xpcompiler_expand` (macros),
 `xpcompiler_hir_analysis`, `xpcompiler_pattern_analysis`,
 `xpcompiler_mir_transform`,
-`xpcompiler_codegen_ssa`, `xpcompiler_codegen_llvm`,
-`xpcompiler_codegen_lysogen`, `xpcompiler_query_impl`,
+`xpcompiler_codegen_ssa`, `xpcompiler_query_impl`,
 `xpcompiler_passes`, `xpcompiler_lint_defs`.
 
 ## Query system and incremental compilation
