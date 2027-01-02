@@ -20,6 +20,9 @@ forge Session {
     emit_llvm: bool = false
     emit_obj: bool = false
     emit_xcu: bool = false
+    // An explicit --emit=obj (ELF object only, no link),
+    // as opposed to --backend=lysogen's build route.
+    emit_obj_only: bool = false
     incremental: bool = true
     check_only: bool = true
     quiet: bool = false
@@ -118,6 +121,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
             session.check_only = false
         } else { if arg == "--emit=obj" {
             session.emit_obj = true
+            session.emit_obj_only = true
             session.emit_xcu = false
             session.emit_xil = false
             session.emit_llvm = false
@@ -125,6 +129,7 @@ pulse session_from_args(args: ref Vec<str>) -> Session {
         } else { if arg == "--emit=xcu" {
             session.backend = "lysogen"
             session.emit_obj = true
+            session.emit_obj_only = false
             session.emit_xcu = true
             session.emit_xil = false
             session.emit_llvm = false
